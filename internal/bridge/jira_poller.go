@@ -602,6 +602,7 @@ func (jp *JiraPoller) fetchLatestComment(ctx context.Context, credential, issueK
 	bodyText := extractADFText(comments.Comments[0].Body)
 
 	return comments.Comments[0].ID, comments.Comments[0].Author.AccountID, bodyText, nil
+}
 
 // postFailureCapComment posts a comment to a Jira issue explaining why workflow retries
 // have been suspended due to too many consecutive failures.
