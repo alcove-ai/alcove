@@ -1,6 +1,8 @@
 name: Build all images (scratch, no push)
 
 on:
+  push:
+    branches: ['scratch/build-all-images-48f218b3']
   workflow_dispatch:
 
 permissions:
