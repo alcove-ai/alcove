@@ -810,6 +810,47 @@ information comes from the repo's `CLAUDE.md` automatically.
 See `docs/configuration.md` for the full `dev_container` field reference and
 runtime support matrix.
 
+## MCP Servers in Workflows
+
+Agent steps can use agents that declare an `mcp_server` (configured by the
+operator in the `mcp.servers` section of `alcove.yaml`). When the workflow
+dispatches the step, the MCP server runs as a sidecar alongside Skiff and its
+tools are reachable at the URL passed in `MCP_SERVER_URL`.
+
+Workflow agent steps can set `mcp_failure` to control what happens when the
+MCP server is unavailable:
+
+```yaml
+workflow:
+  - id: use-mcp
+    type: agent
+    agent: MCP Client
+    mcp_failure: continue
+```
+
+- `mcp_failure: fail` (default) — the task fails if the MCP server cannot
+  start or become ready.
+- `mcp_failure: continue` — Skiff starts without the MCP server: the failed
+  sidecar is removed and the `MCP_SERVER_URL`, `MCP_SERVER_NAME` and
+  `MCP_TOOL_FILTER` env vars are withheld from Skiff, so the agent sees no MCP
+  context. **Podman runtime only.** The Kubernetes runtime rejects
+  `mcp_failure: continue` at dispatch time with an error, because the MCP
+  server is a native sidecar that gates pod startup and cannot be dropped once
+  the Job is created. On Kubernetes only `fail` (the default) is supported:
+  if the sidecar never passes its readiness probe, the task terminates when
+  `activeDeadlineSeconds` is reached.
+
+Known boundaries, by design, as of this writing:
+
+- **`mcp_plugins` / `MCP_TOOL_FILTER` is advisory, not an authorization
+  boundary.** The filter is passed to Skiff, but Skiff can still invoke MCP
+  tools outside the requested filter. Treat it as a prompt-level hint until
+  enforcement is implemented.
+- **MCP CPU/memory limits only apply on Kubernetes.** The
+  `mcp.servers.<name>.resource_limits` settings populate the sidecar's resource
+  requests and limits in the pod spec. Podman does not apply them; the MCP
+  container runs without CPU/memory constraints there.
+
 ## Direct Outbound Mode
 
 By default, Skiff containers route all network traffic through the Gate proxy.
