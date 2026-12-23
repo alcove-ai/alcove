@@ -101,11 +101,12 @@ func TestPodmanMCPHostReadiness_Delayed(t *testing.T) {
 	// Document which path the host actually used: the container name (works
 	// only when the dialing process is itself on the podman network) or the
 	// container IP fallback (host Bridge, make watch topology).
-	nameErr := net.DialTimeout("tcp", mcpName+":3000", 5*time.Second)
+	nameConn, nameErr := net.DialTimeout("tcp", mcpName+":3000", 5*time.Second)
+	if nameConn != nil {
+		nameConn.Close()
+	}
 	ip := p.containerIPAddr(ctx, mcpName)()
 	if nameErr == nil {
-		t.Logf("PASS: host resolved the container name %s directly", mcpName)
-	} else {
 		t.Logf("PASS: host reached MCP via container IP %s (container name does not resolve from the host: %v)", ip, nameErr)
 	}
 	_ = handle
