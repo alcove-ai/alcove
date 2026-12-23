@@ -158,9 +158,13 @@ func WorkspaceVolumeName(taskID string) string {
 // network, so when Bridge runs in a container on the internal network the
 // name "mcp-<taskID>" resolves directly. When Bridge runs on the host (the
 // make watch topology) the name does not resolve; in that case the dial falls
-// back to the container's network IP from `podman inspect`, so readiness is
-// still observed from the host rather than only from inside a container.
+// back to the container's published host port (`podman port`, works under
+// rootless podman where host→container-IP routing does not exist), and then
+// to the container's network IP from `podman inspect` (works under rootful
+// podman), so readiness is still observed from the host rather than only
+// from inside a container.
 func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) func(network, addr string, timeout time.Duration) error {
+	hostPort := p.publishedHostPort(ctx, mcpName)
 	containerIP := p.containerIPAddr(ctx, mcpName)
 	return func(network, addr string, timeout time.Duration) error {
 		conn, err := net.DialTimeout(network, addr, timeout)
@@ -170,6 +174,15 @@ func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) fu
 		}
 		var dnsErr *net.DNSError
 		if errors.As(err, &dnsErr) {
+			if hp := hostPort(); hp != "" {
+				log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing published host port %s", addr, hp)
+				conn, err := net.DialTimeout(network, hp, timeout)
+				if err == nil {
+					conn.Close()
+					return nil
+				}
+				log.Printf("podman runtime: dialing published port %s failed: %v", hp, err)
+			}
 			ip := containerIP()
 			if ip == "" {
 				return err
@@ -188,6 +201,40 @@ func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) fu
 			return nil
 		}
 		return err
+	}
+}
+
+// publishedHostPort returns a memoized lookup of the container's published
+// host address for port 3000 (`podman port`), e.g. "127.0.0.1:41234". Empty
+// when the container publishes no port. The lookup runs at most once, on
+// first fallback.
+func (p *PodmanRuntime) publishedHostPort(ctx context.Context, name string) func() string {
+	var (
+		cached string
+		done   bool
+	)
+	return func() string {
+		if done {
+			return cached
+		}
+		done = true
+		out, err := p.run(ctx, "port", name, "3000/tcp")
+		if err != nil {
+			// No published port for 3000 (or the container is gone).
+			return ""
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			// `podman port` may print one line per bound address; prefer the
+			// loopback one, any other is fine as a fallback.
+			if cached == "" || strings.HasPrefix(line, "127.0.0.1:") {
+				cached = line
+			}
+		}
+		return cached
 	}
 }
 
@@ -352,6 +399,12 @@ func (p *PodmanRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHandle,
 		mcpArgs = append(mcpArgs,
 			"--name", mcpName,
 			"--network", internalNet, // internal only — no external access
+			// Publish port 3000 on the host loopback only (random port). The
+			// container still has no external network access, but a host-run
+			// Bridge (make watch topology) can now reach the MCP readiness
+			// probe via `podman port`, which works under rootless podman where
+			// host→container-IP routing does not exist.
+			"-p", "127.0.0.1::3000",
 		)
 		for k, v := range spec.MCPServerEnv {
 			mcpArgs = append(mcpArgs, "--env", k+"="+v)

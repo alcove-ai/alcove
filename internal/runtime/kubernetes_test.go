@@ -1554,6 +1554,22 @@ func TestRunTask_WithMCPServer_K8s(t *testing.T) {
 		t.Errorf("mcp readiness probe failure threshold = %d, want 15", mcp.ReadinessProbe.FailureThreshold)
 	}
 
+	// Verify the startup probe: a native sidecar's readinessProbe does not
+	// gate later containers; the startupProbe is what keeps Skiff from
+	// starting before the MCP server accepts connections.
+	if mcp.StartupProbe == nil {
+		t.Fatal("mcp startup probe is nil")
+	}
+	if mcp.StartupProbe.TCPSocket == nil {
+		t.Fatal("mcp startup probe TCPSocket is nil")
+	}
+	if mcp.StartupProbe.TCPSocket.Port.IntValue() != 3000 {
+		t.Errorf("mcp startup probe port = %d, want 3000", mcp.StartupProbe.TCPSocket.Port.IntValue())
+	}
+	if mcp.StartupProbe.PeriodSeconds != 2 || mcp.StartupProbe.FailureThreshold != 60 {
+		t.Errorf("mcp startup probe period/threshold = %d/%d, want 2/60", mcp.StartupProbe.PeriodSeconds, mcp.StartupProbe.FailureThreshold)
+	}
+
 	// Verify security context matches gate and dev.
 	assertSecurityContext(t, mcp.SecurityContext, "mcp")
 
