@@ -1,0 +1,17 @@
+# Minimal MCP server stand-in for readiness validation in CI.
+#
+# Behavior is controlled by env vars so one image covers all cases:
+#   MCP_MODE=never-ready  → never listen on port 3000 (readiness never passes)
+#   MCP_DELAY=<seconds>   → sleep before listening (delayed-readiness case)
+# Default: listen on port 3000 immediately.
+#
+# Built and imported by the functional CI jobs (functional-tests-k8s,
+# functional-tests-podman) to validate that Skiff startup is gated on the MCP
+# sidecar's readiness probe and that the host-side Podman readiness probe can
+# resolve and reach mcp-<taskID>:3000.
+FROM docker.io/library/busybox:latest
+
+# The Kubernetes runtime runs containers as non-root (RunAsNonRoot).
+USER 65534:65534
+
+CMD ["/bin/sh", "-c", "if [ \"$MCP_MODE\" = \"never-ready\" ]; then exec sleep infinity; fi; sleep \"${MCP_DELAY:-0}\"; while true; do nc -l -p 3000; sleep 1; done"]

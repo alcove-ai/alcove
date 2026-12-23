@@ -607,7 +607,7 @@ func (jp *JiraPoller) fetchLatestComment(ctx context.Context, credential, issueK
 // postFailureCapComment posts a comment to a Jira issue explaining why workflow retries
 // have been suspended due to too many consecutive failures.
 func (jp *JiraPoller) postFailureCapComment(ctx context.Context, token, issueKey string, failureCount int, triggerLabel string) {
-	commentText := fmt.Sprintf("⚠️ Alcove: workflow retries suspended for this ticket — failed %d times in the last 30 minutes. To retry, re-add the `%s` label after 30 minutes.",
+	commentText := fmt.Sprintf("⚠️ Alcove: workflow retries suspended for this ticket — failed %d times in the last 30 minutes. To retry, re-add the `%s` label after 30 minutes.\n\n---\n_Posted by Alcove_",
 		failureCount, triggerLabel)
 
 	commentReq := map[string]interface{}{

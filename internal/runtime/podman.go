@@ -17,6 +17,7 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -149,6 +150,64 @@ func DevContainerName(taskID string) string {
 // WorkspaceVolumeName returns the volume name for the shared workspace.
 func WorkspaceVolumeName(taskID string) string {
 	return "workspace-" + taskID
+}
+
+// hostAwareMCPDial returns a dial function for the MCP readiness probe that
+// works in both Bridge topologies. Container names on a podman network
+// resolve via podman's built-in DNS only from containers attached to that
+// network, so when Bridge runs in a container on the internal network the
+// name "mcp-<taskID>" resolves directly. When Bridge runs on the host (the
+// make watch topology) the name does not resolve; in that case the dial falls
+// back to the container's network IP from `podman inspect`, so readiness is
+// still observed from the host rather than only from inside a container.
+func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) func(network, addr string, timeout time.Duration) error {
+	containerIP := p.containerIPAddr(ctx, mcpName)
+	return func(network, addr string, timeout time.Duration) error {
+		err := net.DialTimeout(network, addr, timeout)
+		if err == nil {
+			return nil
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			ip := containerIP()
+			if ip == "" {
+				return err
+			}
+			_, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return err
+			}
+			fallbackAddr := net.JoinHostPort(ip, port)
+			log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing container IP %s", addr, fallbackAddr)
+			return net.DialTimeout(network, fallbackAddr, timeout)
+		}
+		return err
+	}
+}
+
+// containerIPAddr returns a memoized lookup of the container's network IP via
+// `podman inspect`. The lookup runs at most once, on first fallback.
+func (p *PodmanRuntime) containerIPAddr(ctx context.Context, name string) func() string {
+	var (
+		cached string
+		done   bool
+	)
+	return func() string {
+		if done {
+			return cached
+		}
+		done = true
+		out, err := p.run(ctx, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+		if err != nil {
+			log.Printf("podman runtime: inspect %s failed: %v", name, err)
+			return ""
+		}
+		cached = strings.TrimSpace(string(out))
+		if cached == "" {
+			log.Printf("podman runtime: container %s has no network IP", name)
+		}
+		return cached
+	}
 }
 
 // waitForTCPReady polls a TCP endpoint until it accepts connections or the
@@ -313,7 +372,11 @@ func (p *PodmanRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHandle,
 			}
 
 			mcpAddr := mcpName + ":3000"
-			mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, p.dialFn)
+			dialFn := p.dialFn
+			if dialFn == nil {
+				dialFn = p.hostAwareMCPDial(ctx, mcpName)
+			}
+			mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, dialFn)
 
 			if mcpReady != nil {
 				// MCP readiness check failed. Check if the container crashed.
