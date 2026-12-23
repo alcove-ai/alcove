@@ -590,6 +590,7 @@ jobs:
           docker run -d \
             --name alcove-dev-test \
             -e SHIM_TOKEN=ci-test-token \
+            -v ${{ github.workspace }}:/workspace:ro \
             -p 19090:9090 \
             localhost/alcove-dev:dev
 
@@ -659,7 +660,7 @@ jobs:
 
       - name: Run database-backed tests inside dev container
         run: |
-          PAYLOAD=$(jq -n --arg cmd "cd /src && GOCACHE=/tmp/gocache GOTOOLCHAIN=local ALCOVE_TEST_DATABASE_URL='host=/tmp/pgrun dbname=alcove sslmode=disable' go test ./cmd/bridge -run TestApplyAdminReset -count=1 -v -timeout 10m" '{cmd: $cmd, timeout: 600}')
+          PAYLOAD=$(jq -n --arg cmd "cd /workspace && GOCACHE=/tmp/gocache GOTOOLCHAIN=local ALCOVE_TEST_DATABASE_URL='host=/tmp/pgrun dbname=alcove sslmode=disable' go test ./cmd/bridge -run TestApplyAdminReset -count=1 -v -timeout 10m" '{cmd: $cmd, timeout: 600}')
           RESULT=$(curl -s -X POST http://localhost:19090/exec \
             -H "Authorization: Bearer ci-test-token" \
             -H "Content-Type: application/json" \
