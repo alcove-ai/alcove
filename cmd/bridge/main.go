@@ -133,13 +133,10 @@ func main() {
 		// ADMIN_RESET_PASSWORD: force-create or reset the admin user.
 		// Used when switching from rh-identity to postgres backend on a
 		// database that already has SSO-provisioned users (who have no passwords).
+		// The env var comes from an optional secretKeyRef, so installs without
+		// the secret simply skip the reset and keep the passwords they have.
 		if resetPw := os.Getenv("ADMIN_RESET_PASSWORD"); resetPw != "" {
-			// Try to delete existing admin, ignore errors (may not exist).
-			_ = pgStore.DeleteUser(context.Background(), "admin")
-			if err := pgStore.CreateUser(context.Background(), "admin", resetPw, true); err != nil {
-				log.Fatalf("resetting admin password: %v", err)
-			}
-			log.Printf("admin user reset with provided password (ADMIN_RESET_PASSWORD)")
+			applyAdminReset(context.Background(), pgStore, users, resetPw)
 		}
 		store = pgStore
 		if m, ok := store.(auth.UserManager); ok {

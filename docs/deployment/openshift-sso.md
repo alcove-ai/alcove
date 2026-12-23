@@ -188,11 +188,17 @@ To rollback to password-based authentication:
 
 1. Switch to the regular template:
    ```bash
+   oc create secret generic alcove-admin-password \
+     --from-literal=password='admin-password'
    oc process -f deploy/openshift/template.yaml \
      -p AUTH_BACKEND=postgres \
-     -p ADMIN_RESET_PASSWORD="admin-password" \
      | oc apply -f -
    ```
+
+   Bridge reads the reset password from the `password` key of the
+   `alcove-admin-password` Secret (`ADMIN_PASSWORD_SECRET_NAME` template
+   parameter) through an optional secretKeyRef: installs without the Secret
+   still start and simply skip the admin reset.
 
 2. Update the Route to target port 8080:
    ```bash
@@ -222,4 +228,4 @@ When migrating from `postgres` to `openshift-oauth`:
 
 - Existing password-based users remain in database but cannot log in
 - Admin users must be reconfigured via `OPENSHIFT_OAUTH_ADMINS`
-- Use `ADMIN_RESET_PASSWORD` during rollback if needed
+- Set `ADMIN_PASSWORD_SECRET_NAME`'s Secret during rollback if a password reset is needed

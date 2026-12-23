@@ -19,8 +19,13 @@ parameters:
   value: "postgres"
 - name: RH_IDENTITY_ADMINS
   value: ""
-- name: ADMIN_RESET_PASSWORD
-  value: ""
+- name: ADMIN_PASSWORD_SECRET_NAME
+  description: >-
+    Name of a Kubernetes Secret (in the Bridge namespace) holding the admin
+    reset password in its `password` key. Bridge reads it as ADMIN_RESET_PASSWORD
+    through an optional secretKeyRef, so installs without the Secret still start
+    and simply skip the admin reset. Optional.
+  value: "alcove-admin-password"
 - name: BRIDGE_LLM_PROVIDER
   value: ""
 - name: BRIDGE_LLM_PROJECT
@@ -143,7 +148,11 @@ objects:
           - name: RH_IDENTITY_ADMINS
             value: ${RH_IDENTITY_ADMINS}
           - name: ADMIN_RESET_PASSWORD
-            value: ${ADMIN_RESET_PASSWORD}
+            valueFrom:
+              secretKeyRef:
+                name: ${ADMIN_PASSWORD_SECRET_NAME}
+                key: password
+                optional: true
           - name: GATE_IMAGE
             value: ${GATE_IMAGE}
           - name: BRIDGE_URL
