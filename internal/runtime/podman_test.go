@@ -1327,6 +1327,215 @@ func TestRunTask_WithMCPServer_FailureContinue(t *testing.T) {
 	}
 }
 
+func TestRunTask_WithMCPServer_StartError_HardFail(t *testing.T) {
+	// The MCP start call itself fails and MCPFailureMode is "" (default = fail).
+	// Expect: gate start, MCP start (fails), MCP cleanup, gate cleanup, then error.
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: "container-id-123\n", exitCode: 0}, // gate start
+		{stdout: "", exitCode: 1},                   // MCP start fails
+		{stdout: "", exitCode: 0},                   // cleanup calls
+	})
+	p := &PodmanRuntime{
+		PodmanBin:   "podman",
+		execCommand: execFn,
+		dialFn:      fakeDial,
+	}
+
+	spec := TaskSpec{
+		TaskID:         "task-mcp-startfail",
+		Image:          "quay.io/alcove/skiff:latest",
+		GateImage:      "quay.io/alcove/gate:latest",
+		Network:        "test-internal",
+		ExternalNet:    "test-external",
+		MCPServerImage: "quay.io/mcp/server:latest",
+	}
+
+	_, err := p.RunTask(context.Background(), spec)
+	if err == nil {
+		t.Fatal("RunTask() expected error when MCP start fails")
+	}
+	if !strings.Contains(err.Error(), "failed to start MCP server sidecar") {
+		t.Errorf("expected 'failed to start MCP server sidecar' in error, got: %v", err)
+	}
+
+	allArgsStr := ""
+	for _, call := range *calls {
+		allArgsStr += strings.Join(call, " ") + "\n"
+	}
+	// gate and MCP must be cleaned up.
+	if !strings.Contains(allArgsStr, "stop --time 10 gate-task-mcp-startfail") {
+		t.Errorf("gate container not cleaned up on MCP start failure: %s", allArgsStr)
+	}
+	// Skiff must NOT have been started.
+	if strings.Contains(allArgsStr, "--name skiff-task-mcp-startfail") {
+		t.Errorf("skiff must NOT be started when MCP start fails: %s", allArgsStr)
+	}
+}
+
+func TestRunTask_WithMCPServer_StartError_FailureContinue(t *testing.T) {
+	// The MCP start call fails but MCPFailureMode="continue": Skiff must still
+	// start, without MCP env vars, and gate must keep running.
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: "container-id-123\n", exitCode: 0}, // gate start
+		{stdout: "", exitCode: 1},                   // MCP start fails
+		{stdout: "container-id-123\n", exitCode: 0}, // cleanup + skiff start
+	})
+	p := &PodmanRuntime{
+		PodmanBin:   "podman",
+		execCommand: execFn,
+		dialFn:      fakeDial,
+	}
+
+	spec := TaskSpec{
+		TaskID:      "task-mcp-startcont",
+		Image:       "quay.io/alcove/skiff:latest",
+		GateImage:   "quay.io/alcove/gate:latest",
+		Network:     "test-internal",
+		ExternalNet: "test-external",
+		Env: map[string]string{
+			"MCP_SERVER_URL":  "http://mcp-task-mcp-startcont:3000",
+			"MCP_SERVER_NAME": "my-mcp",
+			"MCP_TOOL_FILTER": `["tool1"]`,
+			"TASK_ID":         "task-mcp-startcont",
+		},
+		MCPServerImage: "quay.io/mcp/server:latest",
+		MCPFailureMode: "continue",
+	}
+
+	_, err := p.RunTask(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("RunTask() should succeed with MCPFailureMode=continue on start error, got: %v", err)
+	}
+
+	var skiffArgs string
+	for _, call := range *calls {
+		args := strings.Join(call, " ")
+		if strings.Contains(args, "--name skiff-task-mcp-startcont") {
+			skiffArgs = args
+			break
+		}
+	}
+	if skiffArgs == "" {
+		t.Fatal("skiff was not started")
+	}
+	for _, env := range []string{"MCP_SERVER_URL=", "MCP_SERVER_NAME=", "MCP_TOOL_FILTER="} {
+		if strings.Contains(skiffArgs, env) {
+			t.Errorf("skiff must NOT receive %s when MCP start fails with continue: %s", env, skiffArgs)
+		}
+	}
+	if !strings.Contains(skiffArgs, "TASK_ID=task-mcp-startcont") {
+		t.Errorf("skiff missing non-MCP env vars: %s", skiffArgs)
+	}
+
+	allArgsStr := ""
+	for _, call := range *calls {
+		allArgsStr += strings.Join(call, " ") + "\n"
+	}
+	if strings.Contains(allArgsStr, "stop --time 10 gate-task-mcp-startcont") {
+		t.Errorf("gate must NOT be cleaned up when MCP start fails with continue: %s", allArgsStr)
+	}
+}
+
+func TestRunTask_WithMCPServer_ExitedBeforeReady_HardFail(t *testing.T) {
+	// MCP readiness never succeeds (failDial) and inspect reports the container
+	// exited. Default failure mode: task fails with the exited-before-ready error.
+	execFn, calls := fakeExecCommand(t, `[{"State":{"Status":"exited"}}]`, 0)
+	p := &PodmanRuntime{
+		PodmanBin:           "podman",
+		execCommand:         execFn,
+		dialFn:              failDial,
+		mcpReadinessTimeout: 50 * time.Millisecond,
+		mcpRetryInterval:    10 * time.Millisecond,
+	}
+
+	spec := TaskSpec{
+		TaskID:         "task-mcp-exitfail",
+		Image:          "quay.io/alcove/skiff:latest",
+		GateImage:      "quay.io/alcove/gate:latest",
+		Network:        "test-internal",
+		ExternalNet:    "test-external",
+		MCPServerImage: "quay.io/mcp/server:latest",
+	}
+
+	_, err := p.RunTask(context.Background(), spec)
+	if err == nil {
+		t.Fatal("RunTask() expected error when MCP container exits before ready")
+	}
+	if !strings.Contains(err.Error(), "exited before becoming ready") {
+		t.Errorf("expected 'exited before becoming ready' in error, got: %v", err)
+	}
+
+	allArgsStr := ""
+	for _, call := range *calls {
+		allArgsStr += strings.Join(call, " ") + "\n"
+	}
+	if !strings.Contains(allArgsStr, "stop --time 10 gate-task-mcp-exitfail") {
+		t.Errorf("gate container not cleaned up: %s", allArgsStr)
+	}
+	if strings.Contains(allArgsStr, "--name skiff-task-mcp-exitfail") {
+		t.Errorf("skiff must NOT be started when MCP exits before ready: %s", allArgsStr)
+	}
+}
+
+func TestRunTask_WithMCPServer_ExitedBeforeReady_FailureContinue(t *testing.T) {
+	// Same exited-before-ready failure, but MCPFailureMode="continue": Skiff
+	// starts without MCP env vars and gate keeps running.
+	execFn, calls := fakeExecCommand(t, `[{"State":{"Status":"exited"}}]`, 0)
+	p := &PodmanRuntime{
+		PodmanBin:           "podman",
+		execCommand:         execFn,
+		dialFn:              failDial,
+		mcpReadinessTimeout: 50 * time.Millisecond,
+		mcpRetryInterval:    10 * time.Millisecond,
+	}
+
+	spec := TaskSpec{
+		TaskID:      "task-mcp-exitcont",
+		Image:       "quay.io/alcove/skiff:latest",
+		GateImage:   "quay.io/alcove/gate:latest",
+		Network:     "test-internal",
+		ExternalNet: "test-external",
+		Env: map[string]string{
+			"MCP_SERVER_URL":  "http://mcp-task-mcp-exitcont:3000",
+			"MCP_SERVER_NAME": "my-mcp",
+			"MCP_TOOL_FILTER": `["tool1"]`,
+			"TASK_ID":         "task-mcp-exitcont",
+		},
+		MCPServerImage: "quay.io/mcp/server:latest",
+		MCPFailureMode: "continue",
+	}
+
+	_, err := p.RunTask(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("RunTask() should succeed with MCPFailureMode=continue on exited-before-ready, got: %v", err)
+	}
+
+	var skiffArgs string
+	for _, call := range *calls {
+		args := strings.Join(call, " ")
+		if strings.Contains(args, "--name skiff-task-mcp-exitcont") {
+			skiffArgs = args
+			break
+		}
+	}
+	if skiffArgs == "" {
+		t.Fatal("skiff was not started")
+	}
+	for _, env := range []string{"MCP_SERVER_URL=", "MCP_SERVER_NAME=", "MCP_TOOL_FILTER="} {
+		if strings.Contains(skiffArgs, env) {
+			t.Errorf("skiff must NOT receive %s when MCP exits before ready with continue: %s", env, skiffArgs)
+		}
+	}
+
+	allArgsStr := ""
+	for _, call := range *calls {
+		allArgsStr += strings.Join(call, " ") + "\n"
+	}
+	if strings.Contains(allArgsStr, "stop --time 10 gate-task-mcp-exitcont") {
+		t.Errorf("gate must NOT be cleaned up when MCP exits before ready with continue: %s", allArgsStr)
+	}
+}
+
 func TestCancelTask_WithMCPServer(t *testing.T) {
 	execFn, calls := fakeExecCommand(t, "", 0)
 	p := &PodmanRuntime{

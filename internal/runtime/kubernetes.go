@@ -280,6 +280,19 @@ func (k *KubernetesRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHan
 	// isolated to the internal network), on K8s MCP has the same network access
 	// as Gate (including external). This is a K8s architectural constraint.
 	if spec.MCPServerImage != "" {
+		// MCPFailureMode is a Podman concept: Podman can drop a failed MCP
+		// container and start Skiff without it. On Kubernetes the MCP server is
+		// a native sidecar init container that gates pod startup via its
+		// readiness probe and cannot be removed once the Job is created, so
+		// "continue" has no implementation here. Reject it at dispatch time
+		// rather than silently accepting a mode the runtime cannot honor.
+		if spec.MCPFailureMode == "continue" {
+			return TaskHandle{}, fmt.Errorf("MCPFailureMode=continue is not supported on the Kubernetes runtime: the MCP server runs as a native sidecar that gates pod startup and cannot be dropped at runtime; use failure mode \"fail\" or run the task on the podman runtime")
+		}
+		if spec.MCPFailureMode == "fail" {
+			log.Printf("kubernetes runtime: MCP failure mode \"fail\" is bounded by activeDeadlineSeconds — if the MCP sidecar never passes its readiness probe, the Job is terminated when the deadline is reached")
+		}
+
 		mcpEnvVars := envMapToVars(spec.MCPServerEnv)
 
 		// Parse resource limits — use resource.ParseQuantity (not MustParse) so

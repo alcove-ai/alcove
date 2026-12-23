@@ -1412,6 +1412,57 @@ func TestTaskSecretName_FitsDNSLimit(t *testing.T) {
 	}
 }
 
+// TestRunTask_WithMCPServer_K8s_FailureModeContinueRejected verifies that
+// MCPFailureMode=continue is rejected at dispatch time on Kubernetes: the
+// runtime cannot drop the MCP native sidecar once the Job is created, so
+// silently accepting the mode would not honor its documented behavior.
+func TestRunTask_WithMCPServer_K8s_FailureModeContinueRejected(t *testing.T) {
+	rt, _ := newTestKubernetesRuntime()
+	ctx := context.Background()
+
+	spec := TaskSpec{
+		TaskID:         "task-k8s-mcp-cont",
+		Image:          "skiff:latest",
+		GateImage:      "gate:latest",
+		MCPServerImage: "mcp-server:latest",
+		MCPServerName:  "test-mcp",
+		MCPFailureMode: "continue",
+	}
+
+	_, err := rt.RunTask(ctx, spec)
+	if err == nil {
+		t.Fatal("RunTask() expected error for MCPFailureMode=continue on Kubernetes")
+	}
+	if !strings.Contains(err.Error(), "MCPFailureMode=continue is not supported on the Kubernetes runtime") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// TestRunTask_WithMCPServer_K8s_FailureModeFailAccepted verifies that the
+// explicit "fail" mode (and the "" default) still dispatch on Kubernetes.
+func TestRunTask_WithMCPServer_K8s_FailureModeFailAccepted(t *testing.T) {
+	rt, clientset := newTestKubernetesRuntime()
+	ctx := context.Background()
+
+	spec := TaskSpec{
+		TaskID:         "task-k8s-mcp-fail",
+		Image:          "skiff:latest",
+		GateImage:      "gate:latest",
+		MCPServerImage: "mcp-server:latest",
+		MCPServerName:  "test-mcp",
+		MCPFailureMode: "fail",
+	}
+
+	if _, err := rt.RunTask(ctx, spec); err != nil {
+		t.Fatalf("RunTask() with MCPFailureMode=fail error: %v", err)
+	}
+
+	jobs, _ := clientset.BatchV1().Jobs("test-ns").List(ctx, metav1.ListOptions{})
+	if len(jobs.Items) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(jobs.Items))
+	}
+}
+
 // TestRunTask_WithMCPServer_K8s verifies the MCP sidecar init container ordering:
 // [gate (mcp) dev] with all three present.
 func TestRunTask_WithMCPServer_K8s(t *testing.T) {

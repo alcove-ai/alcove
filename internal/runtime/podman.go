@@ -204,6 +204,27 @@ func (p *PodmanRuntime) isMCPContainerExited(ctx context.Context, name string) b
 	return status == "exited" || status == "stopped"
 }
 
+// mcpUnavailable handles every path where the MCP server cannot start or
+// become ready (start failure, exited-before-ready, readiness timeout).
+// With MCPFailureMode "continue" it logs a warning, removes the MCP
+// container, and scrubs the MCP env vars from spec.Env — the dispatcher
+// injected MCP_SERVER_URL/MCP_SERVER_NAME/MCP_TOOL_FILTER there — so Skiff
+// starts without MCP context, and it returns nil so the task proceeds.
+// Any other failure mode ("" or "fail") cleans up the MCP and gate
+// containers and returns an error that fails the task.
+func (p *PodmanRuntime) mcpUnavailable(ctx context.Context, spec *TaskSpec, mcpName, gateName, reason string) error {
+	_ = p.stopAndRemove(ctx, mcpName)
+	if spec.MCPFailureMode == "continue" {
+		log.Printf("warning: %s; MCPFailureMode=continue, starting Skiff without MCP", reason)
+		delete(spec.Env, "MCP_SERVER_URL")
+		delete(spec.Env, "MCP_SERVER_NAME")
+		delete(spec.Env, "MCP_TOOL_FILTER")
+		return nil
+	}
+	_ = p.stopAndRemove(ctx, gateName)
+	return fmt.Errorf("%s", reason)
+}
+
 // RunTask starts a skiff container and its gate sidecar using dual-network
 // isolation. Gate is attached to both the internal and external networks so
 // it can proxy traffic to external services. Skiff is attached ONLY to the
@@ -273,51 +294,43 @@ func (p *PodmanRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHandle,
 		mcpArgs = append(mcpArgs, spec.MCPServerImage)
 
 		if _, err := p.run(ctx, mcpArgs...); err != nil {
-			_ = p.stopAndRemove(ctx, gateName)
-			return TaskHandle{}, fmt.Errorf("starting MCP server sidecar %s: %w", spec.MCPServerName, err)
-		}
-		mcpStarted = true
-
-		// Wait for the MCP server to be ready on TCP port 3000.
-		readinessTimeout := p.mcpReadinessTimeout
-		if readinessTimeout == 0 {
-			readinessTimeout = 30 * time.Second
-		}
-		retryInterval := p.mcpRetryInterval
-		if retryInterval == 0 {
-			retryInterval = 1 * time.Second
-		}
-
-		mcpAddr := mcpName + ":3000"
-		mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, p.dialFn)
-
-		if mcpReady != nil {
-			// MCP readiness check failed. Check if the container crashed.
-			if p.isMCPContainerExited(ctx, mcpName) {
-				_ = p.stopAndRemove(ctx, mcpName)
-				_ = p.stopAndRemove(ctx, gateName)
-				return TaskHandle{}, fmt.Errorf("MCP server container %s exited before becoming ready", mcpName)
-			}
-
-			// Readiness timeout — apply failure mode.
-			if spec.MCPFailureMode == "continue" {
-				log.Printf("warning: MCP server %s not ready after %s; MCPFailureMode=continue, starting Skiff without MCP", mcpName, readinessTimeout)
-				_ = p.stopAndRemove(ctx, mcpName)
-				mcpStarted = false
-				// Remove MCP env vars from spec.Env so Skiff does not receive them.
-				// The dispatcher injected MCP_SERVER_URL/MCP_SERVER_NAME/MCP_TOOL_FILTER
-				// into spec.Env; delete them so Skiff starts without MCP context.
-				delete(spec.Env, "MCP_SERVER_URL")
-				delete(spec.Env, "MCP_SERVER_NAME")
-				delete(spec.Env, "MCP_TOOL_FILTER")
-			} else {
-				// Default: fail hard.
-				_ = p.stopAndRemove(ctx, mcpName)
-				_ = p.stopAndRemove(ctx, gateName)
-				return TaskHandle{}, fmt.Errorf("MCP server %s not ready after %s: %w", mcpName, readinessTimeout, mcpReady)
+			if mcpErr := p.mcpUnavailable(ctx, &spec, mcpName, gateName, fmt.Sprintf("failed to start MCP server sidecar %s: %v", spec.MCPServerName, err)); mcpErr != nil {
+				return TaskHandle{}, mcpErr
 			}
 		} else {
-			log.Printf("MCP server %s ready on port 3000", mcpName)
+			mcpStarted = true
+		}
+
+		if mcpStarted {
+			// Wait for the MCP server to be ready on TCP port 3000.
+			readinessTimeout := p.mcpReadinessTimeout
+			if readinessTimeout == 0 {
+				readinessTimeout = 30 * time.Second
+			}
+			retryInterval := p.mcpRetryInterval
+			if retryInterval == 0 {
+				retryInterval = 1 * time.Second
+			}
+
+			mcpAddr := mcpName + ":3000"
+			mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, p.dialFn)
+
+			if mcpReady != nil {
+				// MCP readiness check failed. Check if the container crashed.
+				if p.isMCPContainerExited(ctx, mcpName) {
+					if mcpErr := p.mcpUnavailable(ctx, &spec, mcpName, gateName, fmt.Sprintf("MCP server container %s exited before becoming ready", mcpName)); mcpErr != nil {
+						return TaskHandle{}, mcpErr
+					}
+					mcpStarted = false
+				} else if mcpErr := p.mcpUnavailable(ctx, &spec, mcpName, gateName, fmt.Sprintf("MCP server %s not ready after %s", mcpName, readinessTimeout)); mcpErr != nil {
+					// Readiness timeout — apply failure mode.
+					return TaskHandle{}, mcpErr
+				} else {
+					mcpStarted = false
+				}
+			} else {
+				log.Printf("MCP server %s ready on port 3000", mcpName)
+			}
 		}
 	}
 

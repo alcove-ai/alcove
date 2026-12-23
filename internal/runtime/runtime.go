@@ -61,7 +61,7 @@ type TaskSpec struct {
 	MCPServerImage  string            // MCP server container image (from operator config)
 	MCPServerEnv    map[string]string // env vars for MCP server container (from operator config)
 	MCPServerName   string            // name of the MCP server (for logging/observability)
-	MCPFailureMode  string            // "" or "fail" → error; "continue" → warn and start Skiff without MCP
+	MCPFailureMode  string            // "" or "fail" → error; "continue" → warn and start Skiff without MCP (podman only; the Kubernetes runtime rejects it at dispatch time)
 	MCPResourceLimits MCPResourceLimits // CPU/memory limits for MCP server container (optional overrides)
 }
 
