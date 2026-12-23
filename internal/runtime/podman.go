@@ -163,8 +163,9 @@ func WorkspaceVolumeName(taskID string) string {
 func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) func(network, addr string, timeout time.Duration) error {
 	containerIP := p.containerIPAddr(ctx, mcpName)
 	return func(network, addr string, timeout time.Duration) error {
-		err := net.DialTimeout(network, addr, timeout)
+		conn, err := net.DialTimeout(network, addr, timeout)
 		if err == nil {
+			conn.Close()
 			return nil
 		}
 		var dnsErr *net.DNSError
@@ -179,7 +180,12 @@ func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) fu
 			}
 			fallbackAddr := net.JoinHostPort(ip, port)
 			log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing container IP %s", addr, fallbackAddr)
-			return net.DialTimeout(network, fallbackAddr, timeout)
+			conn, err := net.DialTimeout(network, fallbackAddr, timeout)
+			if err != nil {
+				return err
+			}
+			conn.Close()
+			return nil
 		}
 		return err
 	}
