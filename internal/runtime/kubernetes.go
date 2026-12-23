@@ -352,6 +352,21 @@ func (k *KubernetesRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHan
 				PeriodSeconds:       2,
 				FailureThreshold:    15,
 			},
+			// TCP startup probe: this is what actually gates Skiff. A native
+			// sidecar's readinessProbe does not block later init containers or
+			// the main container; its startupProbe does. Failing probes restart
+			// the sidecar (RestartPolicy Always) without ever starting Skiff,
+			// so a never-ready MCP holds the pod in Init until the Job's
+			// activeDeadlineSeconds terminates it — the "fail" failure mode.
+			StartupProbe: &corev1.Probe{
+				ProbeHandler: corev1.ProbeHandler{
+					TCPSocket: &corev1.TCPSocketAction{
+						Port: intstr.FromInt32(3000),
+					},
+				},
+				PeriodSeconds:    2,
+				FailureThreshold: 60, // 2 minutes; slow MCP servers must still fit
+			},
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceCPU:    cpuReqQ,

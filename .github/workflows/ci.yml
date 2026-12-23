@@ -208,6 +208,14 @@ jobs:
           ADMIN_PASSWORD=admin ./scripts/test-session-lifecycle.sh
           ADMIN_PASSWORD=admin ./scripts/test-executable-transcript.sh
 
+      - name: 'MCP host-network readiness validation (host Bridge, blocker 3 of PR 797)'
+        run: |
+          podman build -f build/Containerfile.mcp-test -t localhost/alcove-mcp-test:dev .
+          ALCOVE_PODMAN_MCP_IT=1 \
+          MCP_TEST_IMAGE=localhost/alcove-mcp-test:dev \
+          GATE_IMAGE=localhost/alcove-gate:${{ steps.version.outputs.tag }} \
+          go test ./internal/runtime -run 'TestPodmanMCPHostReadiness' -v -count=1 -timeout 10m
+
       - name: 'Batch 5: Error handling tests'
         run: |
           ADMIN_PASSWORD=admin ./scripts/test-session-timeout.sh
@@ -502,6 +510,17 @@ jobs:
       - name: 'Batch 5: Error handling tests'
         run: |
           ADMIN_PASSWORD=admin ./scripts/test-session-timeout.sh
+
+      - name: 'MCP readiness gating validation (k8s, blockers 1 of PR 797)'
+        run: |
+          docker build -f build/Containerfile.mcp-test -t localhost/alcove-mcp-test:dev .
+          docker save localhost/alcove-mcp-test:dev | sudo k3s ctr images import -
+          ALCOVE_K8S_MCP_IT=1 \
+          ALCOVE_NAMESPACE=alcove \
+          KUBECONFIG=$HOME/.kube/config \
+          MCP_TEST_IMAGE=localhost/alcove-mcp-test:dev \
+          GATE_IMAGE=localhost/alcove-gate:dev \
+          go test ./internal/runtime -run 'TestK8sMCPReadiness' -v -count=1 -timeout 15m
 
       - name: 'Batch 6: K8s error detection (k8s-only)'
         run: ADMIN_PASSWORD=admin ./scripts/test-k8s-error-detection.sh

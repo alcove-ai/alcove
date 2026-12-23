@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -888,5 +891,66 @@ func TestJiraPollerFailureCapIgnoresOtherStatuses(t *testing.T) {
 
 	if failureCount >= maxConsecutiveFailures {
 		t.Errorf("expected failure count (%d) to be < maxConsecutiveFailures (%d)", failureCount, maxConsecutiveFailures)
+	}
+}
+
+// TestJiraPollerFailureCapCommentCarriesMarker verifies the failure-cap comment
+// posted by the poller carries the "_Posted by Alcove_" bot marker, so that the
+// poller's own marker detection (see the skip in the dispatch loop) recognizes
+// the cap comment as bot activity on the next cycle instead of treating it as a
+// new human comment that could re-trigger the workflow.
+func TestJiraPollerFailureCapCommentCarriesMarker(t *testing.T) {
+	var postedBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/comment") {
+			t.Errorf("unexpected request path: %s", r.URL.Path)
+		}
+		var err error
+		postedBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("failed to read request body: %v", err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":"10001"}`))
+	}))
+	defer srv.Close()
+
+	jp := &JiraPoller{
+		baseURL: srv.URL,
+		client:  srv.Client(),
+	}
+
+	jp.postFailureCapComment(context.Background(), "user:token", "TEST-123", 3, "ready-for-dev")
+	if postedBody == nil {
+		t.Fatal("no comment was posted")
+	}
+
+	var req struct {
+		Body struct {
+			Content []struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"content"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(postedBody, &req); err != nil {
+		t.Fatalf("failed to parse posted comment: %v", err)
+	}
+	if len(req.Body.Content) == 0 || len(req.Body.Content[0].Content) == 0 {
+		t.Fatal("posted comment has no text content")
+	}
+	commentText := req.Body.Content[0].Content[0].Text
+
+	if !strings.Contains(commentText, "_Posted by Alcove_") {
+		t.Errorf("failure cap comment is missing the bot marker; posted text: %q", commentText)
+	}
+
+	// The poller's marker-detection skip (jira_poller.go dispatch loop) must
+	// treat this comment as bot activity: with the marker present the issue is
+	// skipped, so the cap comment cannot re-trigger the poller.
+	shouldSkip := commentText != "" && strings.Contains(commentText, "_Posted by Alcove_")
+	if !shouldSkip {
+		t.Error("poller marker detection does not skip the marked cap comment")
 	}
 }

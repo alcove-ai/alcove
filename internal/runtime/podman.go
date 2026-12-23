@@ -17,10 +17,12 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -149,6 +151,146 @@ func DevContainerName(taskID string) string {
 // WorkspaceVolumeName returns the volume name for the shared workspace.
 func WorkspaceVolumeName(taskID string) string {
 	return "workspace-" + taskID
+}
+
+// hostAwareMCPDial returns a dial function for the MCP readiness probe that
+// works in both Bridge topologies. Container names on a podman network
+// resolve via podman's built-in DNS only from containers attached to that
+// network, so when Bridge runs in a container on the internal network the
+// name "mcp-<taskID>" resolves directly. When Bridge runs on the host (the
+// make watch topology) the name does not resolve; in that case the dial falls
+// back to the container's published host port (`podman port`, works under
+// rootless podman where host→container-IP routing does not exist), and then
+// to the container's network IP from `podman inspect` (works under rootful
+// podman), so readiness is still observed from the host rather than only
+// from inside a container.
+//
+// Every successful dial is verified by reading from the connection: under
+// rootless podman the port proxy accepts host-side connections to a published
+// port even when nothing in the container is listening (accept-then-close),
+// so a bare dial success would report readiness for a dead MCP server. A live
+// listener holds the connection open, so a short read that times out with no
+// data proves the connection is real; an immediate EOF or reset means the
+// backend is not listening.
+func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) func(network, addr string, timeout time.Duration) error {
+	hostPort := p.publishedHostPort(ctx, mcpName)
+	containerIP := p.containerIPAddr(ctx, mcpName)
+	dialVerified := func(network, addr string, timeout time.Duration) error {
+		conn, err := net.DialTimeout(network, addr, timeout)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		return connAlive(conn)
+	}
+	return func(network, addr string, timeout time.Duration) error {
+		if err := dialVerified(network, addr, timeout); err == nil {
+			return nil
+		} else {
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				return err
+			}
+		}
+		if hp := hostPort(); hp != "" {
+			log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing published host port %s", addr, hp)
+			if err := dialVerified(network, hp, timeout); err == nil {
+				return nil
+			} else {
+				log.Printf("podman runtime: dialing published port %s failed: %v", hp, err)
+			}
+		}
+		ip := containerIP()
+		if ip == "" {
+			return fmt.Errorf("no reachable address for MCP container %s (name %q does not resolve from the host and no published port answered)", mcpName, addr)
+		}
+		_, port, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return splitErr
+		}
+		fallbackAddr := net.JoinHostPort(ip, port)
+		log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing container IP %s", addr, fallbackAddr)
+		return dialVerified(network, fallbackAddr, timeout)
+	}
+}
+
+// connAlive reports whether an established TCP connection reaches a live
+// listener. It reads with a short deadline: data arriving means alive; the
+// deadline expiring means the peer is holding the connection open (alive);
+// an immediate EOF or error means the connection was accepted by a proxy
+// with no listening backend (not alive).
+func connAlive(conn net.Conn) error {
+	if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
+		return err
+	}
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err == nil {
+		return nil // data arrived — a real listener answered
+	} else {
+		if os.IsTimeout(err) {
+			return nil // connection held open with no data — real listener
+		}
+		return fmt.Errorf("connection accepted but not alive (no listening backend): %w", err)
+	}
+}
+
+// publishedHostPort returns a memoized lookup of the container's published
+// host address for port 3000 (`podman port`), e.g. "127.0.0.1:41234". Empty
+// when the container publishes no port. The lookup runs at most once, on
+// first fallback.
+func (p *PodmanRuntime) publishedHostPort(ctx context.Context, name string) func() string {
+	var (
+		cached string
+		done   bool
+	)
+	return func() string {
+		if done {
+			return cached
+		}
+		done = true
+		out, err := p.run(ctx, "port", name, "3000/tcp")
+		if err != nil {
+			// No published port for 3000 (or the container is gone).
+			return ""
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			// `podman port` may print one line per bound address; prefer the
+			// loopback one, any other is fine as a fallback.
+			if cached == "" || strings.HasPrefix(line, "127.0.0.1:") {
+				cached = line
+			}
+		}
+		return cached
+	}
+}
+
+// containerIPAddr returns a memoized lookup of the container's network IP via
+// `podman inspect`. The lookup runs at most once, on first fallback.
+func (p *PodmanRuntime) containerIPAddr(ctx context.Context, name string) func() string {
+	var (
+		cached string
+		done   bool
+	)
+	return func() string {
+		if done {
+			return cached
+		}
+		done = true
+		out, err := p.run(ctx, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+		if err != nil {
+			log.Printf("podman runtime: inspect %s failed: %v", name, err)
+			return ""
+		}
+		cached = strings.TrimSpace(string(out))
+		if cached == "" {
+			log.Printf("podman runtime: container %s has no network IP", name)
+		}
+		return cached
+	}
 }
 
 // waitForTCPReady polls a TCP endpoint until it accepts connections or the
@@ -287,6 +429,12 @@ func (p *PodmanRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHandle,
 		mcpArgs = append(mcpArgs,
 			"--name", mcpName,
 			"--network", internalNet, // internal only — no external access
+			// Publish port 3000 on the host loopback only (random port). The
+			// container still has no external network access, but a host-run
+			// Bridge (make watch topology) can now reach the MCP readiness
+			// probe via `podman port`, which works under rootless podman where
+			// host→container-IP routing does not exist.
+			"-p", "127.0.0.1::3000",
 		)
 		for k, v := range spec.MCPServerEnv {
 			mcpArgs = append(mcpArgs, "--env", k+"="+v)
@@ -313,7 +461,11 @@ func (p *PodmanRuntime) RunTask(ctx context.Context, spec TaskSpec) (TaskHandle,
 			}
 
 			mcpAddr := mcpName + ":3000"
-			mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, p.dialFn)
+			dialFn := p.dialFn
+			if dialFn == nil {
+				dialFn = p.hostAwareMCPDial(ctx, mcpName)
+			}
+			mcpReady := waitForTCPReady(ctx, mcpAddr, readinessTimeout, retryInterval, dialFn)
 
 			if mcpReady != nil {
 				// MCP readiness check failed. Check if the container crashed.
