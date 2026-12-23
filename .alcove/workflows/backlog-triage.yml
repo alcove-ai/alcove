@@ -5,6 +5,7 @@ trigger:
     actions: [opened]
     repos: [alcove-ai/alcove]
     delivery_mode: polling
+    exclude_users: [alcove-bot]   # bot-opened issues skip triage
 
 workflow:
   - id: triage
