@@ -3,6 +3,10 @@
 All notable changes to Alcove are documented here. This project uses
 [Semantic Versioning](https://semver.org/).
 
+This file is updated by the release pipeline and can lag behind the latest
+releases. For the current list of published releases, see the
+[GitHub releases page](https://github.com/alcove-ai/alcove/releases).
+
 ## v0.46.2
 
 ### Bug Fixes
