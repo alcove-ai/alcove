@@ -101,9 +101,11 @@ func TestPodmanMCPHostReadiness_Delayed(t *testing.T) {
 	}
 
 	// Independently observe readiness from the host test process: the same
-	// address the probe uses must be reachable from the host.
+	// address the probe uses must be reachable from the host. Use the same
+	// retry loop the probe uses (waitForTCPReady) — a single dial can catch
+	// the instant between listener accepts when the stand-in restarts nc.
 	dial := p.hostAwareMCPDial(ctx, mcpName)
-	if err := dial("tcp", mcpName+":3000", 5*time.Second); err != nil {
+	if err := waitForTCPReady(ctx, mcpName+":3000", 15*time.Second, 1*time.Second, dial); err != nil {
 		t.Fatalf("host-side observation of MCP readiness failed: %v", err)
 	}
 

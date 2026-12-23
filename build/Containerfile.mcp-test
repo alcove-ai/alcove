@@ -19,4 +19,4 @@ USER 65534:65534
 # bare `nc -l` would close the connection immediately because its stdin is
 # at EOF, which the Podman probe's verified connect (dial + read, EOF means
 # no backend) would correctly read as not-ready.
-CMD ["/bin/sh", "-c", "if [ \"$MCP_MODE\" = \"never-ready\" ]; then exec sleep infinity; fi; sleep \"${MCP_DELAY:-0}\"; while true; do nc -l -p 3000 < /dev/zero > /dev/null 2>&1; sleep 1; done"]
+CMD ["/bin/sh", "-c", "if [ \"$MCP_MODE\" = \"never-ready\" ]; then exec sleep infinity; fi; sleep \"${MCP_DELAY:-0}\"; while true; do nc -l -p 3000 < /dev/zero > /dev/null 2>&1; done"]
