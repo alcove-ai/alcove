@@ -75,6 +75,7 @@ func TestPodmanMCPHostReadiness_Delayed(t *testing.T) {
 		_ = p.stopAndRemove(ctx, mcpName)
 	}()
 
+	started := time.Now()
 	handle, err := p.RunTask(ctx, TaskSpec{
 		TaskID:          taskID,
 		Image:           testImage, // stand-in for Skiff: startup order is what matters
@@ -87,8 +88,16 @@ func TestPodmanMCPHostReadiness_Delayed(t *testing.T) {
 		MCPServerEnv:    map[string]string{"MCP_DELAY": "8"},
 		MCPFailureMode:  "fail",
 	})
+	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("RunTask failed on the host-Bridge topology (the host-side MCP readiness probe did not pass): %v", err)
+	}
+	// The probe must have polled through the 8s delay: an earlier return
+	// means the probe passed before the MCP server was listening (a
+	// false-positive from the rootless port proxy accepting connections to a
+	// dead backend).
+	if elapsed < 8*time.Second {
+		t.Fatalf("RunTask returned after only %v; the readiness gate passed before the MCP server's 8s delay elapsed", elapsed)
 	}
 
 	// Independently observe readiness from the host test process: the same

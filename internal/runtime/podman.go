@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -163,44 +164,73 @@ func WorkspaceVolumeName(taskID string) string {
 // to the container's network IP from `podman inspect` (works under rootful
 // podman), so readiness is still observed from the host rather than only
 // from inside a container.
+//
+// Every successful dial is verified by reading from the connection: under
+// rootless podman the port proxy accepts host-side connections to a published
+// port even when nothing in the container is listening (accept-then-close),
+// so a bare dial success would report readiness for a dead MCP server. A live
+// listener holds the connection open, so a short read that times out with no
+// data proves the connection is real; an immediate EOF or reset means the
+// backend is not listening.
 func (p *PodmanRuntime) hostAwareMCPDial(ctx context.Context, mcpName string) func(network, addr string, timeout time.Duration) error {
 	hostPort := p.publishedHostPort(ctx, mcpName)
 	containerIP := p.containerIPAddr(ctx, mcpName)
-	return func(network, addr string, timeout time.Duration) error {
+	dialVerified := func(network, addr string, timeout time.Duration) error {
 		conn, err := net.DialTimeout(network, addr, timeout)
-		if err == nil {
-			conn.Close()
-			return nil
+		if err != nil {
+			return err
 		}
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) {
-			if hp := hostPort(); hp != "" {
-				log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing published host port %s", addr, hp)
-				conn, err := net.DialTimeout(network, hp, timeout)
-				if err == nil {
-					conn.Close()
-					return nil
-				}
+		defer conn.Close()
+		return connAlive(conn)
+	}
+	return func(network, addr string, timeout time.Duration) error {
+		if err := dialVerified(network, addr, timeout); err == nil {
+			return nil
+		} else {
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				return err
+			}
+		}
+		if hp := hostPort(); hp != "" {
+			log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing published host port %s", addr, hp)
+			if err := dialVerified(network, hp, timeout); err == nil {
+				return nil
+			} else {
 				log.Printf("podman runtime: dialing published port %s failed: %v", hp, err)
 			}
-			ip := containerIP()
-			if ip == "" {
-				return err
-			}
-			_, port, splitErr := net.SplitHostPort(addr)
-			if splitErr != nil {
-				return err
-			}
-			fallbackAddr := net.JoinHostPort(ip, port)
-			log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing container IP %s", addr, fallbackAddr)
-			conn, err := net.DialTimeout(network, fallbackAddr, timeout)
-			if err != nil {
-				return err
-			}
-			conn.Close()
-			return nil
 		}
+		ip := containerIP()
+		if ip == "" {
+			return fmt.Errorf("no reachable address for MCP container %s (name %q does not resolve from the host and no published port answered)", mcpName, addr)
+		}
+		_, port, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			return splitErr
+		}
+		fallbackAddr := net.JoinHostPort(ip, port)
+		log.Printf("podman runtime: %s does not resolve from the host Bridge; dialing container IP %s", addr, fallbackAddr)
+		return dialVerified(network, fallbackAddr, timeout)
+	}
+}
+
+// connAlive reports whether an established TCP connection reaches a live
+// listener. It reads with a short deadline: data arriving means alive; the
+// deadline expiring means the peer is holding the connection open (alive);
+// an immediate EOF or error means the connection was accepted by a proxy
+// with no listening backend (not alive).
+func connAlive(conn net.Conn) error {
+	if err := conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 		return err
+	}
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err == nil {
+		return nil // data arrived — a real listener answered
+	} else {
+		if os.IsTimeout(err) {
+			return nil // connection held open with no data — real listener
+		}
+		return fmt.Errorf("connection accepted but not alive (no listening backend): %w", err)
 	}
 }
 

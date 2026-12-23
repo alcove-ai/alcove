@@ -77,14 +77,23 @@ func getPodForTask(ctx context.Context, k *KubernetesRuntime, taskID string) (*c
 	return &pods.Items[0], nil
 }
 
-// skiffStarted reports whether the Skiff (main) container has a recorded state,
-// i.e. it has been started. While init containers are not ready the main
-// container has no status entry at all.
+// skiffStarted reports whether the Skiff (main) container has actually been
+// started by the kubelet. Status entries can exist for containers that have
+// not started yet (state Waiting, e.g. PodInitializing or ContainerCreating),
+// so presence of an entry is not proof of start: only a Running or Terminated
+// state is.
 func skiffStarted(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	return len(pod.Status.ContainerStatuses) > 0
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != "skiff" {
+			continue
+		}
+		return cs.State.Running != nil || cs.State.Terminated != nil
+	}
+	return false
 }
 
 // mcpContainerStatus returns the init container status entry named "mcp".
