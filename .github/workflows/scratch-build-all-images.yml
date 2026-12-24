@@ -1,0 +1,33 @@
+name: Build all images (scratch, no push)
+
+on:
+  push:
+    branches: ['scratch/build-all-images-1202d634']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install podman
+        run: sudo apt-get update && sudo apt-get install -y podman
+
+      - name: Build bridge image
+        run: podman build -f build/Containerfile.bridge -t scratch/alcove-bridge:test .
+
+      - name: Build gate image
+        run: podman build -f build/Containerfile.gate -t scratch/alcove-gate:test .
+
+      - name: Build skiff-tooling image
+        run: podman build -f build/Containerfile.skiff-tooling -t localhost/alcove-skiff-tooling:latest .
+
+      - name: Build skiff-base image
+        run: podman build -f build/Containerfile.skiff-base -t scratch/alcove-skiff-base:test .
+
+      - name: Build dev image
+        run: podman build -f build/Containerfile.dev -t scratch/alcove-dev:test .
