@@ -24,8 +24,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// setupAdminResetDB returns a migrated test database with the admin user from
-// any earlier run cleaned up, so tests start from a known state.
+// setupAdminResetDB returns a migrated test database with every user from any
+// earlier run cleaned up, so tests start from a known state. The startup guard
+// tests depend on the whole auth_users table, not just the rows they seed.
 func setupAdminResetDB(t *testing.T) (*auth.PgStore, *pgxpool.Pool) {
 	t.Helper()
 
@@ -45,16 +46,16 @@ func setupAdminResetDB(t *testing.T) (*auth.PgStore, *pgxpool.Pool) {
 		t.Fatalf("migrate test database: %v", err)
 	}
 
-	// Remove the admin user and its personal team from earlier runs.
-	if _, err := db.Exec(ctx, `DELETE FROM team_members WHERE team_id IN
-		(SELECT id FROM teams WHERE name = 'admin''s workspace')`); err != nil {
-		t.Fatalf("clean team members: %v", err)
-	}
-	if _, err := db.Exec(ctx, `DELETE FROM teams WHERE name = 'admin''s workspace'`); err != nil {
-		t.Fatalf("clean teams: %v", err)
-	}
-	if _, err := db.Exec(ctx, `DELETE FROM auth_users WHERE username = 'admin'`); err != nil {
-		t.Fatalf("clean admin user: %v", err)
+	// Remove all users and their personal teams from earlier runs. Only run
+	// this against a dedicated test database.
+	for _, stmt := range []string{
+		`DELETE FROM team_members WHERE team_id IN (SELECT id FROM teams WHERE is_personal)`,
+		`DELETE FROM teams WHERE is_personal`,
+		`DELETE FROM auth_users`,
+	} {
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			t.Fatalf("clean earlier users (%s): %v", stmt, err)
+		}
 	}
 
 	return auth.NewPgStore(db), db
