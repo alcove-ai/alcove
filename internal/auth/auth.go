@@ -73,6 +73,7 @@ type UserInfo struct {
 	CreatedAt    time.Time `json:"created_at"`
 	IsAdmin      bool      `json:"is_admin"`
 	SessionCount int       `json:"session_count"`
+	HasPassword  bool      `json:"has_password"`
 }
 
 // failureRecord tracks failed login attempts for rate limiting.

@@ -67,8 +67,8 @@ func seedSSOUser(t *testing.T, db *pgxpool.Pool, username string) {
 
 	ctx := context.Background()
 	if _, err := db.Exec(ctx,
-		`INSERT INTO auth_users (username, password, is_admin, created_at, updated_at)
-		 VALUES ($1, NULL, false, NOW(), NOW())`, username); err != nil {
+		`INSERT INTO auth_users (username, password, is_admin, auth_source, created_at, updated_at)
+		 VALUES ($1, NULL, false, 'rh-identity', NOW(), NOW())`, username); err != nil {
 		t.Fatalf("seed SSO user: %v", err)
 	}
 	t.Cleanup(func() {

@@ -390,7 +390,8 @@ func (s *RHIdentityStore) ListUsers(ctx context.Context) ([]UserInfo, error) {
 			u.username,
 			u.created_at,
 			u.is_admin,
-			COALESCE(s.session_count, 0) as session_count
+			COALESCE(s.session_count, 0) as session_count,
+			u.password IS NOT NULL AS has_password
 		FROM auth_users u
 		LEFT JOIN (
 			SELECT submitter, COUNT(*) as session_count
@@ -406,7 +407,7 @@ func (s *RHIdentityStore) ListUsers(ctx context.Context) ([]UserInfo, error) {
 	users := []UserInfo{}
 	for rows.Next() {
 		var u UserInfo
-		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount); err != nil {
+		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount, &u.HasPassword); err != nil {
 			return nil, fmt.Errorf("scanning user: %w", err)
 		}
 		users = append(users, u)
@@ -417,9 +418,25 @@ func (s *RHIdentityStore) ListUsers(ctx context.Context) ([]UserInfo, error) {
 	return users, nil
 }
 
-// ChangePassword is not supported with the rh-identity backend.
+// ChangePassword sets a password hash on a user account. Accounts carry the
+// hash even while login runs through the trusted header, so an SSO admin can
+// set a password for themselves (or others) here and the same account then
+// works with the postgres backend once the install switches to it.
 func (s *RHIdentityStore) ChangePassword(ctx context.Context, username, newPassword string) error {
-	return fmt.Errorf("password change not supported with rh-identity backend")
+	hash, err := HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("hashing password: %w", err)
+	}
+	tag, err := s.db.Exec(ctx,
+		"UPDATE auth_users SET password = $1, updated_at = NOW() WHERE username = $2",
+		hash, username)
+	if err != nil {
+		return fmt.Errorf("changing password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("user not found: %s", username)
+	}
+	return nil
 }
 
 // SetAdmin updates the admin flag for a user.
@@ -447,9 +464,15 @@ func (s *RHIdentityStore) IsAdmin(ctx context.Context, username string) (bool, e
 	return isAdmin, nil
 }
 
-// VerifyUserPassword is not supported with the rh-identity backend.
+// VerifyUserPassword checks the stored hash for a user account. Accounts may
+// carry a password even while login runs through the trusted header.
 func (s *RHIdentityStore) VerifyUserPassword(ctx context.Context, username, password string) (bool, error) {
-	return false, fmt.Errorf("password verification not supported with rh-identity backend")
+	var hash string
+	err := s.db.QueryRow(ctx, "SELECT password FROM auth_users WHERE username = $1", username).Scan(&hash)
+	if err != nil {
+		return false, fmt.Errorf("user not found: %w", err)
+	}
+	return VerifyPassword(hash, password), nil
 }
 
 // BootstrapAdmins ensures the given email addresses exist as admin users.

@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -247,7 +248,8 @@ func (s *PgStore) ListUsers(ctx context.Context) ([]UserInfo, error) {
 			u.username,
 			u.created_at,
 			u.is_admin,
-			COALESCE(s.session_count, 0) as session_count
+			COALESCE(s.session_count, 0) as session_count,
+			u.password IS NOT NULL AS has_password
 		FROM auth_users u
 		LEFT JOIN (
 			SELECT submitter, COUNT(*) as session_count
@@ -263,7 +265,7 @@ func (s *PgStore) ListUsers(ctx context.Context) ([]UserInfo, error) {
 	users := []UserInfo{} // empty slice, not nil
 	for rows.Next() {
 		var u UserInfo
-		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount); err != nil {
+		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount, &u.HasPassword); err != nil {
 			return nil, fmt.Errorf("scanning user: %w", err)
 		}
 		users = append(users, u)
@@ -326,6 +328,66 @@ func (s *PgStore) VerifyUserPassword(ctx context.Context, username, password str
 		return false, fmt.Errorf("user not found: %w", err)
 	}
 	return VerifyPassword(hash, password), nil
+}
+
+// DefaultAdminPassword is the password a freshly created admin account gets.
+const DefaultAdminPassword = "admin"
+
+// CheckPasswordStartupGuard verifies the postgres backend can serve password
+// login without locking everybody out. It applies only when the database
+// already has single sign-on accounts (provisioned by the rh-identity or
+// openshift-oauth backends): fresh installs, which start with the default
+// admin account, are untouched.
+//
+// It refuses when no admin has a password, or when any admin still has the
+// default password. Callers treat a refusal as a startup failure; deployments
+// roll with one replica, so the previous pod keeps serving.
+func (s *PgStore) CheckPasswordStartupGuard(ctx context.Context) error {
+	var ssoCount int
+	err := s.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM auth_users WHERE auth_source IN ('rh-identity', 'openshift-oauth')`,
+	).Scan(&ssoCount)
+	if err != nil {
+		return fmt.Errorf("counting single sign-on users: %w", err)
+	}
+	if ssoCount == 0 {
+		return nil
+	}
+
+	rows, err := s.db.Query(ctx,
+		`SELECT username, COALESCE(password, '') FROM auth_users WHERE is_admin`)
+	if err != nil {
+		return fmt.Errorf("listing admins: %w", err)
+	}
+	defer rows.Close()
+
+	adminWithPassword := false
+	var defaultAdmins []string
+	for rows.Next() {
+		var username, hash string
+		if err := rows.Scan(&username, &hash); err != nil {
+			return fmt.Errorf("scanning admin: %w", err)
+		}
+		if hash == "" {
+			continue
+		}
+		if VerifyPassword(hash, DefaultAdminPassword) {
+			defaultAdmins = append(defaultAdmins, username)
+			continue
+		}
+		adminWithPassword = true
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterating admins: %w", err)
+	}
+
+	if len(defaultAdmins) > 0 {
+		return fmt.Errorf("admin %s still has the default password; change it before switching the install to password login (sign in with single sign-on and set a password from the Users page)", strings.Join(defaultAdmins, ", "))
+	}
+	if !adminWithPassword {
+		return fmt.Errorf("no admin has a password; set one before switching the install to password login (sign in with single sign-on and set a password from the Users page)")
+	}
+	return nil
 }
 
 // SeedUsers inserts users from a config map (username -> hash) without

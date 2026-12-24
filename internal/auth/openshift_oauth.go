@@ -151,7 +151,8 @@ func (s *OpenShiftOAuthStore) ListUsers(ctx context.Context) ([]UserInfo, error)
 			u.username,
 			u.created_at,
 			u.is_admin,
-			COALESCE(s.session_count, 0) as session_count
+			COALESCE(s.session_count, 0) as session_count,
+			u.password IS NOT NULL AS has_password
 		FROM auth_users u
 		LEFT JOIN (
 			SELECT submitter, COUNT(*) as session_count
@@ -167,7 +168,7 @@ func (s *OpenShiftOAuthStore) ListUsers(ctx context.Context) ([]UserInfo, error)
 	users := []UserInfo{}
 	for rows.Next() {
 		var u UserInfo
-		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount); err != nil {
+		if err := rows.Scan(&u.Username, &u.CreatedAt, &u.IsAdmin, &u.SessionCount, &u.HasPassword); err != nil {
 			return nil, fmt.Errorf("scanning user: %w", err)
 		}
 		users = append(users, u)
