@@ -1,0 +1,455 @@
+package releasetag
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// These tests run the real commands: a temporary git repository with a bare
+// remote, and a fake GitHub API. Every case here is one a dry run on main
+// cannot reach.
+
+// fixture is a git repo: main branch checked out at C, a bare origin, and
+// A tagged v0.1.0. B changes code, C changes only docs.
+type fixture struct {
+	dir    string
+	bare   string
+	shaA   string
+	shaB   string
+	shaC   string
+	remote *remote
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	bare := t.TempDir()
+	f := &fixture{dir: dir, bare: bare}
+
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main", "."},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "test"},
+	} {
+		if _, err := Git(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Git(bare, "init", "-q", "--bare", "-b", "main", "."); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(name, content string) {
+		t.Helper()
+		if err := writeGitFile(dir, name, content); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(dir, "add", "-A"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Git(dir, "commit", "-q", "-m", "add "+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("README.md", "hello")
+	write("cmd/bridge/main.go", "package main\n")
+	f.shaA = mustSha(t, dir)
+	if _, err := Git(dir, "tag", "-a", "v0.1.0", "-m", "first", f.shaA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Docs-only change first, so that main's head (shaB) is a code change
+	// with origin/main pointing at it.
+	write("docs/notes.md", "docs only\n")
+	f.shaC = mustSha(t, dir)
+
+	write("internal/foo/bar.go", "package foo\n")
+	f.shaB = mustSha(t, dir)
+
+	if _, err := Git(dir, "remote", "add", "origin", bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(dir, "push", "-q", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(dir, "fetch", "-q", "origin"); err != nil {
+		t.Fatal(err)
+	}
+	f.remote = newRemote(t)
+	return f
+}
+
+func writeGitFile(dir, name, content string) error {
+	return writeFile(dir+"/"+name, content)
+}
+
+func mustSha(t *testing.T, dir string) string {
+	t.Helper()
+	sha, err := Git(dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha
+}
+
+// remote is a fake GitHub API. Behavior is set per test.
+type remote struct {
+	mu        sync.Mutex
+	srv       *httptest.Server
+	releases  map[string]int // tag -> status code (200 release exists)
+	runCount  int            // active release runs
+	pullCount map[string]int // sha -> status code for /pulls
+	labels    map[string][]string
+	checks    []RunInfo
+	dispatched []string
+}
+
+func newRemote(t *testing.T) *remote {
+	r := &remote{
+		releases:  map[string]int{},
+		pullCount: map[string]int{},
+		labels:    map[string][]string{},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		path := req.URL.Path
+		switch {
+		case strings.Contains(path, "/releases/tags/"):
+			tag := path[strings.LastIndex(path, "/")+1:]
+			code, ok := r.releases[tag]
+			if !ok {
+				code = 200
+			}
+			w.WriteHeader(code)
+			if code == 200 {
+				fmt.Fprint(w, `{"tag_name":"`+tag+`"}`)
+			}
+		case strings.Contains(path, "/actions/workflows/release.yml/runs"):
+			if r.runCount > 0 {
+				fmt.Fprint(w, `{"workflow_runs":[{"status":"in_progress"}]}`)
+			} else {
+				fmt.Fprint(w, `{"workflow_runs":[]}`)
+			}
+		case strings.HasSuffix(path, "/dispatches") && req.Method == "POST":
+			var body struct{ Ref string }
+			json.NewDecoder(req.Body).Decode(&body)
+			r.dispatched = append(r.dispatched, body.Ref)
+			w.WriteHeader(204)
+		case strings.Contains(path, "/pulls"):
+			sha := path[strings.Index(path, "/commits/")+len("/commits/"):]
+			sha = sha[:strings.Index(sha, "/")]
+			code, ok := r.pullCount[sha]
+			if !ok {
+				code = 200
+			}
+			w.WriteHeader(code)
+			if code == 200 {
+				var labels []string
+				for _, l := range r.labels[sha] {
+					labels = append(labels, `{"name":`+fmt.Sprintf("%q", l)+`}`)
+				}
+				fmt.Fprintf(w, `[{"labels":[%s]}]`, strings.Join(labels, ","))
+			}
+		case strings.Contains(path, "/check-runs"):
+			var runs []string
+			for _, c := range r.checks {
+				runs = append(runs, fmt.Sprintf(
+					`{"id":%d,"name":%q,"status":%q,"conclusion":%q,"app":{"id":%d}}`,
+					c.ID, c.Name, c.Status, c.Conclusion, c.App.ID))
+			}
+			fmt.Fprintf(w, `{"check_runs":[%s]}`, strings.Join(runs, ","))
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	r.srv = httptest.NewServer(mux)
+	t.Cleanup(r.srv.Close)
+	return r
+}
+
+func (r *remote) client() *Client {
+	return &Client{API: r.srv.URL, Repo: "o/r", Token: "t", HTTP: r.srv.Client()}
+}
+
+func (r *remote) dispatches() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.dispatched...)
+}
+
+func TestDecideUntagged(t *testing.T) {
+	f := newFixture(t)
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Skip || d.Recover || d.Next != "v0.1.1" {
+		t.Fatalf("want next v0.1.1, got %+v", d)
+	}
+}
+
+func TestDecideTaggedCommit(t *testing.T) {
+	f := newFixture(t)
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Skip || !strings.Contains(d.Reason, "already tagged") {
+		t.Fatalf("want skip already tagged, got %+v", d)
+	}
+}
+
+func TestDecideDocsOnly(t *testing.T) {
+	f := newFixture(t)
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Skip || !strings.Contains(d.Reason, "docs") {
+		t.Fatalf("want skip docs-only, got %+v", d)
+	}
+}
+
+func TestDecideMinorLabel(t *testing.T) {
+	f := newFixture(t)
+	f.remote.mu.Lock()
+	f.remote.labels[f.shaB] = []string{"release-minor"}
+	f.remote.mu.Unlock()
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Skip || d.Next != "v0.2.0" || !d.Minor {
+		t.Fatalf("want minor v0.2.0, got %+v", d)
+	}
+}
+
+func TestDecideMinorAPIErrorStops(t *testing.T) {
+	f := newFixture(t)
+	f.remote.mu.Lock()
+	f.remote.pullCount[f.shaB] = 500
+	f.remote.mu.Unlock()
+	_, err := DecideCommit(f.remote.client(), f.dir, f.shaB)
+	if err == nil || !strings.Contains(err.Error(), "pull requests") {
+		t.Fatalf("API error must stop the run, got %v", err)
+	}
+}
+
+func TestDecideStrandedTag(t *testing.T) {
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.2.0"] = 404
+	f.remote.mu.Unlock()
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Recover || d.Next != "v0.2.0" {
+		t.Fatalf("want recover v0.2.0, got %+v", d)
+	}
+}
+
+func TestDecideReleaseStillRunning(t *testing.T) {
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.2.0"] = 404
+	f.remote.runCount = 1
+	f.remote.mu.Unlock()
+	d, err := DecideCommit(f.remote.client(), f.dir, f.shaB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Skip || !strings.Contains(d.Reason, "still running") {
+		t.Fatalf("want skip while release runs, got %+v", d)
+	}
+}
+
+func TestTagDryRun(t *testing.T) {
+	f := newFixture(t)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "DRY RUN") {
+		t.Fatalf("want dry-run message, got %q", msg)
+	}
+	tags, _ := TagsAt(f.dir, f.shaB)
+	if len(tags) != 0 {
+		t.Fatalf("dry run must not tag, got %v", tags)
+	}
+	if len(f.remote.dispatches()) != 0 {
+		t.Fatalf("dry run must not dispatch, got %v", f.remote.dispatches())
+	}
+}
+
+func TestTagRealPushToBareRemote(t *testing.T) {
+	f := newFixture(t)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "tagged v0.1.1") {
+		t.Fatalf("want tagged message, got %q", msg)
+	}
+	// The tag landed on the bare remote, a real push.
+	remoteTags, err := Git(f.bare, "tag", "-l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(remoteTags, "v0.1.1") {
+		t.Fatalf("tag missing on remote: %q", remoteTags)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.1.1" {
+		t.Fatalf("want one dispatch of v0.1.1, got %v", ds)
+	}
+}
+
+func TestTagStrandedTagRecovered(t *testing.T) {
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.2.0"] = 404
+	f.remote.mu.Unlock()
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.2.0", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "release started") {
+		t.Fatalf("want recovery message, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.2.0" {
+		t.Fatalf("want one dispatch of v0.2.0, got %v", ds)
+	}
+}
+
+func TestTagMainMovedStops(t *testing.T) {
+	f := newFixture(t)
+	// Move origin/main past B, then stand on B: superseded.
+	writeGitFile(f.dir, "more.go", "package more\n")
+	if _, err := Git(f.dir, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "commit", "-q", "-m", "newer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "push", "-q", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "checkout", "-q", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg != "" {
+		t.Fatalf("superseded commit must do nothing, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 0 {
+		t.Fatalf("superseded commit must not dispatch, got %v", ds)
+	}
+}
+
+func TestTagRecoverDespiteMainMoved(t *testing.T) {
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	// Move origin/main past B, then stand on B: recovery must ignore it.
+	writeGitFile(f.dir, "more.go", "package more\n")
+	if _, err := Git(f.dir, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "commit", "-q", "-m", "newer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "push", "-q", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "checkout", "-q", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.2.0"] = 404
+	f.remote.mu.Unlock()
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.2.0", false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "release started") {
+		t.Fatalf("recovery must ignore main, got %q", msg)
+	}
+}
+
+func TestTagPrefixNoFalseMatch(t *testing.T) {
+	f := newFixture(t)
+	// v0.1.1 exists at shaB; asking for v0.1 must not match it as a prefix.
+	if _, err := Git(f.dir, "tag", "-a", "v0.1.1", "-m", "x", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.1.1"] = 404
+	f.remote.mu.Unlock()
+	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1", false, true)
+	if err == nil || !strings.Contains(err.Error(), "not v0.1") {
+		t.Fatalf("prefix tag must not match, got err %v", err)
+	}
+}
+
+func TestWaitCIGreen(t *testing.T) {
+	f := newFixture(t)
+	var runs []RunInfo
+	for i, n := range RequiredChecks {
+		runs = append(runs, mkRun(int64(100+i), n, "completed", "success", GitHubActionsAppID))
+	}
+	f.remote.mu.Lock()
+	f.remote.checks = runs
+	f.remote.mu.Unlock()
+	if err := WaitCI(f.remote.client(), f.shaB, 0, 0); err != nil {
+		t.Fatalf("green CI must pass, got %v", err)
+	}
+}
+
+func TestWaitCIFailureStops(t *testing.T) {
+	f := newFixture(t)
+	var runs []RunInfo
+	for i, n := range RequiredChecks {
+		concl := "success"
+		if i == 0 {
+			concl = "failure"
+		}
+		runs = append(runs, mkRun(int64(100+i), n, "completed", concl, GitHubActionsAppID))
+	}
+	f.remote.mu.Lock()
+	f.remote.checks = runs
+	f.remote.mu.Unlock()
+	err := WaitCI(f.remote.client(), f.shaB, 0, 0)
+	if err == nil || !strings.Contains(err.Error(), "failure") {
+		t.Fatalf("failed check must stop, got %v", err)
+	}
+}
+
+func writeFile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(content), 0o644)
+}

@@ -53,6 +53,9 @@ func TestReleaseRelevant(t *testing.T) {
 		"docs/sub/deep/file.txt", // docs/ is whole-tree irrelevant
 		"cmd/release-tag/main.go",
 		"internal/releasetag/releasetag.go",
+		"staging-tests/run.sh",
+		"staging-tests/test.sh",
+		"CODEOWNERS",
 	}
 	for _, f := range relevant {
 		if !ReleaseRelevant(f) {
@@ -81,6 +84,13 @@ func TestDecideSkipsDocsOnly(t *testing.T) {
 	if d.Skip || d.Next != "v0.63.6" {
 		t.Fatalf("code diff must release v0.63.6, got %+v", d)
 	}
+	d, err = Decide("v0.63.5", []string{"staging-tests/run.sh", "CODEOWNERS"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Skip {
+		t.Fatalf("staging-tests/CODEOWNERS-only diff must skip, got %+v", d)
+	}
 	d, err = Decide("v0.63.5", []string{"cmd/bridge/main.go"}, true)
 	if err != nil {
 		t.Fatal(err)
@@ -90,43 +100,99 @@ func TestDecideSkipsDocsOnly(t *testing.T) {
 	}
 }
 
-func TestEvaluateCI(t *testing.T) {
-	green := func() []CIState {
-		var out []CIState
-		for _, n := range RequiredChecks {
-			out = append(out, CIState{Name: n, Status: "completed", Conclusion: "success"})
-		}
-		return out
+func mkRun(id int64, name, status, conclusion string, app int64) RunInfo {
+	var r RunInfo
+	r.ID, r.Name, r.Status, r.Conclusion = id, name, status, conclusion
+	r.App.ID = app
+	return r
+}
+
+func greenRuns() []RunInfo {
+	var out []RunInfo
+	for i, n := range RequiredChecks {
+		out = append(out, mkRun(int64(100+i), n, "completed", "success", GitHubActionsAppID))
 	}
-	if err := EvaluateCI(green(), RequiredChecks); err != nil {
+	return out
+}
+
+func TestEvaluateCIRuns(t *testing.T) {
+	if err := EvaluateCIRuns(greenRuns(), RequiredChecks); err != nil {
 		t.Errorf("all green: got %v, want nil", err)
 	}
 
 	// A skipped suite is not a pass.
-	st := green()
-	st[1] = CIState{Name: RequiredChecks[1], Status: "completed", Conclusion: "skipped"}
-	err := EvaluateCI(st, RequiredChecks)
+	st := greenRuns()
+	st[1] = mkRun(101, RequiredChecks[1], "completed", "skipped", GitHubActionsAppID)
+	err := EvaluateCIRuns(st, RequiredChecks)
 	if err == nil || !strings.Contains(err.Error(), "skipped") {
 		t.Errorf("skipped suite must fail, got %v", err)
 	}
 
 	// Missing and pending checks keep waiting.
-	err = EvaluateCI(green()[:3], RequiredChecks)
+	err = EvaluateCIRuns(greenRuns()[:3], RequiredChecks)
 	if err == nil || !strings.Contains(err.Error(), "waiting") {
 		t.Errorf("missing check must wait, got %v", err)
 	}
-	st = green()
-	st[2] = CIState{Name: RequiredChecks[2], Status: "in_progress"}
-	err = EvaluateCI(st, RequiredChecks)
+	st = greenRuns()
+	st[2] = mkRun(102, RequiredChecks[2], "in_progress", "", GitHubActionsAppID)
+	err = EvaluateCIRuns(st, RequiredChecks)
 	if err == nil || !strings.Contains(err.Error(), "waiting") {
 		t.Errorf("pending check must wait, got %v", err)
 	}
 
 	// Failure stops.
-	st = green()
-	st[0] = CIState{Name: RequiredChecks[0], Status: "completed", Conclusion: "failure"}
-	err = EvaluateCI(st, RequiredChecks)
+	st = greenRuns()
+	st[0] = mkRun(100, RequiredChecks[0], "completed", "failure", GitHubActionsAppID)
+	err = EvaluateCIRuns(st, RequiredChecks)
 	if err == nil || !strings.Contains(err.Error(), "failure") {
 		t.Errorf("failed check must error, got %v", err)
 	}
+}
+
+func TestEvaluateCINewestRunWins(t *testing.T) {
+	// A failed run then a green rerun: newest (highest id) decides, in
+	// either API order. Check runs come back newest first.
+	failedThenGreen := []RunInfo{
+		mkRun(2, "check", "completed", "success", GitHubActionsAppID),
+		mkRun(1, "check", "completed", "failure", GitHubActionsAppID),
+		mkRun(4, "functional-tests-podman", "completed", "success", GitHubActionsAppID),
+		mkRun(3, "functional-tests-podman", "completed", "success", GitHubActionsAppID),
+		mkRun(6, "functional-tests-k8s", "completed", "success", GitHubActionsAppID),
+		mkRun(5, "functional-tests-k8s", "completed", "failure", GitHubActionsAppID),
+		mkRun(8, "dev-container-tests", "completed", "success", GitHubActionsAppID),
+		mkRun(7, "dev-container-tests", "completed", "success", GitHubActionsAppID),
+	}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		runs := shuffle(failedThenGreen, order[0] != 0)
+		if err := EvaluateCIRuns(runs, RequiredChecks); err != nil {
+			t.Errorf("newest run must win (swap=%v): %v", order[0] != 0, err)
+		}
+	}
+
+	// Green then failed rerun: the failure decides.
+	greenThenFailed := []RunInfo{
+		mkRun(2, "check", "completed", "failure", GitHubActionsAppID),
+		mkRun(1, "check", "completed", "success", GitHubActionsAppID),
+	}
+	err := EvaluateCIRuns(greenThenFailed, []string{"check"})
+	if err == nil || !strings.Contains(err.Error(), "failure") {
+		t.Errorf("newest failed run must decide, got %v", err)
+	}
+
+	// Runs from another app do not count, whatever their name.
+	onlyOtherApp := []RunInfo{mkRun(1, "check", "completed", "success", 99999)}
+	err = EvaluateCIRuns(onlyOtherApp, []string{"check"})
+	if err == nil || !strings.Contains(err.Error(), "waiting") {
+		t.Errorf("non-Actions run must not count, got %v", err)
+	}
+}
+
+func shuffle(runs []RunInfo, swap bool) []RunInfo {
+	out := append([]RunInfo(nil), runs...)
+	if swap {
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+	}
+	return out
 }

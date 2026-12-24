@@ -23,9 +23,9 @@ var RequiredChecks = []string{
 type Decision struct {
 	// Skip is true when this commit must not be tagged.
 	Skip bool `json:"skip"`
-	// Recover is true when the commit is already tagged but its release
-	// never started (a run cancelled between tag push and dispatch). The
-	// tag job then dispatches the release without re-deciding.
+	// Recover is true when the latest tag exists but its release never
+	// started (a run cancelled between tag push and dispatch). The tag job
+	// then dispatches the release without re-deciding.
 	Recover bool `json:"recover,omitempty"`
 	// Reason explains a skip (or an empty release reason).
 	Reason string `json:"reason,omitempty"`
@@ -77,15 +77,18 @@ func NextVersion(lastTag string, minor bool) (string, error) {
 }
 
 // ReleaseRelevant reports whether a changed file can ship in a release.
-// Docs, workflows, markdown and this tool itself ship nothing.
+// Docs, workflows, markdown, the staging tests and this tool itself ship
+// nothing.
 func ReleaseRelevant(file string) bool {
-	if strings.HasPrefix(file, "docs/") || strings.HasPrefix(file, ".github/") {
-		return false
+	for _, prefix := range []string{
+		"docs/", ".github/", "staging-tests/",
+		"cmd/release-tag/", "internal/releasetag/",
+	} {
+		if strings.HasPrefix(file, prefix) {
+			return false
+		}
 	}
-	if strings.HasSuffix(file, ".md") {
-		return false
-	}
-	if strings.HasPrefix(file, "cmd/release-tag/") || strings.HasPrefix(file, "internal/releasetag/") {
+	if file == "CODEOWNERS" || strings.HasSuffix(file, ".md") {
 		return false
 	}
 	return true
@@ -117,35 +120,35 @@ func Decide(lastTag string, changedFiles []string, minor bool) (Decision, error)
 	return Decision{Next: next, Last: lastTag, Minor: minor}, nil
 }
 
-// CIState is the conclusion of one check run on a commit.
-type CIState struct {
-	Name       string
-	Status     string // queued, in_progress, completed
-	Conclusion string // success, failure, skipped, ...
-}
-
-// EvaluateCI decides whether the required checks on a commit are green.
-// Missing and pending checks mean "keep waiting". Any completed check whose
-// conclusion is not success — including skipped — is a hard no: a skipped
-// functional suite on main means CI never really ran.
-func EvaluateCI(states []CIState, required []string) error {
-	byName := map[string]CIState{}
-	for _, s := range states {
-		// Keep the newest run per name (re-runs append).
-		byName[s.Name] = s
+// EvaluateCIRuns decides whether the required checks on a commit are green.
+// Only runs from the GitHub Actions app count: anyone with write access can
+// post a plain status with the same context name. When a check has several
+// runs, the one with the highest id (the newest) decides, whatever order
+// the API returned them in. Missing and pending checks mean "keep waiting".
+// Any completed check whose conclusion is not success — including skipped —
+// is a hard no: a skipped functional suite on main means CI never ran.
+func EvaluateCIRuns(runs []RunInfo, required []string) error {
+	byName := map[string]RunInfo{}
+	for _, r := range runs {
+		if r.AppID() != GitHubActionsAppID {
+			continue
+		}
+		if prev, ok := byName[r.Name]; !ok || r.ID > prev.ID {
+			byName[r.Name] = r
+		}
 	}
 	var missing, pending, bad []string
 	for _, name := range required {
-		s, ok := byName[name]
+		r, ok := byName[name]
 		if !ok {
 			missing = append(missing, name)
 			continue
 		}
 		switch {
-		case s.Status != "completed":
+		case r.Status != "completed":
 			pending = append(pending, name)
-		case s.Conclusion != "success":
-			bad = append(bad, name+"("+s.Conclusion+")")
+		case r.Conclusion != "success":
+			bad = append(bad, name+"("+r.Conclusion+")")
 		}
 	}
 	if len(bad) > 0 {

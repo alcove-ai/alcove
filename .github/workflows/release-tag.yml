@@ -1,7 +1,7 @@
 # Release tag: after a merge to main, wait until every CI job on that exact
-# commit is green (the functional suites included; only "success" counts), then
-# tag the release and call the Release workflow directly. A tag pushed with
-# GITHUB_TOKEN starts no other workflows, so the call is explicit.
+# commit is green (the functional suites included; only "success" counts),
+# then tag the release and call the Release workflow directly. A tag pushed
+# with GITHUB_TOKEN starts no other workflows, so the call is explicit.
 #
 # DRY_RUN defaults to true: the workflow prints what it would tag and stops.
 #
@@ -11,9 +11,10 @@
 #   waiting: one release at a time, newest commit wins.
 # - tag has no concurrency group and is never cancelled once started, so a run
 #   cannot die between pushing the tag and starting the release. If it does
-#   anyway, the tag-without-release case is recovered on the next run.
+#   anyway, the stranded latest tag is recovered by the next run.
 #
-# The rules live in cmd/release-tag + internal/releasetag, with tests.
+# The rules live in cmd/release-tag + internal/releasetag, with tests that
+# run the commands against temporary git repositories and a fake API.
 
 name: Release tag
 
@@ -30,6 +31,8 @@ on:
 permissions:
   contents: write
   actions: write
+  checks: read
+  pull-requests: read
 
 env:
   DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
@@ -60,7 +63,10 @@ jobs:
       - name: Decide what to release
         id: decide
         run: |
+          set -euo pipefail
           go run ./cmd/release-tag decide --sha "$GITHUB_SHA" | tee decision.json
+          jq -e . decision.json > /dev/null
+          test -n "$(jq -r '.skip // empty' decision.json)"
           echo "skip=$(jq -r .skip decision.json)" >> "$GITHUB_OUTPUT"
           echo "recover=$(jq -r '.recover // false' decision.json)" >> "$GITHUB_OUTPUT"
           echo "next=$(jq -r 'if .skip then "" else .next end' decision.json)" >> "$GITHUB_OUTPUT"
@@ -68,7 +74,9 @@ jobs:
 
       - name: Wait for CI to be green on the exact commit
         if: steps.decide.outputs.skip != 'true'
-        run: go run ./cmd/release-tag wait-ci --sha "$GITHUB_SHA"
+        run: |
+          set -euo pipefail
+          go run ./cmd/release-tag wait-ci --sha "$GITHUB_SHA"
 
   tag:
     needs: decide
@@ -91,6 +99,8 @@ jobs:
       - name: Tag and start the release
         run: |
           set -euo pipefail
+          git config user.name "release-tag workflow"
+          git config user.email "alcove-bot@users.noreply.github.com"
           args=(--sha "$GITHUB_SHA" --tag "${{ needs.decide.outputs.next }}")
           [ "${{ needs.decide.outputs.recover }}" = "true" ] && args+=(--recover)
           [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
