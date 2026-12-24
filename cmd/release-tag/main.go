@@ -71,6 +71,18 @@ func cmdDecide(args []string) error {
 	if *sha == "" {
 		return fmt.Errorf("--sha is required")
 	}
+	// Optional overrides for the release-run wait, so tests can shrink it
+	// without recompiling. Unset in the workflow.
+	if d := os.Getenv("RELEASE_TAG_WAIT_TIMEOUT"); d != "" {
+		if v, err := time.ParseDuration(d); err == nil {
+			releasetag.SetReleaseWaitTimeout(v)
+		}
+	}
+	if d := os.Getenv("RELEASE_TAG_WAIT_POLL"); d != "" {
+		if v, err := time.ParseDuration(d); err == nil {
+			releasetag.SetReleaseWaitPoll(v)
+		}
+	}
 	c, err := newClient()
 	if err != nil {
 		return err

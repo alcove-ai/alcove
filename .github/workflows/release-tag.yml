@@ -62,21 +62,13 @@ jobs:
 
       - name: Decide what to release
         id: decide
-        run: |
-          set -euo pipefail
-          go run ./cmd/release-tag decide --sha "$GITHUB_SHA" | tee decision.json
-          jq -e . decision.json > /dev/null
-          test -n "$(jq -r '.skip // empty' decision.json)"
-          echo "skip=$(jq -r .skip decision.json)" >> "$GITHUB_OUTPUT"
-          echo "recover=$(jq -r '.recover // false' decision.json)" >> "$GITHUB_OUTPUT"
-          echo "next=$(jq -r 'if .skip then "" else .next end' decision.json)" >> "$GITHUB_OUTPUT"
-          cat decision.json
+        run: .github/scripts/release-tag-decide.sh
 
       - name: Wait for CI to be green on the exact commit
-        if: steps.decide.outputs.skip != 'true'
-        run: |
-          set -euo pipefail
-          go run ./cmd/release-tag wait-ci --sha "$GITHUB_SHA"
+        # Recovery dispatches a release for an older, already-tagged commit;
+        # the CI of the commit this run stands on is irrelevant to it.
+        if: steps.decide.outputs.skip != 'true' && steps.decide.outputs.recover != 'true'
+        run: .github/scripts/release-tag-wait-ci.sh
 
   tag:
     needs: decide
@@ -97,11 +89,7 @@ jobs:
           cache: true
 
       - name: Tag and start the release
-        run: |
-          set -euo pipefail
-          git config user.name "release-tag workflow"
-          git config user.email "alcove-bot@users.noreply.github.com"
-          args=(--sha "$GITHUB_SHA" --tag "${{ needs.decide.outputs.next }}")
-          [ "${{ needs.decide.outputs.recover }}" = "true" ] && args+=(--recover)
-          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
-          go run ./cmd/release-tag tag "${args[@]}"
+        env:
+          NEXT_TAG: ${{ needs.decide.outputs.next }}
+          RECOVER: ${{ needs.decide.outputs.recover }}
+        run: .github/scripts/release-tag-tag.sh

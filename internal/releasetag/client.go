@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -80,7 +81,9 @@ func (c *Client) ReleaseRunActive(tag string) (bool, error) {
 			Status string `json:"status"`
 		} `json:"workflow_runs"`
 	}
-	path := "/repos/" + c.Repo + "/actions/workflows/release.yml/runs?per_page=100&head_branch=" + tag
+	// The query parameter is `branch`: `head_branch` is silently ignored by
+	// GitHub, which would make this return every run of the workflow.
+	path := "/repos/" + c.Repo + "/actions/workflows/release.yml/runs?per_page=100&branch=" + url.PathEscape(tag)
 	if _, err := c.do(http.MethodGet, path, nil, &resp, false); err != nil {
 		return false, err
 	}

@@ -25,14 +25,12 @@ jobs:
     steps:
       - name: Refuse anything but a v* tag ref
         run: |
-          case "$GITHUB_REF" in
-            refs/tags/v[0-9]*.[0-9]*.[0-9]*)
-              ;;
-            *)
-              echo "::error::release.yml must run on a vX.Y.Z tag ref, got $GITHUB_REF"
-              exit 1
-              ;;
-          esac
+          # A shell case pattern cannot express "digits only" ([0-9]* is one
+          # digit followed by anything, so v1x.2.3 would pass); a regex can.
+          if ! [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then
+            echo "::error::release.yml must run on a vX.Y.Z tag ref, got $GITHUB_REF"
+            exit 1
+          fi
 
       - uses: actions/checkout@v6
 
