@@ -3,6 +3,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    # Called by release-tag.yml with --ref <tag>: a tag pushed with
+    # GITHUB_TOKEN triggers no workflows, so the release must be started here.
 
 permissions:
   contents: write
@@ -21,6 +24,16 @@ jobs:
       sha_short: ${{ steps.version.outputs.sha_short }}
     steps:
       - uses: actions/checkout@v6
+
+      - name: Refuse anything but a v* tag ref
+        # After checkout on purpose: the script lives in the repo, so it
+        # exists on the runner only once checkout has run. A shell case
+        # pattern cannot express "digits only" ([0-9]* is one digit followed
+        # by anything, so v1x.2.3 would pass); a regex can. The regex lives
+        # in the script so tests can run it as the workflow does: inside
+        # [[ =~ ]] it must carry a single backslash before the dot, or it
+        # refuses every real tag.
+        run: .github/scripts/release-ref-guard.sh
 
       - uses: actions/setup-go@v6
         with:

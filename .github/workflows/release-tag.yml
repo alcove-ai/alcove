@@ -1,0 +1,117 @@
+# Release tag: after a merge to main, wait until every CI job on that exact
+# commit is green (the functional suites included; only "success" counts),
+# then tag the release and call the Release workflow directly. A tag pushed
+# with GITHUB_TOKEN starts no other workflows, so the call is explicit.
+#
+# Three jobs on purpose:
+# - decide computes the version, recovers a stranded release and waits for
+#   CI. It carries the concurrency group, so a newer commit cancels an older
+#   run that has not finished waiting: one release at a time, newest commit
+#   wins. A recovery decided here is dispatched here too, before wait-ci, so
+#   a red CI on the new commit can never strand an older release again.
+# - tag has no concurrency group and is never cancelled once started, so a
+#   run cannot die between pushing the tag and starting the release. If it
+#   does anyway, the stranded latest tag is recovered by the next run.
+#
+# DRY_RUN: a push to main releases for real only once the repository
+# variable RELEASE_TAG_LIVE is "true"; until then every push is a dry run,
+# because merging this workflow is itself a push to main that must not tag a
+# real release with code that has never run. After one good dry run on main
+# the variable is set, and pushes release for real. A manual workflow_dispatch
+# can also dry-run (its input defaults to true) so a person can rehearse the
+# decide-and-tag pass without tagging anything.
+#
+# The rules live in cmd/release-tag + internal/releasetag, with tests that
+# run the commands against temporary git repositories and a fake API.
+
+name: Release tag
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print what would be tagged without tagging it"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+  checks: read
+  pull-requests: read
+
+env:
+  DRY_RUN: ${{ (github.event_name == 'push' && vars.RELEASE_TAG_LIVE != 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: release-tag
+      cancel-in-progress: true
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+      recover: ${{ steps.decide.outputs.recover }}
+      recover_tag: ${{ steps.decide.outputs.recover_tag }}
+      next: ${{ steps.decide.outputs.next }}
+      last: ${{ steps.decide.outputs.last }}
+      minor: ${{ steps.decide.outputs.minor }}
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Decide what to release
+        id: decide
+        run: .github/scripts/release-tag-decide.sh
+
+      - name: Recover a stranded release
+        # Runs before wait-ci on purpose: the recovery of an older release
+        # must not gate on, or die with, the new commit's CI.
+        if: steps.decide.outputs.recover == 'true'
+        env:
+          RECOVER_TAG: ${{ steps.decide.outputs.recover_tag }}
+        run: .github/scripts/release-tag-recover.sh
+
+      - name: Wait for CI to be green on the exact commit
+        # A recovery does not excuse the current commit from CI: its own
+        # release still needs green checks before it is tagged.
+        if: steps.decide.outputs.skip != 'true'
+        run: .github/scripts/release-tag-wait-ci.sh
+
+  tag:
+    needs: decide
+    # Runs whenever the commit itself gets a release; a recovery-only run
+    # (skip=true, recover=true) dispatched its release in the decide job.
+    if: needs.decide.outputs.skip != 'true'
+    # No concurrency group: never cancelled once started.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Tag and start the release
+        env:
+          NEXT_TAG: ${{ needs.decide.outputs.next }}
+          LAST_TAG: ${{ needs.decide.outputs.last }}
+          MINOR: ${{ needs.decide.outputs.minor }}
+        run: .github/scripts/release-tag-tag.sh
