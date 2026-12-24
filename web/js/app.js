@@ -3962,12 +3962,19 @@
                 const created = formatTime(u.created_at || u.created);
                 const isUserAdmin = u.is_admin || false;
                 const sessionCount = u.session_count || 0;
+                const hasPassword = !!u.has_password;
                 const isSelf = username === currentUser;
                 const roleBadge = isUserAdmin
                     ? '<span class="badge badge-running">admin</span>'
                     : '<span class="badge">user</span>';
+                const passwordBadge = hasPassword
+                    ? '<span class="badge badge-running">set</span>'
+                    : '<span class="badge">not set</span>';
                 const selfLabel = isSelf ? ' <em>(you)</em>' : '';
 
+                // In rh-identity mode an admin sets passwords from this page
+                // (including their own account), so the button shows for self too.
+                const pwLabel = hasPassword ? 'Reset Password' : 'Set Password';
                 let actions = '';
                 if (!isSelf) {
                     if (isUserAdmin) {
@@ -3976,13 +3983,16 @@
                         actions += '<button class="btn btn-small btn-outline toggle-admin-btn" data-username="' + escapeHtml(username) + '" data-admin="false">Make Admin</button> ';
                     }
                     actions += '<button class="btn btn-small btn-outline delete-user-btn" data-username="' + escapeHtml(username) + '" style="color:var(--status-error);border-color:var(--status-error);">Delete</button>';
-                    actions += ' <button class="btn btn-small btn-outline reset-pw-btn" data-username="' + escapeHtml(username) + '">Reset Password</button>';
+                    actions += ' <button class="btn btn-small btn-outline reset-pw-btn" data-username="' + escapeHtml(username) + '">' + pwLabel + '</button>';
+                } else if (rhIdentityMode) {
+                    actions += '<button class="btn btn-small btn-outline reset-pw-btn" data-username="' + escapeHtml(username) + '">' + pwLabel + '</button>';
                 }
 
                 return '<tr>' +
                     '<td>' + escapeHtml(username) + selfLabel + '</td>' +
                     '<td>' + escapeHtml(created) + '</td>' +
                     '<td>' + roleBadge + '</td>' +
+                    '<td>' + passwordBadge + '</td>' +
                     '<td>' + sessionCount + '</td>' +
                     '<td>' + actions + '</td>' +
                     '</tr>';
@@ -4053,7 +4063,7 @@
         } catch (err) {
             hide(loading);
             if (err.message !== 'unauthorized' && err.message !== 'auth-error') {
-                tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--status-error);">Failed to load users.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--status-error);">Failed to load users.</td></tr>';
             }
         }
     }

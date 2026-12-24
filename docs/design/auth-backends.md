@@ -96,6 +96,11 @@ Key behaviors:
   When a user matching this list is provisioned, they receive the admin flag.
 - **Admin management:** After bootstrap, existing admins can promote or demote
   users from the dashboard (same UI as other backends).
+- **Password setting:** Admins can set a password for their own account and
+  for others from the Users page. Login still runs through the trusted header;
+  the password is stored so the same account works with the postgres backend
+  once the install switches to it. The user list shows whether each account
+  has a password (never the hash).
 
 #### TBR Association Schema
 
@@ -186,6 +191,20 @@ POST   /api/v1/users              — create user
 DELETE /api/v1/users/{username}   — delete user
 PUT    /api/v1/users/{username}/password — change password
 ```
+
+The users API also works with the rh-identity and openshift-oauth backends
+(user list, delete, admin flag, and password setting); only user creation is
+refused there because users are auto-provisioned.
+
+## Startup guard (postgres backend)
+
+When Bridge starts with `AUTH_BACKEND=postgres` on a database that already has
+single sign-on accounts (provisioned by the rh-identity or openshift-oauth
+backends), it refuses to start if no admin has a password, or if any admin
+still has the default password. A refused start keeps the previous pod serving
+(deployments roll with one replica), so nobody is locked out. Databases
+without single sign-on accounts — including fresh installs with the default
+admin — are untouched.
 
 ## Files
 

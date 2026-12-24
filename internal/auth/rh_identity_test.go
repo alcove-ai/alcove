@@ -451,23 +451,29 @@ func TestRHIdentityStore_CreateUser_ReturnsError(t *testing.T) {
 	}
 }
 
-func TestRHIdentityStore_ChangePassword_ReturnsError(t *testing.T) {
+// ChangePassword and VerifyUserPassword are database-backed now (an SSO admin
+// can set a password while login runs through the trusted header), so with a
+// nil database they panic instead of refusing up front. The error paths on a
+// real database (unknown user, wrong password) are covered by the
+// database-backed tests in cmd/bridge.
+func TestRHIdentityStore_ChangePassword_NilDBPanics(t *testing.T) {
 	store := NewRHIdentityStore(nil)
-	err := store.ChangePassword(nil, "user", "newpass")
-	if err == nil {
-		t.Fatal("expected error from ChangePassword, got nil")
-	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic from ChangePassword with nil database")
+		}
+	}()
+	_ = store.ChangePassword(nil, "user", "newpass")
 }
 
-func TestRHIdentityStore_VerifyUserPassword_ReturnsError(t *testing.T) {
+func TestRHIdentityStore_VerifyUserPassword_NilDBPanics(t *testing.T) {
 	store := NewRHIdentityStore(nil)
-	ok, err := store.VerifyUserPassword(nil, "user", "pass")
-	if err == nil {
-		t.Fatal("expected error from VerifyUserPassword, got nil")
-	}
-	if ok {
-		t.Fatal("expected false from VerifyUserPassword")
-	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic from VerifyUserPassword with nil database")
+		}
+	}()
+	_, _ = store.VerifyUserPassword(nil, "user", "pass")
 }
 
 // --- Interface compliance checks (compile-time) ---

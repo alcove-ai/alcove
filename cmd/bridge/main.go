@@ -138,6 +138,13 @@ func main() {
 		if resetPw := os.Getenv("ADMIN_RESET_PASSWORD"); resetPw != "" {
 			applyAdminReset(context.Background(), pgStore, users, resetPw)
 		}
+		// Refuse to serve password login when the database has single sign-on
+		// accounts but no admin could sign in (no password, or a default one).
+		// The deployment rolls with one replica, so a refused start leaves the
+		// previous pod serving and nobody is locked out.
+		if err := pgStore.CheckPasswordStartupGuard(context.Background()); err != nil {
+			log.Fatalf("auth backend startup guard: %v", err)
+		}
 		store = pgStore
 		if m, ok := store.(auth.UserManager); ok {
 			mgr = m
