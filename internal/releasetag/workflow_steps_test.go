@@ -45,8 +45,10 @@ func newScriptFixture(t *testing.T) *fixture {
 		"internal/releasetag/commands.go",
 		"internal/releasetag/git.go",
 		"internal/releasetag/releasetag.go",
+		".github/scripts/release-ref-guard.sh",
 		".github/scripts/release-tag-decide.sh",
 		".github/scripts/release-tag-wait-ci.sh",
+		".github/scripts/release-tag-recover.sh",
 		".github/scripts/release-tag-tag.sh",
 	} {
 		b, err := os.ReadFile(filepath.Join(root, p))
@@ -58,8 +60,10 @@ func newScriptFixture(t *testing.T) *fixture {
 		}
 	}
 	for _, s := range []string{
+		".github/scripts/release-ref-guard.sh",
 		".github/scripts/release-tag-decide.sh",
 		".github/scripts/release-tag-wait-ci.sh",
+		".github/scripts/release-tag-recover.sh",
 		".github/scripts/release-tag-tag.sh",
 	} {
 		if err := os.Chmod(filepath.Join(f.dir, s), 0o755); err != nil {
@@ -147,7 +151,7 @@ func TestWorkflowStepsSkipFalse(t *testing.T) {
 
 	// tag: a real push to the bare remote and a dispatch.
 	env = scriptEnv(t, f, sha, map[string]string{
-		"NEXT_TAG": outs["next"], "RECOVER": "false", "DRY_RUN": "false",
+		"NEXT_TAG": outs["next"], "LAST_TAG": outs["last"], "MINOR": outs["minor"], "DRY_RUN": "false",
 	})
 	msg := runScriptEnv(t, f, "release-tag-tag.sh", env)
 	if !strings.Contains(msg, "tagged v0.1.1") {
@@ -205,18 +209,97 @@ func TestWorkflowStepsRecovery(t *testing.T) {
 	env := scriptEnv(t, f, sha, nil)
 	runScriptEnv(t, f, "release-tag-decide.sh", env)
 	outs := readOutputs(t, env)
-	if outs["skip"] != "false" || outs["recover"] != "true" || outs["next"] != "v0.2.0" {
-		t.Fatalf("want recover=true next=v0.2.0, got %v", outs)
+	// One decision carries both halves: recover the stranded v0.2.0 AND
+	// decide the current commit, which changed code and gets v0.2.1.
+	if outs["skip"] != "false" || outs["recover"] != "true" ||
+		outs["recover_tag"] != "v0.2.0" || outs["next"] != "v0.2.1" || outs["last"] != "v0.2.0" {
+		t.Fatalf("want recover v0.2.0 and next v0.2.1, got %v", outs)
 	}
 
-	// The tag job with RECOVER=true dispatches the stranded tag's release;
-	// wait-ci is skipped by the workflow's `if` (recover != true check).
+	// The recover step runs in the decide job, before wait-ci, so a red CI
+	// on the new commit cannot strand the recovery.
 	env = scriptEnv(t, f, sha, map[string]string{
-		"NEXT_TAG": outs["next"], "RECOVER": "true", "DRY_RUN": "false",
+		"RECOVER_TAG": outs["recover_tag"], "DRY_RUN": "false",
 	})
-	msg := runScriptEnv(t, f, "release-tag-tag.sh", env)
+	msg := runScriptEnv(t, f, "release-tag-recover.sh", env)
 	if !strings.Contains(msg, "release started") {
 		t.Fatalf("want release started, got %q", msg)
+	}
+
+	// wait-ci runs for the current commit (skip=false), then the tag job
+	// tags v0.2.1.
+	var runs []RunInfo
+	for i, n := range RequiredChecks {
+		runs = append(runs, mkRun(int64(300+i), n, "completed", "success", GitHubActionsAppID))
+	}
+	f.remote.mu.Lock()
+	f.remote.checks = runs
+	f.remote.mu.Unlock()
+	env = scriptEnv(t, f, sha, nil)
+	runScriptEnv(t, f, "release-tag-wait-ci.sh", env)
+
+	env = scriptEnv(t, f, sha, map[string]string{
+		"NEXT_TAG": outs["next"], "LAST_TAG": outs["last"], "MINOR": outs["minor"], "DRY_RUN": "false",
+	})
+	msg = runScriptEnv(t, f, "release-tag-tag.sh", env)
+	if !strings.Contains(msg, "tagged v0.2.1") {
+		t.Fatalf("want tagged v0.2.1, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 2 || ds[0] != "v0.2.0" || ds[1] != "v0.2.1" {
+		t.Fatalf("want dispatches v0.2.0 then v0.2.1, got %v", ds)
+	}
+	remoteTags, err := Git(f.bare, "tag", "-l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"v0.2.0", "v0.2.1"} {
+		if !strings.Contains(remoteTags, want) {
+			t.Fatalf("tag %s missing on remote: %q", want, remoteTags)
+		}
+	}
+}
+
+func TestWorkflowStepsRecoverOnlyDocsCommit(t *testing.T) {
+	// A stranded tag with a docs-only commit on main: the recovery still
+	// runs (skip=true would keep the tag job from running, so the recover
+	// step must live in the decide job).
+	f := newScriptFixture(t)
+	// The stranded tag sits at main's head; the new commit changes only
+	// docs, so it must not be tagged.
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", mustSha(t, f.dir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "push", "-q", "origin", "v0.2.0"); err != nil {
+		t.Fatal(err)
+	}
+	writeGitFile(f.dir, "docs/only.md", "docs\n")
+	if _, err := Git(f.dir, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "commit", "-q", "-m", "docs"); err != nil {
+		t.Fatal(err)
+	}
+	sha := mustSha(t, f.dir)
+	if _, err := Git(f.dir, "push", "-q", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.2.0"] = 404
+	f.remote.mu.Unlock()
+
+	env := scriptEnv(t, f, sha, nil)
+	runScriptEnv(t, f, "release-tag-decide.sh", env)
+	outs := readOutputs(t, env)
+	if outs["skip"] != "true" || outs["recover"] != "true" || outs["next"] != "" {
+		t.Fatalf("want skip=true recover=true and no next, got %v", outs)
+	}
+
+	env = scriptEnv(t, f, sha, map[string]string{
+		"RECOVER_TAG": outs["recover_tag"], "DRY_RUN": "false",
+	})
+	msg := runScriptEnv(t, f, "release-tag-recover.sh", env)
+	if !strings.Contains(msg, "release started") {
+		t.Fatalf("want the recovery to run despite skip=true, got %q", msg)
 	}
 	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.2.0" {
 		t.Fatalf("want one dispatch of v0.2.0, got %v", ds)
@@ -225,8 +308,8 @@ func TestWorkflowStepsRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(remoteTags, "v0.1.1") {
-		t.Fatalf("recovery must not tag anything new, got %q", remoteTags)
+	if strings.Contains(remoteTags, "v0.2.1") {
+		t.Fatalf("a docs-only commit must not be tagged, got %q", remoteTags)
 	}
 }
 
@@ -269,8 +352,33 @@ func TestWorkflowStepsDecideWaitsForReleaseRun(t *testing.T) {
 		t.Fatalf("expected a recover decision, got %q", msg)
 	}
 	outs := readOutputs(t, env)
-	if outs["recover"] != "true" || outs["next"] != "v0.2.0" {
-		t.Fatalf("want recover=true next=v0.2.0, got %v", outs)
+	if outs["recover"] != "true" || outs["recover_tag"] != "v0.2.0" || outs["next"] != "v0.2.1" {
+		t.Fatalf("want recover v0.2.0 and next v0.2.1, got %v", outs)
+	}
+}
+
+func TestRefGuard(t *testing.T) {
+	// The guard runs as a script so the test feeds it exactly what the
+	// workflow feeds it. The regex must carry a single backslash before the
+	// dot: a double one refuses every real tag, and a shell case pattern
+	// would accept v1x.2.3.
+	f := newScriptFixture(t)
+	for _, good := range []string{"refs/tags/v0.63.6", "refs/tags/v1.2.3", "refs/tags/v10.20.30"} {
+		env := scriptEnv(t, f, "x", map[string]string{"GITHUB_REF": good})
+		runScriptEnv(t, f, "release-ref-guard.sh", env)
+	}
+	for _, bad := range []string{
+		"refs/tags/v1x.2.3", "refs/tags/v0.63", "refs/tags/v0.63.6.7",
+		"refs/tags/v0.63.6-rc1", "refs/heads/main", "refs/tags/main",
+	} {
+		env := scriptEnv(t, f, "x", map[string]string{"GITHUB_REF": bad})
+		cmd := exec.Command("bash", ".github/scripts/release-ref-guard.sh")
+		cmd.Dir = f.dir
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("ref %q must be refused, output %q", bad, out)
+		}
 	}
 }
 

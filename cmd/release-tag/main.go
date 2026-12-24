@@ -116,6 +116,8 @@ func cmdTag(args []string) error {
 	fs := flag.NewFlagSet("tag", flag.ExitOnError)
 	sha := fs.String("sha", "", "the commit to tag")
 	tag := fs.String("tag", "", "the tag to create or recover")
+	last := fs.String("last", "", "the latest tag the decided version was based on; the version is reworked from the repository when it has moved")
+	minor := fs.Bool("minor", false, "the decided version was a minor bump; kept when the version is reworked")
 	dir := fs.String("dir", ".", "the repository to run git in")
 	recovering := fs.Bool("recover", false, "the tag exists and only the release is missing; skip the newest-wins check")
 	dryRun := fs.Bool("dry-run", false, "print what would happen and change nothing")
@@ -127,7 +129,7 @@ func cmdTag(args []string) error {
 	if err != nil {
 		return err
 	}
-	msg, err := releasetag.TagAndRelease(c, *dir, *sha, *tag, *dryRun, *recovering)
+	msg, err := releasetag.TagAndRelease(c, *dir, *sha, *tag, *last, *minor, *dryRun, *recovering)
 	if err != nil {
 		return err
 	}

@@ -107,6 +107,7 @@ type remote struct {
 	srv             *httptest.Server
 	releases        map[string]int // tag -> status code (200 release exists)
 	runCount        int            // active release runs
+	runStatus       string         // status of an active run; default in_progress
 	activeBranch    string         // tag whose release run is active
 	runsQueried     int            // queries the runs endpoint has served
 	runsExpireAfter int            // after this many queries, no active runs
@@ -121,6 +122,7 @@ func newRemote(t *testing.T) *remote {
 		releases:  map[string]int{},
 		pullCount: map[string]int{},
 		labels:    map[string][]string{},
+		runStatus: "in_progress",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
@@ -149,7 +151,7 @@ func newRemote(t *testing.T) *remote {
 				active = false
 			}
 			if active {
-				fmt.Fprint(w, `{"workflow_runs":[{"status":"in_progress"}]}`)
+				fmt.Fprintf(w, `{"workflow_runs":[{"status":%q}]}`, r.runStatus)
 			} else {
 				fmt.Fprint(w, `{"workflow_runs":[]}`)
 			}
@@ -270,8 +272,10 @@ func TestDecideStrandedTag(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !d.Recover || d.Next != "v0.2.0" {
-		t.Fatalf("want recover v0.2.0, got %+v", d)
+	// The run stands on the tagged commit itself: recover it, and nothing
+	// new to tag.
+	if !d.Recover || d.RecoverTag != "v0.2.0" || !d.Skip || d.Next != "" {
+		t.Fatalf("want recover v0.2.0 and skip, got %+v", d)
 	}
 }
 
@@ -297,7 +301,7 @@ func TestDecideWaitsForActiveReleaseRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !d.Recover || d.Next != "v0.2.0" {
+	if !d.Recover || d.RecoverTag != "v0.2.0" || !d.Skip {
 		t.Fatalf("want recover v0.2.0 after waiting, got %+v", d)
 	}
 }
@@ -337,14 +341,158 @@ func TestDecideReleaseRunOnOtherTagDoesNotCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !d.Recover || d.Next != "v0.2.0" {
+	if !d.Recover || d.RecoverTag != "v0.2.0" || !d.Skip {
 		t.Fatalf("want recover v0.2.0, got %+v", d)
+	}
+}
+
+func TestDecideWaitsDespiteExistingReleasePage(t *testing.T) {
+	// The release object exists but its workflow run has not finished: the
+	// decide must wait it out instead of tagging the next version and
+	// dispatching a second release while the first is still building.
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.2.0", "-m", "second", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	writeGitFile(f.dir, "newer.go", "package newer\n")
+	if _, err := Git(f.dir, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "commit", "-q", "-m", "newer"); err != nil {
+		t.Fatal(err)
+	}
+	sha := mustSha(t, f.dir)
+	oldTimeout, oldPoll := releaseWaitTimeout, releaseWaitPoll
+	releaseWaitTimeout, releaseWaitPoll = time.Minute, time.Millisecond
+	t.Cleanup(func() { releaseWaitTimeout, releaseWaitPoll = oldTimeout, oldPoll })
+	// v0.2.0's release page exists (200) and its run is active until the
+	// first poll answers.
+	f.remote.mu.Lock()
+	f.remote.runCount = 1
+	f.remote.activeBranch = "v0.2.0"
+	f.remote.runsExpireAfter = 1
+	f.remote.mu.Unlock()
+	d, err := DecideCommit(f.remote.client(), f.dir, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Skip || d.Recover || d.Next != "v0.2.1" {
+		t.Fatalf("want next v0.2.1 after waiting out the active run, got %+v", d)
+	}
+	f.remote.mu.Lock()
+	queried := f.remote.runsQueried
+	f.remote.mu.Unlock()
+	if queried < 2 {
+		t.Fatalf("decide must poll the release run at least twice, polled %d", queried)
+	}
+}
+
+func TestReleaseRunPendingStatusCountsAsActive(t *testing.T) {
+	// requested, waiting and pending are all runs that have not finished;
+	// only "completed" counts as done. Otherwise a release can be dispatched
+	// twice.
+	f := newFixture(t)
+	for _, status := range []string{"requested", "waiting", "pending", "queued", "in_progress"} {
+		f.remote.mu.Lock()
+		f.remote.runCount = 1
+		f.remote.runStatus = status
+		f.remote.activeBranch = "v0.1.0"
+		f.remote.mu.Unlock()
+		active, err := f.remote.client().ReleaseRunActive("v0.1.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !active {
+			t.Fatalf("status %q must count as active", status)
+		}
+	}
+	f.remote.mu.Lock()
+	f.remote.runStatus = "completed"
+	f.remote.mu.Unlock()
+	active, err := f.remote.client().ReleaseRunActive("v0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active {
+		t.Fatal("completed must not count as active")
+	}
+}
+
+func TestTagVersionRecomputedAfterRace(t *testing.T) {
+	// Another run took v0.1.1 between decide and tag: the tag job works the
+	// version out again from what the repository holds now and tags v0.1.2,
+	// so this merge still gets a release instead of failing on the name.
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.1.1", "-m", "race", f.shaC); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "push", "-q", "origin", "v0.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "tagged v0.1.2") {
+		t.Fatalf("want the recomputed tag v0.1.2, got %q", msg)
+	}
+	remoteTags, err := Git(f.bare, "tag", "-l")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(remoteTags, "v0.1.2") {
+		t.Fatalf("v0.1.2 missing on remote: %q", remoteTags)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.1.2" {
+		t.Fatalf("want one dispatch of v0.1.2, got %v", ds)
+	}
+}
+
+func TestTagSameShaTaggedUnderOtherName(t *testing.T) {
+	// This commit is already tagged under another name (a run that won the
+	// version race on this very commit): never tag a commit twice. With the
+	// release missing, dispatch the existing tag; with it there, nothing
+	// needs doing.
+	f := newFixture(t)
+	if _, err := Git(f.dir, "tag", "-a", "v0.1.1", "-m", "x", f.shaB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(f.dir, "push", "-q", "origin", "v0.1.1"); err != nil {
+		t.Fatal(err)
+	}
+	f.remote.mu.Lock()
+	f.remote.releases["v0.1.1"] = 404
+	f.remote.mu.Unlock()
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.2", "v0.1.0", false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "v0.1.1") || !strings.Contains(msg, "release started") {
+		t.Fatalf("want the existing tag's release dispatched, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.1.1" {
+		t.Fatalf("want one dispatch of v0.1.1, got %v", ds)
+	}
+
+	f.remote.mu.Lock()
+	f.remote.releases["v0.1.1"] = 200
+	f.remote.dispatched = nil
+	f.remote.mu.Unlock()
+	msg, err = TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.2", "v0.1.0", false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "nothing to do") {
+		t.Fatalf("want nothing to do when the release exists, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 0 {
+		t.Fatalf("nothing to dispatch when the release exists, got %v", ds)
 	}
 }
 
 func TestTagDryRun(t *testing.T) {
 	f := newFixture(t)
-	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", true, false)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +510,7 @@ func TestTagDryRun(t *testing.T) {
 
 func TestTagRealPushToBareRemote(t *testing.T) {
 	f := newFixture(t)
-	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +552,7 @@ func TestTagStrandedTagRecovered(t *testing.T) {
 	f.remote.mu.Lock()
 	f.remote.releases["v0.2.0"] = 404
 	f.remote.mu.Unlock()
-	msg, err := TagAndRelease(f.remote.client(), f.dir, newSha, "v0.2.0", false, true)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, newSha, "v0.2.0", "", false, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +588,7 @@ func TestTagMainMovedStops(t *testing.T) {
 	if _, err := Git(f.dir, "checkout", "-q", f.shaB); err != nil {
 		t.Fatal(err)
 	}
-	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +624,7 @@ func TestTagRecoverDespiteMainMoved(t *testing.T) {
 	f.remote.mu.Lock()
 	f.remote.releases["v0.2.0"] = 404
 	f.remote.mu.Unlock()
-	msg, err := TagAndRelease(f.remote.client(), f.dir, newSha, "v0.2.0", false, true)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, newSha, "v0.2.0", "", false, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,7 +643,7 @@ func TestTagPrefixNoFalseMatch(t *testing.T) {
 	f.remote.mu.Lock()
 	f.remote.releases["v0.1.1"] = 404
 	f.remote.mu.Unlock()
-	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1", false, true)
+	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1", "", false, false, true)
 	if err == nil || !strings.Contains(err.Error(), "does not exist") {
 		t.Fatalf("prefix tag must not match, got err %v", err)
 	}
@@ -514,7 +662,7 @@ func TestTagSameShaRerunDispatches(t *testing.T) {
 	f.remote.mu.Lock()
 	f.remote.releases["v0.1.1"] = 404
 	f.remote.mu.Unlock()
-	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +678,7 @@ func TestTagNameTakenElsewhereRefused(t *testing.T) {
 	if _, err := Git(f.dir, "tag", "-a", "v0.1.1", "-m", "x", f.shaC); err != nil {
 		t.Fatal(err)
 	}
-	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", false, false)
+	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "", false, false, false)
 	if err == nil || !strings.Contains(err.Error(), "refusing to move it") {
 		t.Fatalf("tag taken elsewhere must be refused, got %v", err)
 	}

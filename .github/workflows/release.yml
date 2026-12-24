@@ -24,13 +24,12 @@ jobs:
       sha_short: ${{ steps.version.outputs.sha_short }}
     steps:
       - name: Refuse anything but a v* tag ref
-        run: |
-          # A shell case pattern cannot express "digits only" ([0-9]* is one
-          # digit followed by anything, so v1x.2.3 would pass); a regex can.
-          if ! [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]; then
-            echo "::error::release.yml must run on a vX.Y.Z tag ref, got $GITHUB_REF"
-            exit 1
-          fi
+        # A shell case pattern cannot express "digits only" ([0-9]* is one
+        # digit followed by anything, so v1x.2.3 would pass); a regex can.
+        # The regex lives in the script so tests can run it as the workflow
+        # does: inside [[ =~ ]] it must carry a single backslash before the
+        # dot, or it refuses every real tag.
+        run: .github/scripts/release-ref-guard.sh
 
       - uses: actions/checkout@v6
 

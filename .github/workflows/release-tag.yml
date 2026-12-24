@@ -3,15 +3,19 @@
 # then tag the release and call the Release workflow directly. A tag pushed
 # with GITHUB_TOKEN starts no other workflows, so the call is explicit.
 #
-# DRY_RUN defaults to true: the workflow prints what it would tag and stops.
+# Three jobs on purpose:
+# - decide computes the version, recovers a stranded release and waits for
+#   CI. It carries the concurrency group, so a newer commit cancels an older
+#   run that has not finished waiting: one release at a time, newest commit
+#   wins. A recovery decided here is dispatched here too, before wait-ci, so
+#   a red CI on the new commit can never strand an older release again.
+# - tag has no concurrency group and is never cancelled once started, so a
+#   run cannot die between pushing the tag and starting the release. If it
+#   does anyway, the stranded latest tag is recovered by the next run.
 #
-# Two jobs on purpose:
-# - decide computes the version and waits for CI. It carries the concurrency
-#   group, so a newer commit cancels an older run that has not finished
-#   waiting: one release at a time, newest commit wins.
-# - tag has no concurrency group and is never cancelled once started, so a run
-#   cannot die between pushing the tag and starting the release. If it does
-#   anyway, the stranded latest tag is recovered by the next run.
+# DRY_RUN: a push to main releases for real. Only a manual workflow_dispatch
+# can dry-run (its input defaults to true), so a person can rehearse the
+# decide-and-tag pass without tagging anything.
 #
 # The rules live in cmd/release-tag + internal/releasetag, with tests that
 # run the commands against temporary git repositories and a fake API.
@@ -35,7 +39,7 @@ permissions:
   pull-requests: read
 
 env:
-  DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
 
 jobs:
   decide:
@@ -47,7 +51,10 @@ jobs:
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
       recover: ${{ steps.decide.outputs.recover }}
+      recover_tag: ${{ steps.decide.outputs.recover_tag }}
       next: ${{ steps.decide.outputs.next }}
+      last: ${{ steps.decide.outputs.last }}
+      minor: ${{ steps.decide.outputs.minor }}
     env:
       GITHUB_TOKEN: ${{ github.token }}
     steps:
@@ -64,14 +71,24 @@ jobs:
         id: decide
         run: .github/scripts/release-tag-decide.sh
 
+      - name: Recover a stranded release
+        # Runs before wait-ci on purpose: the recovery of an older release
+        # must not gate on, or die with, the new commit's CI.
+        if: steps.decide.outputs.recover == 'true'
+        env:
+          RECOVER_TAG: ${{ steps.decide.outputs.recover_tag }}
+        run: .github/scripts/release-tag-recover.sh
+
       - name: Wait for CI to be green on the exact commit
-        # Recovery dispatches a release for an older, already-tagged commit;
-        # the CI of the commit this run stands on is irrelevant to it.
-        if: steps.decide.outputs.skip != 'true' && steps.decide.outputs.recover != 'true'
+        # A recovery does not excuse the current commit from CI: its own
+        # release still needs green checks before it is tagged.
+        if: steps.decide.outputs.skip != 'true'
         run: .github/scripts/release-tag-wait-ci.sh
 
   tag:
     needs: decide
+    # Runs whenever the commit itself gets a release; a recovery-only run
+    # (skip=true, recover=true) dispatched its release in the decide job.
     if: needs.decide.outputs.skip != 'true'
     # No concurrency group: never cancelled once started.
     runs-on: ubuntu-latest
@@ -91,5 +108,6 @@ jobs:
       - name: Tag and start the release
         env:
           NEXT_TAG: ${{ needs.decide.outputs.next }}
-          RECOVER: ${{ needs.decide.outputs.recover }}
+          LAST_TAG: ${{ needs.decide.outputs.last }}
+          MINOR: ${{ needs.decide.outputs.minor }}
         run: .github/scripts/release-tag-tag.sh

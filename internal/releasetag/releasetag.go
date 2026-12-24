@@ -24,9 +24,14 @@ type Decision struct {
 	// Skip is true when this commit must not be tagged.
 	Skip bool `json:"skip"`
 	// Recover is true when the latest tag exists but its release never
-	// started (a run cancelled between tag push and dispatch). The tag job
-	// then dispatches the release without re-deciding.
+	// started (a run cancelled between tag push and dispatch). The recover
+	// step then dispatches the release without re-deciding.
 	Recover bool `json:"recover,omitempty"`
+	// RecoverTag is the stranded tag whose release must be dispatched.
+	// Recovery and a fresh decision for the current commit are not mutually
+	// exclusive: the run recovers the old release and still decides whether
+	// the commit it stands on needs a new one.
+	RecoverTag string `json:"recover_tag,omitempty"`
 	// Reason explains a skip (or an empty release reason).
 	Reason string `json:"reason,omitempty"`
 	// Next is the version to tag (v-prefixed), set when Skip is false.

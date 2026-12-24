@@ -18,8 +18,7 @@ var (
 func SetReleaseWaitTimeout(d time.Duration) { releaseWaitTimeout = d }
 func SetReleaseWaitPoll(d time.Duration)    { releaseWaitPoll = d }
 
-// waitForReleaseRun blocks while a release run for the tag is queued or in
-// progress.
+// waitForReleaseRun blocks while a release run for the tag has not finished.
 func waitForReleaseRun(c *Client, tag string) error {
 	deadline := time.Now().Add(releaseWaitTimeout)
 	for {
@@ -40,11 +39,15 @@ func waitForReleaseRun(c *Client, tag string) error {
 // DecideCommit puts the decide rule together for one commit:
 //   - the latest tag's release may be missing (a run cancelled between tag
 //     push and dispatch): recover it, whatever main points at now, unless a
-//     release run is already queued or in progress on it;
+//     release run on it has not finished yet;
 //   - a tagged commit with its release in place releases nothing;
 //   - docs/CI-only changes release nothing;
 //   - the next version is the next patch, or the next minor when any pull
 //     request merged since the last tag carries release-minor.
+//
+// A recovery does not end the decision: the run recovers the stranded release
+// and still decides whether the commit it stands on needs a new one, so a
+// merge that lands next to a stranded tag is not silently swallowed.
 func DecideCommit(c *Client, dir, sha string) (Decision, error) {
 	last, err := LatestTag(dir)
 	if err != nil {
@@ -53,37 +56,42 @@ func DecideCommit(c *Client, dir, sha string) (Decision, error) {
 	if last == "" {
 		return Decision{}, fmt.Errorf("no previous release tag to version from")
 	}
+	d := Decision{Last: last}
 
+	// A release run for the latest tag that has not finished blocks the
+	// decision whether its page exists yet or not: the release object
+	// appears early in the run, so deciding on the page alone would tag the
+	// next version and dispatch a second release while the first is still
+	// building. Wait it out, then decide.
+	if err := waitForReleaseRun(c, last); err != nil {
+		return Decision{}, err
+	}
+
+	// The run finished; the page may still be missing (a run cancelled
+	// between tag push and dispatch), which is the recover case.
 	hasRelease, err := c.GetRelease(last)
 	if err != nil {
 		return Decision{}, err
 	}
 	if !hasRelease {
-		// A release run still building means the page does not exist yet.
-		// Skipping here would silently swallow every merge that lands while
-		// a release builds, so wait it out instead, then decide again.
-		if err := waitForReleaseRun(c, last); err != nil {
-			return Decision{}, err
-		}
-		// The run finished; the page may still be missing (a run cancelled
-		// between tag push and dispatch), which is the recover case.
-		hasRelease, err = c.GetRelease(last)
-		if err != nil {
-			return Decision{}, err
-		}
-		if !hasRelease {
-			return Decision{Recover: true, Next: last,
-				Reason: "tag " + last + " has no release and none is running: recovering"}, nil
-		}
+		d.Recover = true
+		d.RecoverTag = last
+		d.Reason = "tag " + last + " has no release and none is running: recovering"
 	}
 
-	// This commit is already tagged: nothing to do.
+	// This commit is already tagged: nothing to tag for it. A recovery
+	// decided above still runs, so a re-run of a run that died between the
+	// tag push and the dispatch recovers its own release.
 	tagsAt, err := TagsAt(dir, sha)
 	if err != nil {
 		return Decision{}, err
 	}
 	if len(tagsAt) > 0 {
-		return Decision{Skip: true, Reason: "already tagged: " + tagsAt[0]}, nil
+		d.Skip = true
+		if d.Reason == "" {
+			d.Reason = "already tagged: " + tagsAt[0]
+		}
+		return d, nil
 	}
 
 	files, err := ChangedFiles(dir, last, sha)
@@ -108,11 +116,21 @@ func DecideCommit(c *Client, dir, sha string) (Decision, error) {
 		}
 	}
 
-	d, err := Decide(last, files, minor)
+	sub, err := Decide(last, files, minor)
 	if err != nil {
 		return Decision{}, err
 	}
-	d.Last = last
+	d.Skip = sub.Skip
+	switch {
+	case d.Reason != "" && sub.Reason != "":
+		d.Reason = d.Reason + "; " + sub.Reason
+	case sub.Reason != "":
+		d.Reason = sub.Reason
+	}
+	if sub.Skip {
+		return d, nil
+	}
+	d.Next = sub.Next
 	d.Minor = minor
 	return d, nil
 }
@@ -144,10 +162,15 @@ func WaitCI(c *Client, sha string, timeout, poll time.Duration) error {
 // TagAndRelease tags the commit and starts the release workflow, recovering
 // a stranded tag. The dry run prints what would happen and changes nothing.
 //
+// last and minor are what the decide step based the version on. Between
+// decide and tag another run may have tagged a version, so the version is
+// worked out again here from what the repository holds now: a merge must not
+// lose its release to a lost race on the name.
+//
 // The tag is looked up by name, not at the running commit: a stranded tag
 // points at an older commit than the one the run stands on, and a version
 // pushed by another run in the meantime must not fail with "tag exists".
-func TagAndRelease(c *Client, dir, sha, tag string, dryRun, recovering bool) (string, error) {
+func TagAndRelease(c *Client, dir, sha, tag, last string, minor bool, dryRun, recovering bool) (string, error) {
 	// Newest commit wins: if main has moved on, this run is superseded —
 	// unless we are recovering a stranded tag, whose release must start no
 	// matter what main points at now.
@@ -166,6 +189,22 @@ func TagAndRelease(c *Client, dir, sha, tag string, dryRun, recovering bool) (st
 	// Tags pushed after this checkout happened must be visible too.
 	if _, err := Git(dir, "fetch", "-q", "--tags", "origin"); err != nil {
 		return "", err
+	}
+
+	if !recovering && last != "" {
+		latest, err := LatestTag(dir)
+		if err != nil {
+			return "", err
+		}
+		if latest != last {
+			next, err := NextVersion(latest, minor)
+			if err != nil {
+				return "", err
+			}
+			if next != tag {
+				tag = next
+			}
+		}
 	}
 
 	exists, err := tagExists(dir, tag)
@@ -216,7 +255,25 @@ func TagAndRelease(c *Client, dir, sha, tag string, dryRun, recovering bool) (st
 		return "", err
 	}
 	if len(tagsAt) > 0 {
-		return "", fmt.Errorf("%s is tagged %s, not %s", sha, strings.Join(tagsAt, ", "), tag)
+		// This commit is already tagged under another name (a run that won
+		// the version race on this very commit). Never tag a commit twice:
+		// dispatch the existing tag's release if it is missing, else this
+		// commit is already released.
+		existing := tagsAt[0]
+		hasRelease, err := c.GetRelease(existing)
+		if err != nil {
+			return "", err
+		}
+		if hasRelease {
+			return fmt.Sprintf("%s already tags %s and its release exists; nothing to do", existing, sha), nil
+		}
+		if dryRun {
+			return fmt.Sprintf("DRY RUN: would start the release for existing tag %s", existing), nil
+		}
+		if err := c.DispatchRelease(existing); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("tag %s already tagged %s without a release; release started", existing, sha), nil
 	}
 
 	if dryRun {

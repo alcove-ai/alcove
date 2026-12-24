@@ -72,9 +72,12 @@ func (c *Client) GetRelease(tag string) (bool, error) {
 	return code == http.StatusOK, nil
 }
 
-// ReleaseRunActive reports whether a release workflow run for the tag is
-// queued or in progress. A tag whose release is still building has no
-// release page yet, so this is what keeps it from being started twice.
+// ReleaseRunActive reports whether a release workflow run for the tag has not
+// finished yet. Everything except "completed" counts as active: "requested",
+// "waiting" and "pending" are all a run that has not ended, and treating them
+// as idle would dispatch a second release while the first is still going. A
+// tag whose release is still building has no release page yet, so this is
+// also what keeps it from being started twice.
 func (c *Client) ReleaseRunActive(tag string) (bool, error) {
 	var resp struct {
 		WorkflowRuns []struct {
@@ -88,7 +91,7 @@ func (c *Client) ReleaseRunActive(tag string) (bool, error) {
 		return false, err
 	}
 	for _, r := range resp.WorkflowRuns {
-		if r.Status == "queued" || r.Status == "in_progress" {
+		if r.Status != "completed" {
 			return true, nil
 		}
 	}
