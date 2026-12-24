@@ -3,6 +3,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    # Called by release-tag.yml with --ref <tag>: a tag pushed with
+    # GITHUB_TOKEN triggers no workflows, so the release must be started here.
 
 permissions:
   contents: write
