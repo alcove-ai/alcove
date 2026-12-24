@@ -23,6 +23,17 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       sha_short: ${{ steps.version.outputs.sha_short }}
     steps:
+      - name: Refuse anything but a v* tag ref
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v[0-9]*.[0-9]*.[0-9]*)
+              ;;
+            *)
+              echo "::error::release.yml must run on a vX.Y.Z tag ref, got $GITHUB_REF"
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@v6
 
       - uses: actions/setup-go@v6

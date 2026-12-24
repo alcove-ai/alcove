@@ -1,12 +1,19 @@
 # Release tag: after a merge to main, wait until every CI job on that exact
-# commit is green (the functional suites included), then tag the release and
-# call the Release workflow directly. A tag pushed with GITHUB_TOKEN starts no
-# other workflows, so the call to release.yml is explicit.
+# commit is green (the functional suites included; only "success" counts), then
+# tag the release and call the Release workflow directly. A tag pushed with
+# GITHUB_TOKEN starts no other workflows, so the call is explicit.
 #
 # DRY_RUN defaults to true: the workflow prints what it would tag and stops.
-# Only one run proceeds at a time (concurrency below); the newest commit wins
-# because a newer run cancels an older one that has not reached the tagging
-# step yet. The tagging step re-checks the commit it tags.
+#
+# Two jobs on purpose:
+# - decide computes the version and waits for CI. It carries the concurrency
+#   group, so a newer commit cancels an older run that has not finished
+#   waiting: one release at a time, newest commit wins.
+# - tag has no concurrency group and is never cancelled once started, so a run
+#   cannot die between pushing the tag and starting the release. If it does
+#   anyway, the tag-without-release case is recovered on the next run.
+#
+# The rules live in cmd/release-tag + internal/releasetag, with tests.
 
 name: Release tag
 
@@ -24,141 +31,67 @@ permissions:
   contents: write
   actions: write
 
-concurrency:
-  group: release-tag
-  cancel-in-progress: true
-
 env:
-  # The check names of the CI workflow's jobs, all of which must be green.
-  REQUIRED_CHECKS: check functional-tests-podman functional-tests-k8s dev-container-tests
   DRY_RUN: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run }}
 
 jobs:
-  tag:
+  decide:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    concurrency:
+      group: release-tag
+      cancel-in-progress: true
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+      recover: ${{ steps.decide.outputs.recover }}
+      next: ${{ steps.decide.outputs.next }}
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
+
       - name: Decide what to release
         id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
-
-          # Already tagged? Then this commit has been released.
-          if [ -n "$(git tag --points-at "$SHA")" ]; then
-            echo "already tagged: $(git tag --points-at "$SHA")"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          LAST_TAG="$(git tag -l 'v*' | sort -V | tail -1)"
-          echo "last tag: ${LAST_TAG:-none}"
-
-          if [ -z "$LAST_TAG" ]; then
-            echo "::error::no previous release tag to version from"
-            exit 1
-          fi
-
-          # Changes that ship nothing (docs or CI only) make no release.
-          CHANGED="$(mktemp)"
-          git diff --name-only "$LAST_TAG" "$SHA" > "$CHANGED"
-          if [ ! -s "$CHANGED" ]; then
-            echo "no changes since $LAST_TAG"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -z "$(grep -Ev '(^docs/|^\.github/|\.md$)' "$CHANGED" || true)" ]; then
-            echo "only docs/CI changes since $LAST_TAG; no release"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # A minor release if any pull request merged since the last tag
-          # carried the release-minor label.
-          MINOR=false
-          for oid in $(git log --merges --format=%H "$LAST_TAG".."$SHA"); do
-            if gh pr list --state merged --base main --limit 100 \
-                 --json mergeCommitOid,labels \
-                 --jq '.[] | select(.mergeCommitOid == "'"$oid"'") | .labels[]?.name' \
-                 | grep -qx release-minor; then
-              MINOR=true
-              break
-            fi
-          done
-
-          MAJOR="${LAST_TAG#v}"; MAJOR="${MAJOR%%.*}"
-          REST="${LAST_TAG#v}"; REST="${REST#*.}"
-          MINOR_V="${REST%.*}"; PATCH_V="${REST#*.}"
-          if [ "$MINOR" = true ]; then
-            NEXT="v${MAJOR}.$((MINOR_V + 1)).0"
-            echo "minor release asked for by a merged pull request"
-          else
-            NEXT="v${MAJOR}.${MINOR_V}.$((PATCH_V + 1))"
-          fi
-          echo "next version: $NEXT"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "next=$NEXT" >> "$GITHUB_OUTPUT"
-          echo "last=$LAST_TAG" >> "$GITHUB_OUTPUT"
+          go run ./cmd/release-tag decide --sha "$GITHUB_SHA" | tee decision.json
+          echo "skip=$(jq -r .skip decision.json)" >> "$GITHUB_OUTPUT"
+          echo "recover=$(jq -r '.recover // false' decision.json)" >> "$GITHUB_OUTPUT"
+          echo "next=$(jq -r 'if .skip then "" else .next end' decision.json)" >> "$GITHUB_OUTPUT"
+          cat decision.json
 
       - name: Wait for CI to be green on the exact commit
         if: steps.decide.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          deadline=$(( $(date +%s) + 5400 ))
-          while :; do
-            pending=""
-            failed=""
-            for check in $REQUIRED_CHECKS; do
-              conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100" \
-                --jq '.check_runs[]
-                  | select(.name == "'"$check"'")
-                  | .conclusion' 2>/dev/null | tail -1 || true)"
-              if [ -z "$conclusion" ]; then
-                pending="$pending $check"
-              elif [ "$conclusion" != "success" ] && [ "$conclusion" != "skipped" ]; then
-                failed="$failed $check($conclusion)"
-              fi
-            done
-            if [ -n "$failed" ]; then
-              echo "::error::CI is not green on ${SHA}:${failed}; no release"
-              exit 1
-            fi
-            if [ -z "$pending" ]; then
-              echo "all required checks green on ${SHA}"
-              exit 0
-            fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "::error::timed out waiting for:${pending}"
-              exit 1
-            fi
-            echo "waiting for:${pending}"
-            sleep 60
-          done
+        run: go run ./cmd/release-tag wait-ci --sha "$GITHUB_SHA"
+
+  tag:
+    needs: decide
+    if: needs.decide.outputs.skip != 'true'
+    # No concurrency group: never cancelled once started.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
 
       - name: Tag and start the release
-        if: steps.decide.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          NEXT: ${{ steps.decide.outputs.next }}
         run: |
           set -euo pipefail
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "DRY RUN: would tag ${NEXT} at ${SHA} and run the Release workflow"
-            exit 0
-          fi
-          # Re-check under the tag lock this workflow is the newest view:
-          # tag the commit we validated, never whatever main points at now.
-          git tag -a "$NEXT" -m "Release $NEXT" "$SHA"
-          git push origin "$NEXT"
-          # A GITHUB_TOKEN tag push triggers nothing; call release.yml directly.
-          gh workflow run release.yml --ref "$NEXT"
+          args=(--sha "$GITHUB_SHA" --tag "${{ needs.decide.outputs.next }}")
+          [ "${{ needs.decide.outputs.recover }}" = "true" ] && args+=(--recover)
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          go run ./cmd/release-tag tag "${args[@]}"

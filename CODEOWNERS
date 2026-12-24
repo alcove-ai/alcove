@@ -1,0 +1,8 @@
+# The promotion flow's rules. Changes to these paths need a human review
+# before merge; cos-rh posts the approval with hosted-pulp-bot after
+# Brian's Claude's review line.
+.github/                     @hosted-pulp-bot
+staging-tests/               @hosted-pulp-bot
+cmd/release-tag/             @hosted-pulp-bot
+internal/releasetag/         @hosted-pulp-bot
+CODEOWNERS                   @hosted-pulp-bot

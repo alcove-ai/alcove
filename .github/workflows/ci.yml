@@ -30,6 +30,9 @@ jobs:
         env:
           GOPROXY: direct
 
+      - name: Staging suite tests
+        run: ./staging-tests/test.sh
+
   # Everything below only runs on pushes to main (post-merge) or manual workflow dispatch.
   # These are heavier tests that validate the full stack but don't block PRs.
 
