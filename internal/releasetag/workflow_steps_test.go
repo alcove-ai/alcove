@@ -372,7 +372,9 @@ func TestRefGuard(t *testing.T) {
 		"refs/tags/v0.63.6-rc1", "refs/heads/main", "refs/tags/main",
 	} {
 		env := scriptEnv(t, f, "x", map[string]string{"GITHUB_REF": bad})
-		cmd := exec.Command("bash", ".github/scripts/release-ref-guard.sh")
+		// Execute the path the way the workflow does (no "bash" prefix):
+		// a script committed without the executable bit fails here too.
+		cmd := exec.Command(".github/scripts/release-ref-guard.sh")
 		cmd.Dir = f.dir
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
@@ -382,9 +384,54 @@ func TestRefGuard(t *testing.T) {
 	}
 }
 
+func TestScriptsCommittedExecutable(t *testing.T) {
+	// The workflow runs the scripts as paths, so they must carry the
+	// executable bit in git; 100644 gives "Permission denied" on a runner.
+	out, err := Git(repoRoot(t), "ls-files", "-s", ".github/scripts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out) == "" {
+		t.Fatal("no scripts listed from .github/scripts")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if !strings.HasPrefix(line, "100755 ") {
+			t.Fatalf("script not committed executable: %q", line)
+		}
+	}
+}
+
+func TestScriptStepsRunAfterCheckout(t *testing.T) {
+	// A step that runs a repo script needs the script on the runner, so it
+	// must come after actions/checkout in its job. Read the workflow as a
+	// sequence, the way the runner does: for each step, ask what exists on
+	// the runner at that moment.
+	for _, wf := range []string{"release.yml", "release-tag.yml"} {
+		b, err := os.ReadFile(filepath.Join(repoRoot(t), ".github", "workflows", wf))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkoutSeen := false
+		for _, line := range strings.Split(string(b), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "runs-on:") {
+				checkoutSeen = false // a new job starts
+			}
+			if strings.Contains(trimmed, "actions/checkout") {
+				checkoutSeen = true
+			}
+			if strings.Contains(trimmed, "run: .github/scripts/") && !checkoutSeen {
+				t.Fatalf("%s: step %q runs a repo script before checkout", wf, trimmed)
+			}
+		}
+	}
+}
+
 func runScriptEnv(t *testing.T, f *fixture, script string, env []string) string {
 	t.Helper()
-	cmd := exec.Command("bash", ".github/scripts/"+script)
+	// Execute the path the way the workflow does: this fails on a script
+	// without the executable bit, which "bash script" would hide.
+	cmd := exec.Command(".github/scripts/" + script)
 	cmd.Dir = f.dir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()

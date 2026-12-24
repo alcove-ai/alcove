@@ -207,6 +207,23 @@ func TagAndRelease(c *Client, dir, sha, tag, last string, minor bool, dryRun, re
 		}
 	}
 
+	// Two releases building at once interleave their :latest image pushes,
+	// and skiff-base is built from skiff-tooling:latest, so one release can
+	// end up containing parts of the other. A recovery makes this concrete:
+	// it dispatches the old tag's release and the tag job then dispatches
+	// the new one. Before tagging anything — or dispatching a stranded
+	// tag's release — wait until the release run of the newest existing tag
+	// has finished.
+	newest, err := LatestTag(dir)
+	if err != nil {
+		return "", err
+	}
+	if newest != "" {
+		if err := waitForReleaseRun(c, newest); err != nil {
+			return "", err
+		}
+	}
+
 	exists, err := tagExists(dir, tag)
 	if err != nil {
 		return "", err

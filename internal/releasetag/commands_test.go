@@ -448,6 +448,54 @@ func TestTagVersionRecomputedAfterRace(t *testing.T) {
 	}
 }
 
+func TestTagWaitsForNewestReleaseRun(t *testing.T) {
+	// Between decide and tag, another run's release may still be building:
+	// a recovery dispatches the old tag's release in the decide job and the
+	// tag job then tags the new one. Both would push :latest, and
+	// skiff-base builds from skiff-tooling:latest, so one release could
+	// contain parts of the other. The tag command waits for the newest
+	// existing tag's release run to finish before tagging.
+	f := newFixture(t)
+	oldTimeout, oldPoll := releaseWaitTimeout, releaseWaitPoll
+	releaseWaitTimeout, releaseWaitPoll = time.Minute, time.Millisecond
+	t.Cleanup(func() { releaseWaitTimeout, releaseWaitPoll = oldTimeout, oldPoll })
+	f.remote.mu.Lock()
+	f.remote.runCount = 1
+	f.remote.activeBranch = "v0.1.0"
+	f.remote.runsExpireAfter = 1
+	f.remote.mu.Unlock()
+	msg, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "tagged v0.1.1") {
+		t.Fatalf("want tagged v0.1.1 after waiting out the active run, got %q", msg)
+	}
+	if ds := f.remote.dispatches(); len(ds) != 1 || ds[0] != "v0.1.1" {
+		t.Fatalf("want one dispatch of v0.1.1, got %v", ds)
+	}
+}
+
+func TestTagReleaseRunNeverEnds(t *testing.T) {
+	// A release run that never finishes must fail the tag job visibly, not
+	// tag alongside it.
+	f := newFixture(t)
+	oldTimeout, oldPoll := releaseWaitTimeout, releaseWaitPoll
+	releaseWaitTimeout, releaseWaitPoll = 5*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { releaseWaitTimeout, releaseWaitPoll = oldTimeout, oldPoll })
+	f.remote.mu.Lock()
+	f.remote.runCount = 1
+	f.remote.activeBranch = "v0.1.0"
+	f.remote.mu.Unlock()
+	_, err := TagAndRelease(f.remote.client(), f.dir, f.shaB, "v0.1.1", "v0.1.0", false, false, false)
+	if err == nil || !strings.Contains(err.Error(), "still active") {
+		t.Fatalf("a never-ending release run must fail the tag, got %v", err)
+	}
+	if tags, _ := TagsAt(f.dir, f.shaB); len(tags) != 0 {
+		t.Fatalf("nothing must be tagged while a release runs, got %v", tags)
+	}
+}
+
 func TestTagSameShaTaggedUnderOtherName(t *testing.T) {
 	// This commit is already tagged under another name (a run that won the
 	// version race on this very commit): never tag a commit twice. With the
