@@ -1,5 +1,0 @@
-Staging-stop drill marker (goal 2, real run 2).
-
-While this file exists at a release tag, the staging suite fails on
-purpose after its real checks pass, so the promoter's staging stop path
-runs end to end. The fix PR deletes this file. Nothing else reads it.
