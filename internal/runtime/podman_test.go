@@ -1985,6 +1985,33 @@ func TestCleanupOrphanedContainers_ExistsCheckFailureKeepsContainer(t *testing.T
 	}
 }
 
+// TestCleanupOrphanedContainers_InspectFailsAfterExistsKeepsContainer
+// covers the last failure hole: `podman container exists` answers 0, then
+// `podman inspect` has its bad moment. TaskStatus maps that to "not_found"
+// with no error, which must still keep the container: the exists check said
+// the skiff was just there. If it really went away between the two calls,
+// the next sweep removes it.
+func TestCleanupOrphanedContainers_InspectFailsAfterExistsKeepsContainer(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 0},  // container exists skiff-abc123 → yes
+		{stdout: "", exitCode: 125}, // podman inspect fails generically → TaskStatus "not_found"
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (skiff inspect failed right after exists said yes)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
 // TestCleanupOrphanedContainers_GracePeriodOverridable pins the
 // injectable grace period so tests can exercise both sides without
 // waiting out the ten minute default.

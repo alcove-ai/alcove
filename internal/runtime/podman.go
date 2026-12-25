@@ -888,9 +888,14 @@ func (p *PodmanRuntime) CleanupOrphanedContainers(ctx context.Context, prefix st
 			skiffHandle := TaskHandle{ID: taskID}
 			var err error
 			status, err = p.TaskStatus(ctx, skiffHandle)
-			if err != nil || status == "unknown" {
+			if err != nil || status == "unknown" || status == "not_found" {
 				// The status could not be read: keep the container and let
-				// the next sweep decide.
+				// the next sweep decide. "not_found" is grouped here on
+				// purpose: TaskStatus maps every inspect failure — a
+				// timeout, a locked store, a cancelled context — to
+				// "not_found", and the exists check above said the skiff
+				// was just there. If it really went away between the two
+				// calls, the next sweep 30 seconds later removes it.
 				log.Printf("cleanup: keeping %s: skiff %s status could not be read (status: %s, err: %v)", name, skiffName, status, err)
 				continue
 			}
