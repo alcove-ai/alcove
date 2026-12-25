@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -90,8 +91,10 @@ func TestHelperProcess(t *testing.T) {
 	}
 	fmt.Fprint(os.Stdout, os.Getenv("GO_HELPER_STDOUT"))
 	exitCode := 0
-	if code := os.Getenv("GO_HELPER_EXIT_CODE"); code != "" && code != "0" {
-		exitCode = 1
+	if code := os.Getenv("GO_HELPER_EXIT_CODE"); code != "" {
+		// Exit with the exact code so tests can tell podman's "not found"
+		// (1) from its generic error (125).
+		exitCode, _ = strconv.Atoi(code)
 	}
 	os.Exit(exitCode)
 }
@@ -675,10 +678,11 @@ func TestCleanupOrphanedContainers_RemovesOrphans(t *testing.T) {
 
 	responses := []fakeResponse{
 		{stdout: string(psJSON), exitCode: 0},    // ps -a --filter name=^gate-
-		{stdout: "", exitCode: 1},                 // inspect skiff-abc → not found
+		{stdout: "", exitCode: 1},                 // container exists skiff-abc → gone
 		{stdout: string(createdOld), exitCode: 0}, // inspect gate-abc → created an hour ago
 		{stdout: "", exitCode: 0},                 // stop gate-abc
 		{stdout: "", exitCode: 0},                 // rm -f gate-abc
+		{stdout: "", exitCode: 0},                 // container exists skiff-xyz → yes
 		{stdout: string(inspectRunning), exitCode: 0}, // inspect skiff-xyz → running
 	}
 
@@ -713,7 +717,7 @@ func TestCleanupOrphanedContainers_RemovesOrphans(t *testing.T) {
 	}
 
 	// Verify inspect was called for skiff-xyz (the running one).
-	inspectXyz := strings.Join((*calls)[5], " ")
+	inspectXyz := strings.Join((*calls)[6], " ")
 	if !strings.Contains(inspectXyz, "inspect") || !strings.Contains(inspectXyz, "skiff-xyz") {
 		t.Errorf("expected inspect skiff-xyz, got: %s", inspectXyz)
 	}
@@ -730,6 +734,7 @@ func TestCleanupOrphanedContainers_SkipsRunningSkiff(t *testing.T) {
 
 	responses := []fakeResponse{
 		{stdout: string(psJSON), exitCode: 0},          // ps
+		{stdout: "", exitCode: 0},                      // container exists skiff-task1 → yes
 		{stdout: string(inspectRunning), exitCode: 0},  // inspect skiff-task1 → running
 	}
 
@@ -747,9 +752,9 @@ func TestCleanupOrphanedContainers_SkipsRunningSkiff(t *testing.T) {
 		t.Errorf("cleaned = %d, want 0 (skiff is still running)", cleaned)
 	}
 
-	// Should only have 2 calls: ps + inspect. No stop/rm.
-	if len(*calls) != 2 {
-		t.Errorf("expected 2 calls (ps + inspect), got %d", len(*calls))
+	// Should only have 3 calls: ps + exists + inspect. No stop/rm.
+	if len(*calls) != 3 {
+		t.Errorf("expected 3 calls (ps + exists + inspect), got %d", len(*calls))
 	}
 }
 
@@ -1830,6 +1835,7 @@ func TestCleanupOrphanedContainers_SkiffRunningKeepsContainer(t *testing.T) {
 	})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 0}, // podman container exists skiff-abc123 → yes
 		{stdout: string(skiffRunning)},
 	})
 	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
@@ -1856,7 +1862,7 @@ func TestCleanupOrphanedContainers_YoungOrphanKeptDuringGrace(t *testing.T) {
 	})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
-		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: "", exitCode: 1}, // podman container exists skiff-abc123 → gone
 		{stdout: string(createdYoung)},
 	})
 	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
@@ -1883,7 +1889,7 @@ func TestCleanupOrphanedContainers_OldOrphanRemoved(t *testing.T) {
 	})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
-		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: "", exitCode: 1}, // podman container exists skiff-abc123 → gone
 		{stdout: string(createdOld)},
 		{stdout: ""}, // stop
 		{stdout: ""}, // rm
@@ -1913,6 +1919,7 @@ func TestCleanupOrphanedContainers_StatusReadErrorKeepsContainer(t *testing.T) {
 	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 0}, // podman container exists skiff-abc123 → yes
 		{stdout: "not-json", exitCode: 0}, // TaskStatus: unmarshal error -> unknown
 	})
 	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
@@ -1936,7 +1943,7 @@ func TestCleanupOrphanedContainers_CreationTimeUnknownKeepsContainer(t *testing.
 	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
-		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: "", exitCode: 1}, // podman container exists skiff-abc123 → gone
 		{stdout: "", exitCode: 1}, // creation time inspect fails
 	})
 	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
@@ -1953,6 +1960,31 @@ func TestCleanupOrphanedContainers_CreationTimeUnknownKeepsContainer(t *testing.
 	}
 }
 
+// TestCleanupOrphanedContainers_ExistsCheckFailureKeepsContainer covers the
+// definitive-existence half of the fix: `podman container exists` answering
+// with its generic error (125) means the answer could not be read, so even
+// an hour old candidate is kept. TaskStatus cannot make this distinction:
+// every inspect failure reads as not_found there.
+func TestCleanupOrphanedContainers_ExistsCheckFailureKeepsContainer(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 125}, // podman container exists fails generically
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (skiff existence unreadable)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
 // TestCleanupOrphanedContainers_GracePeriodOverridable pins the
 // injectable grace period so tests can exercise both sides without
 // waiting out the ten minute default.
@@ -1963,7 +1995,7 @@ func TestCleanupOrphanedContainers_GracePeriodOverridable(t *testing.T) {
 	})
 	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
 		{stdout: string(psJSON)},
-		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: "", exitCode: 1}, // podman container exists skiff-abc123 → gone
 		{stdout: string(createdRecent)},
 		{stdout: ""}, // stop
 		{stdout: ""}, // rm

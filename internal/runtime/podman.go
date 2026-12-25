@@ -59,10 +59,11 @@ type PodmanRuntime struct {
 // sweep runs every 30s and, without a floor, deletes freshly created
 // containers whose skiff does not exist yet or whose status could not be
 // read — which is how it killed live test containers (PR 797 flake,
-// 2026-12-25). Ten minutes is far above every legitimate startup window
-// (skiff is created before its sidecars) and only delays cleanup of real
-// crash leftovers.
-const defaultOrphanGracePeriod = 10 * time.Minute
+// 2026-12-25). RunTask starts gate, MCP, readiness and the dev container
+// before skiff, so a starting session looks orphaned for its whole startup
+// window. Thirty minutes covers the longest start, image pulls included,
+// and only delays cleanup of real crash leftovers.
+const defaultOrphanGracePeriod = 30 * time.Minute
 
 // orphanGrace returns the effective grace period for the orphan sweep.
 func (p *PodmanRuntime) orphanGrace() time.Duration {
@@ -696,6 +697,22 @@ type podmanInspect struct {
 	State   podmanContainerState `json:"State"`
 }
 
+// skiffExists answers whether the skiff container exists, using
+// `podman container exists`: exit 0 means it exists, exit 1 means it is
+// really gone, anything else (125, killed, ...) means the answer could not
+// be read and known is false.
+func (p *PodmanRuntime) skiffExists(ctx context.Context, skiffName string) (exists, known bool) {
+	_, err := p.run(ctx, "container", "exists", skiffName)
+	if err == nil {
+		return true, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, true
+	}
+	return false, false
+}
+
 // containerCreatedAt returns when the container was created. ok is false
 // when the container cannot be inspected or its creation time cannot be
 // parsed; the sweep keeps such containers rather than guessing.
@@ -854,26 +871,41 @@ func (p *PodmanRuntime) CleanupOrphanedContainers(ctx context.Context, prefix st
 		taskID := strings.TrimPrefix(name, prefix)
 		skiffName := SkiffContainerName(taskID)
 
-		// Check if the skiff container still exists.
-		skiffHandle := TaskHandle{ID: taskID}
-		status, err := p.TaskStatus(ctx, skiffHandle)
-		if err != nil || status == "unknown" {
-			// The status could not be read: keep the container and let the
-			// next sweep decide. Removing on a failed read deletes live
-			// containers whenever podman inspect has a bad moment.
-			log.Printf("cleanup: keeping %s: skiff %s status could not be read (status: %s, err: %v)", name, skiffName, status, err)
+		// Check whether the skiff container exists at all before reading
+		// its status: `podman container exists` answers definitively
+		// (exit 1 = gone), while a failed `podman inspect` is
+		// indistinguishable from "not found" in TaskStatus.
+		exists, known := p.skiffExists(ctx, skiffName)
+		if !known {
+			// The existence check itself failed: keep the container and
+			// let the next sweep decide. Removing on a failed check deletes
+			// live containers whenever podman has a bad moment.
+			log.Printf("cleanup: keeping %s: existence of skiff %s could not be read", name, skiffName)
 			continue
 		}
-		if status == "running" {
-			// Skiff is still running — do not remove its Gate.
-			continue
+		status := "not_found"
+		if exists {
+			skiffHandle := TaskHandle{ID: taskID}
+			var err error
+			status, err = p.TaskStatus(ctx, skiffHandle)
+			if err != nil || status == "unknown" {
+				// The status could not be read: keep the container and let
+				// the next sweep decide.
+				log.Printf("cleanup: keeping %s: skiff %s status could not be read (status: %s, err: %v)", name, skiffName, status, err)
+				continue
+			}
+			if status == "running" {
+				// Skiff is still running — do not remove its Gate.
+				continue
+			}
 		}
 
 		// Skiff is gone or not running — the container is an orphan
 		// candidate, but only once it has existed longer than the grace
-		// period. A freshly created container whose skiff is not (yet)
-		// running must survive: skiff is created before its sidecars, and
-		// the sweep must not race task setup.
+		// period. RunTask creates skiff last, after gate, MCP, readiness
+		// and the dev container, so a starting session looks orphaned for
+		// its whole startup window; the grace period keeps the sweep from
+		// racing task setup.
 		created, ok := p.containerCreatedAt(ctx, name)
 		if !ok {
 			log.Printf("cleanup: keeping %s: its creation time could not be read", name)
