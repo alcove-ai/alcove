@@ -84,6 +84,14 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		return entries[i].Name() < entries[j].Name()
 	})
 
+	// Refuse bad migration sets before touching the database: a name that
+	// does not parse, or two files sharing a number, would otherwise be
+	// skipped silently (applied[version] hides the second file) and leave
+	// the schema missing a migration.
+	if _, err := validateMigrations(entries); err != nil {
+		return err
+	}
+
 	// Apply pending migrations.
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
@@ -130,6 +138,29 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 
 	return nil
+}
+
+// validateMigrations checks a set of migration files before any of them is
+// applied: every name must parse to a version, and no two files may share a
+// version. The runner used to skip a second file whose number was already
+// applied, which silently dropped migrations; a duplicate is now a hard
+// error, here and in CI (scripts/check-migrations.sh).
+func validateMigrations(entries []fs.DirEntry) (map[int]string, error) {
+	versions := make(map[int]string)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		version, err := parseVersion(entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("parsing migration filename %q: %w", entry.Name(), err)
+		}
+		if existing, dup := versions[version]; dup {
+			return nil, fmt.Errorf("duplicate migration number %03d: %s and %s", version, existing, entry.Name())
+		}
+		versions[version] = entry.Name()
+	}
+	return versions, nil
 }
 
 // parseVersion extracts the numeric prefix from a migration filename.
