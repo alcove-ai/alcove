@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Self-test for scripts/check-migrations.sh, run in CI. Builds throwaway
 # git repositories with hand-made migration sets and checks that the check
-# accepts a clean set, a new migration on top of a tag, and a repo with no
-# tags, and refuses an unparseable name, a duplicate number, and an edit to
-# a migration that exists in the latest release tag.
+# accepts a clean set, a new migration on top of a tag, and (with
+# ALLOW_NO_TAGS=1) a repo with no tags, and refuses an unparseable name, a
+# duplicate number, an edit to a migration that exists in the latest
+# release tag, a deletion of one, a rename of one, and a tag-less repo
+# when ALLOW_NO_TAGS is not set.
 
 set -uo pipefail
 
@@ -44,12 +46,24 @@ expect() { # name want(0=pass) repo
   rm -rf "$repo"
 }
 
+# The no-tag cases below need the skip; the default no-tag behavior is a
+# failure and has its own case.
+export ALLOW_NO_TAGS=1
+
 # Clean set, no tags: passes.
 r=$(newrepo)
 mig "$r" 001_initial_schema.sql
 mig "$r" 002_more.sql
 commit "$r" clean
 expect "clean set, no tags" 0 "$r"
+
+# No tags and no ALLOW_NO_TAGS: fails in CI shape.
+unset ALLOW_NO_TAGS
+r=$(newrepo)
+mig "$r" 001_initial_schema.sql
+commit "$r" notags
+expect "no tags without ALLOW_NO_TAGS" 1 "$r"
+export ALLOW_NO_TAGS=1
 
 # Unparseable name: fails.
 r=$(newrepo)
@@ -91,6 +105,16 @@ git -C "$r" tag v0.1.0
 rm "$r/internal/bridge/migrations/001_initial_schema.sql"
 commit "$r" delete
 expect "delete of tagged migration" 1 "$r"
+
+# Tag exists; a tagged migration is renamed (git would report R100 without
+# --no-renames and the check would miss it): fails.
+r=$(newrepo)
+mig "$r" 001_initial_schema.sql
+commit "$r" first
+git -C "$r" tag v0.1.0
+git -C "$r" mv internal/bridge/migrations/001_initial_schema.sql internal/bridge/migrations/002_renamed.sql
+commit "$r" rename
+expect "rename of tagged migration" 1 "$r"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures test(s) failed"
