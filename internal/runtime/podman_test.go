@@ -667,10 +667,16 @@ func TestCleanupOrphanedContainers_RemovesOrphans(t *testing.T) {
 	inspectRunning := mustMarshal(t, []podmanInspect{
 		{State: podmanContainerState{Status: "running", Running: true}},
 	})
+	// gate-abc was created an hour ago, so it is past the grace period
+	// and must be removed.
+	createdOld := mustMarshal(t, []podmanInspect{
+		{Created: time.Now().Add(-1 * time.Hour).Format(time.RFC3339)},
+	})
 
 	responses := []fakeResponse{
 		{stdout: string(psJSON), exitCode: 0},    // ps -a --filter name=^gate-
 		{stdout: "", exitCode: 1},                 // inspect skiff-abc → not found
+		{stdout: string(createdOld), exitCode: 0}, // inspect gate-abc → created an hour ago
 		{stdout: "", exitCode: 0},                 // stop gate-abc
 		{stdout: "", exitCode: 0},                 // rm -f gate-abc
 		{stdout: string(inspectRunning), exitCode: 0}, // inspect skiff-xyz → running
@@ -697,17 +703,17 @@ func TestCleanupOrphanedContainers_RemovesOrphans(t *testing.T) {
 	}
 
 	// Verify stop/rm were called for gate-abc.
-	stopCall := strings.Join((*calls)[2], " ")
+	stopCall := strings.Join((*calls)[3], " ")
 	if !strings.Contains(stopCall, "stop") || !strings.Contains(stopCall, "gate-abc") {
 		t.Errorf("expected stop gate-abc, got: %s", stopCall)
 	}
-	rmCall := strings.Join((*calls)[3], " ")
+	rmCall := strings.Join((*calls)[4], " ")
 	if !strings.Contains(rmCall, "rm -f gate-abc") {
 		t.Errorf("expected rm -f gate-abc, got: %s", rmCall)
 	}
 
 	// Verify inspect was called for skiff-xyz (the running one).
-	inspectXyz := strings.Join((*calls)[4], " ")
+	inspectXyz := strings.Join((*calls)[5], " ")
 	if !strings.Contains(inspectXyz, "inspect") || !strings.Contains(inspectXyz, "skiff-xyz") {
 		t.Errorf("expected inspect skiff-xyz, got: %s", inspectXyz)
 	}
@@ -1799,5 +1805,180 @@ func TestHostAwareMCPDial_SucceedsAfterPortRetry(t *testing.T) {
 	}
 	if portCalls != 2 {
 		t.Errorf("podman port called %d times, want 2", portCalls)
+	}
+}
+
+// orphanSweepCalls returns the sweep calls whose first podman argument is sub
+// (e.g. "stop"), from the call log of fakeExecCommandMulti.
+func orphanSweepCalls(calls *[][]string, sub string) [][]string {
+	var out [][]string
+	for _, c := range *calls {
+		if len(c) > 1 && c[1] == sub {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// TestCleanupOrphanedContainers_SkiffRunningKeepsContainer covers the
+// primary keep case: a gate container whose skiff still runs is never
+// removed, whatever its age.
+func TestCleanupOrphanedContainers_SkiffRunningKeepsContainer(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	skiffRunning := mustMarshal(t, []podmanInspect{
+		{State: podmanContainerState{Status: "running", Running: true}},
+	})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: string(skiffRunning)},
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (skiff is running)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
+// TestCleanupOrphanedContainers_YoungOrphanKeptDuringGrace covers the flake
+// fix: a freshly created container whose skiff is gone is kept until the
+// grace period passes, so the sweep cannot race task setup or live tests.
+func TestCleanupOrphanedContainers_YoungOrphanKeptDuringGrace(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	createdYoung := mustMarshal(t, []podmanInspect{
+		{Created: time.Now().Add(-1 * time.Minute).Format(time.RFC3339)},
+	})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: string(createdYoung)},
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (container is younger than the grace period)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
+// TestCleanupOrphanedContainers_OldOrphanRemoved covers the actual cleanup:
+// past the grace period with the skiff gone, the container is stopped and
+// removed.
+func TestCleanupOrphanedContainers_OldOrphanRemoved(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	createdOld := mustMarshal(t, []podmanInspect{
+		{Created: time.Now().Add(-1 * time.Hour).Format(time.RFC3339)},
+	})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: string(createdOld)},
+		{stdout: ""}, // stop
+		{stdout: ""}, // rm
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 1 {
+		t.Errorf("cleaned = %d, want 1", cleaned)
+	}
+	stops := orphanSweepCalls(calls, "stop")
+	if len(stops) != 1 {
+		t.Fatalf("stop called %d times, want 1", len(stops))
+	}
+	if got, want := stops[0][4], "gate-abc123"; got != want {
+		t.Errorf("stopped %q, want %q", got, want)
+	}
+}
+
+// TestCleanupOrphanedContainers_StatusReadErrorKeepsContainer covers the
+// keep-on-lookup-error half of the fix: when the skiff status cannot be
+// read (podman inspect misbehaving), the container is kept, not removed.
+func TestCleanupOrphanedContainers_StatusReadErrorKeepsContainer(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "not-json", exitCode: 0}, // TaskStatus: unmarshal error -> unknown
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (skiff status unreadable)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
+// TestCleanupOrphanedContainers_CreationTimeUnknownKeepsContainer covers an
+// unreadable creation time: the sweep keeps the container rather than
+// guessing its age.
+func TestCleanupOrphanedContainers_CreationTimeUnknownKeepsContainer(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"gate-abc123"}, State: "running"}})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: "", exitCode: 1}, // creation time inspect fails
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "gate-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 0 {
+		t.Errorf("cleaned = %d, want 0 (creation time unknown)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 0 {
+		t.Errorf("stop called %d times, want 0", len(stops))
+	}
+}
+
+// TestCleanupOrphanedContainers_GracePeriodOverridable pins the
+// injectable grace period so tests can exercise both sides without
+// waiting out the ten minute default.
+func TestCleanupOrphanedContainers_GracePeriodOverridable(t *testing.T) {
+	psJSON := mustMarshal(t, []podmanPsEntry{{Names: []string{"mcp-abc123"}, State: "running"}})
+	createdRecent := mustMarshal(t, []podmanInspect{
+		{Created: time.Now().Add(-2 * time.Second).Format(time.RFC3339)},
+	})
+	execFn, calls := fakeExecCommandMulti(t, []fakeResponse{
+		{stdout: string(psJSON)},
+		{stdout: "", exitCode: 1}, // skiff-abc123 does not exist
+		{stdout: string(createdRecent)},
+		{stdout: ""}, // stop
+		{stdout: ""}, // rm
+	})
+	p := &PodmanRuntime{PodmanBin: "podman", execCommand: execFn}
+	p.orphanGracePeriod = time.Second
+
+	cleaned, err := p.CleanupOrphanedContainers(context.Background(), "mcp-")
+	if err != nil {
+		t.Fatalf("CleanupOrphanedContainers() error: %v", err)
+	}
+	if cleaned != 1 {
+		t.Errorf("cleaned = %d, want 1 (past the injected 1s grace period)", cleaned)
+	}
+	if stops := orphanSweepCalls(calls, "stop"); len(stops) != 1 {
+		t.Errorf("stop called %d times, want 1", len(stops))
 	}
 }

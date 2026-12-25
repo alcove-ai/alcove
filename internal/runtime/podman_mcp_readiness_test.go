@@ -144,6 +144,23 @@ func TestPodmanMCPHostReadiness_NeverReady(t *testing.T) {
 	taskID := fmt.Sprintf("mcpithostnr%d", time.Now().UnixNano())
 	gateName := GateContainerName(taskID)
 	mcpName := MCPContainerName(taskID)
+	// The MCP container must still exist while the readiness probe is
+	// polling: the Bridge's orphan sweep deleted live containers mid-probe
+	// (2026-12-25), which made this test pass for the wrong reason — a
+	// deleted container is never ready either. RunTask's own failure
+	// cleanup runs only after the probe has given up, so an attempt that
+	// finds the container gone means the sweep took it.
+	probeSawContainer := true
+	p.dialFn = func(network, addr string, timeout time.Duration) error {
+		if _, ok := p.containerCreatedAt(ctx, mcpName); !ok {
+			probeSawContainer = false
+		}
+		conn, dialErr := net.DialTimeout(network, addr, timeout)
+		if conn != nil {
+			conn.Close()
+		}
+		return dialErr
+	}
 	defer func() {
 		_ = p.stopAndRemove(ctx, gateName)
 		_ = p.stopAndRemove(ctx, mcpName)
@@ -168,4 +185,8 @@ func TestPodmanMCPHostReadiness_NeverReady(t *testing.T) {
 		t.Fatalf("RunTask failed for an unexpected reason (want an MCP readiness error): %v", err)
 	}
 	t.Logf("PASS: never-ready MCP server failed the task from the host: %v", err)
+	if !probeSawContainer {
+		t.Fatalf("MCP container %s vanished while the readiness probe was still polling; the orphan sweep deleted it mid-probe", mcpName)
+	}
+	t.Logf("PASS: MCP container %s still existed while the readiness probe gave up", mcpName)
 }

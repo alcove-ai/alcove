@@ -47,6 +47,29 @@ type PodmanRuntime struct {
 	// mcpRetryInterval is the time between TCP poll attempts.
 	// Defaults to 1 second if zero.
 	mcpRetryInterval time.Duration
+
+	// orphanGracePeriod is how long a candidate container must have existed
+	// before the orphan sweep may remove it. Defaults to
+	// defaultOrphanGracePeriod if zero. Injectable for tests.
+	orphanGracePeriod time.Duration
+}
+
+// defaultOrphanGracePeriod is how long a gate-/dev-/mcp- container survives
+// the orphan sweep when its skiff container is gone or not running. The
+// sweep runs every 30s and, without a floor, deletes freshly created
+// containers whose skiff does not exist yet or whose status could not be
+// read — which is how it killed live test containers (PR 797 flake,
+// 2026-12-25). Ten minutes is far above every legitimate startup window
+// (skiff is created before its sidecars) and only delays cleanup of real
+// crash leftovers.
+const defaultOrphanGracePeriod = 10 * time.Minute
+
+// orphanGrace returns the effective grace period for the orphan sweep.
+func (p *PodmanRuntime) orphanGrace() time.Duration {
+	if p.orphanGracePeriod > 0 {
+		return p.orphanGracePeriod
+	}
+	return defaultOrphanGracePeriod
 }
 
 // Default network names for the dual-network isolation pattern.
@@ -669,7 +692,27 @@ type podmanContainerState struct {
 
 // podmanInspect represents the subset of podman inspect JSON we care about.
 type podmanInspect struct {
-	State podmanContainerState `json:"State"`
+	Created string               `json:"Created"`
+	State   podmanContainerState `json:"State"`
+}
+
+// containerCreatedAt returns when the container was created. ok is false
+// when the container cannot be inspected or its creation time cannot be
+// parsed; the sweep keeps such containers rather than guessing.
+func (p *PodmanRuntime) containerCreatedAt(ctx context.Context, name string) (time.Time, bool) {
+	out, err := p.run(ctx, "inspect", "--format", "json", name)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var containers []podmanInspect
+	if err := json.Unmarshal(out, &containers); err != nil || len(containers) == 0 {
+		return time.Time{}, false
+	}
+	created, err := time.Parse(time.RFC3339, containers[0].Created)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return created, true
 }
 
 // TaskStatus returns the current status of a Skiff task by inspecting its container.
@@ -814,13 +857,34 @@ func (p *PodmanRuntime) CleanupOrphanedContainers(ctx context.Context, prefix st
 		// Check if the skiff container still exists.
 		skiffHandle := TaskHandle{ID: taskID}
 		status, err := p.TaskStatus(ctx, skiffHandle)
-		if err == nil && status == "running" {
+		if err != nil || status == "unknown" {
+			// The status could not be read: keep the container and let the
+			// next sweep decide. Removing on a failed read deletes live
+			// containers whenever podman inspect has a bad moment.
+			log.Printf("cleanup: keeping %s: skiff %s status could not be read (status: %s, err: %v)", name, skiffName, status, err)
+			continue
+		}
+		if status == "running" {
 			// Skiff is still running — do not remove its Gate.
 			continue
 		}
 
-		// Skiff is gone or not running — clean up the orphaned container.
-		log.Printf("cleanup: removing orphaned container %s (skiff %s status: %s)", name, skiffName, status)
+		// Skiff is gone or not running — the container is an orphan
+		// candidate, but only once it has existed longer than the grace
+		// period. A freshly created container whose skiff is not (yet)
+		// running must survive: skiff is created before its sidecars, and
+		// the sweep must not race task setup.
+		created, ok := p.containerCreatedAt(ctx, name)
+		if !ok {
+			log.Printf("cleanup: keeping %s: its creation time could not be read", name)
+			continue
+		}
+		if time.Since(created) < p.orphanGrace() {
+			continue
+		}
+
+		// Old enough and its skiff is gone — clean up the orphaned container.
+		log.Printf("cleanup: removing orphaned container %s (skiff %s status: %s, age: %s)", name, skiffName, status, time.Since(created).Round(time.Second))
 		_ = p.stopAndRemove(ctx, name)
 		// If cleaning up dev containers, also remove the workspace volume.
 		if prefix == "dev-" {
