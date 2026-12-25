@@ -236,21 +236,19 @@ func connAlive(conn net.Conn) error {
 
 // publishedHostPort returns a memoized lookup of the container's published
 // host address for port 3000 (`podman port`), e.g. "127.0.0.1:41234". Empty
-// when the container publishes no port. The lookup runs at most once, on
-// first fallback.
+// when the container publishes no port. Only a good answer is cached: a
+// failed or empty `podman port` call is retried on the next poll, because a
+// rootless host has no other route to the container and a single transient
+// failure must not make the MCP server count as never ready.
 func (p *PodmanRuntime) publishedHostPort(ctx context.Context, name string) func() string {
-	var (
-		cached string
-		done   bool
-	)
+	var cached string
 	return func() string {
-		if done {
+		if cached != "" {
 			return cached
 		}
-		done = true
 		out, err := p.run(ctx, "port", name, "3000/tcp")
 		if err != nil {
-			// No published port for 3000 (or the container is gone).
+			log.Printf("podman runtime: port %s 3000/tcp failed: %v", name, err)
 			return ""
 		}
 		for _, line := range strings.Split(string(out), "\n") {
@@ -264,22 +262,23 @@ func (p *PodmanRuntime) publishedHostPort(ctx context.Context, name string) func
 				cached = line
 			}
 		}
+		if cached == "" {
+			log.Printf("podman runtime: podman port %s 3000/tcp printed no published port", name)
+		}
 		return cached
 	}
 }
 
 // containerIPAddr returns a memoized lookup of the container's network IP via
-// `podman inspect`. The lookup runs at most once, on first fallback.
+// `podman inspect`. Only a good answer is cached: a failed or empty lookup is
+// retried on the next poll, so one transient failure does not remove the
+// container-IP fallback for the life of the dialer.
 func (p *PodmanRuntime) containerIPAddr(ctx context.Context, name string) func() string {
-	var (
-		cached string
-		done   bool
-	)
+	var cached string
 	return func() string {
-		if done {
+		if cached != "" {
 			return cached
 		}
-		done = true
 		out, err := p.run(ctx, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
 		if err != nil {
 			log.Printf("podman runtime: inspect %s failed: %v", name, err)

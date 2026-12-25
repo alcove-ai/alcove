@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -1653,5 +1654,150 @@ func TestRunTask_SecretEnvPassedToSkiffOnly(t *testing.T) {
 	}
 	if redacted := redactEnvArgs((*calls)[1]); strings.Contains(redacted, "from-secret") {
 		t.Errorf("redactEnvArgs leaks secret: %s", redacted)
+	}
+}
+
+// TestPublishedHostPort_RetriesAfterFailure pins the regression where one
+// failed or empty `podman port` answer was cached for the life of the dialer,
+// so a transient failure removed the published-port fallback and the MCP
+// readiness probe could never succeed from a rootless host.
+func TestPublishedHostPort_RetriesAfterFailure(t *testing.T) {
+	responses := []fakeResponse{
+		{stdout: "", exitCode: 1},          // first `podman port` fails
+		{stdout: "127.0.0.1:41234\n"},      // second one answers
+	}
+	execFn, calls := fakeExecCommandMulti(t, responses)
+	p := &PodmanRuntime{execCommand: execFn}
+	ctx := context.Background()
+
+	hp := p.publishedHostPort(ctx, "mcp-task")
+	if got := hp(); got != "" {
+		t.Errorf("first lookup = %q, want empty", got)
+	}
+	got := hp()
+	if got != "127.0.0.1:41234" {
+		t.Fatalf("second lookup = %q, want 127.0.0.1:41234", got)
+	}
+	if again := hp(); again != "127.0.0.1:41234" {
+		t.Errorf("third lookup = %q, want cached value", again)
+	}
+	portCalls := 0
+	for _, c := range *calls {
+		if len(c) > 1 && c[1] == "port" {
+			portCalls++
+		}
+	}
+	if portCalls != 2 {
+		t.Errorf("podman port called %d times, want 2 (failure retried, good answer cached)", portCalls)
+	}
+}
+
+// TestPublishedHostPort_RetriesAfterEmptyAnswer covers a successful
+// `podman port` call that prints nothing.
+func TestPublishedHostPort_RetriesAfterEmptyAnswer(t *testing.T) {
+	responses := []fakeResponse{
+		{stdout: "", exitCode: 0},     // empty answer, exit 0
+		{stdout: "0.0.0.0:41234\n\n"}, // answers next poll
+	}
+	execFn, calls := fakeExecCommandMulti(t, responses)
+	p := &PodmanRuntime{execCommand: execFn}
+
+	hp := p.publishedHostPort(context.Background(), "mcp-task")
+	if got := hp(); got != "" {
+		t.Errorf("first lookup = %q, want empty", got)
+	}
+	if got := hp(); got != "0.0.0.0:41234" {
+		t.Errorf("second lookup = %q, want 0.0.0.0:41234", got)
+	}
+	portCalls := 0
+	for _, c := range *calls {
+		if len(c) > 1 && c[1] == "port" {
+			portCalls++
+		}
+	}
+	if portCalls != 2 {
+		t.Errorf("podman port called %d times, want 2", portCalls)
+	}
+}
+
+// TestContainerIPAddr_RetriesAfterFailure checks the same memoization bug in
+// the container-IP fallback.
+func TestContainerIPAddr_RetriesAfterFailure(t *testing.T) {
+	responses := []fakeResponse{
+		{stdout: "", exitCode: 1},     // first `podman inspect` fails
+		{stdout: "10.89.0.29\n"},      // second one answers
+	}
+	execFn, calls := fakeExecCommandMulti(t, responses)
+	p := &PodmanRuntime{execCommand: execFn}
+
+	ip := p.containerIPAddr(context.Background(), "mcp-task")
+	if got := ip(); got != "" {
+		t.Errorf("first lookup = %q, want empty", got)
+	}
+	if got := ip(); got != "10.89.0.29" {
+		t.Errorf("second lookup = %q, want 10.89.0.29", got)
+	}
+	inspectCalls := 0
+	for _, c := range *calls {
+		if len(c) > 1 && c[1] == "inspect" {
+			inspectCalls++
+		}
+	}
+	if inspectCalls != 2 {
+		t.Errorf("podman inspect called %d times, want 2", inspectCalls)
+	}
+}
+
+// TestHostAwareMCPDial_SucceedsAfterPortRetry drives the full fallback dial:
+// the first probe's `podman port` fails, the probe falls back to the container
+// IP (nothing listens there), and the second probe's `podman port` answer is
+// dialed and reaches a live listener on the published port.
+func TestHostAwareMCPDial_SucceedsAfterPortRetry(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("cannot listen on loopback: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// Hold the connection open without sending data; connAlive
+			// treats a held-open connection as a live listener.
+			conn.(*net.TCPConn).SetKeepAlive(true)
+		}
+	}()
+
+	port := fmt.Sprintf("%d", ln.Addr().(*net.TCPAddr).Port)
+	responses := []fakeResponse{
+		{stdout: "", exitCode: 1},              // probe 1: `podman port` fails
+		{stdout: "127.0.0.1\n"},                // probe 1: inspect answers
+		{stdout: "127.0.0.1:" + port + "\n"},   // probe 2: `podman port` answers
+	}
+	execFn, calls := fakeExecCommandMulti(t, responses)
+	p := &PodmanRuntime{execCommand: execFn}
+	ctx := context.Background()
+
+	dial := p.hostAwareMCPDial(ctx, "mcp-task")
+
+	// The .invalid name never resolves, forcing the fallback path.
+	addr := "mcp-task.invalid:3000"
+	if err := dial("tcp", addr, 500*time.Millisecond); err == nil {
+		t.Fatal("first dial succeeded, want failure while podman port is failing")
+	}
+	if err := dial("tcp", addr, 500*time.Millisecond); err != nil {
+		t.Fatalf("second dial failed, want success via published port: %v", err)
+	}
+
+	portCalls := 0
+	for _, c := range *calls {
+		if len(c) > 1 && c[1] == "port" {
+			portCalls++
+		}
+	}
+	if portCalls != 2 {
+		t.Errorf("podman port called %d times, want 2", portCalls)
 	}
 }
