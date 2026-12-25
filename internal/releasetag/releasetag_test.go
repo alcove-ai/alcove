@@ -55,6 +55,7 @@ func TestReleaseRelevant(t *testing.T) {
 		"internal/releasetag/releasetag.go",
 		"staging-tests/run.sh",
 		"staging-tests/test.sh",
+		"scripts/test-line-open-check.sh", // no scripts/ file ships in an image
 		"CODEOWNERS",
 	}
 	for _, f := range relevant {

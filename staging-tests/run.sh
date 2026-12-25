@@ -33,3 +33,14 @@ echo "$body" | grep -q "\"version\":\"$ALCOVE_EXPECTED_VERSION\"" \
   || fail "wrong version: $body (want $ALCOVE_EXPECTED_VERSION)"
 
 echo "PASS: healthy on $ALCOVE_EXPECTED_VERSION"
+
+# The staging-stop drill (goal 2, real run 2): a marker file at the release
+# tag fails the suite on purpose, after the real checks above passed, so the
+# promoter's stop path runs without breaking the install. The marker's path
+# comes from the environment so the suite's own tests can point it at a
+# fixture instead of the repo root; unset, it is the root file, which is how
+# the promoter's real run sees it.
+drill_marker="${ALCOVE_DRILL_MARKER:-.staging-drill}"
+if [ -e "$drill_marker" ]; then
+  fail "deliberate staging-stop drill: $drill_marker present (goal 2, real run 2)"
+fi
