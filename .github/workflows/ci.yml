@@ -15,7 +15,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
+      # Full history and tags: the migration check compares HEAD against
+      # the latest release tag.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v6
         with:
@@ -29,6 +33,11 @@ jobs:
           go test ./...
         env:
           GOPROXY: direct
+
+      - name: Migration checks
+        run: |
+          ./scripts/check-migrations.sh
+          ./scripts/test-migrations-check.sh
 
       - name: Staging suite tests
         run: ./staging-tests/test.sh
