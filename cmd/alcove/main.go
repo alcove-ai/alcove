@@ -727,7 +727,7 @@ func runRun(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr)
 	}
 
-	fmt.Fprintf(os.Stderr, "Session dispatched: %s\n", sessionID)
+	fmt.Fprintf(os.Stderr, "Session dispatched: %s%s\n", sessionID, teamSuffix(cmd))
 
 	watch, _ := cmd.Flags().GetBool("watch")
 	if watch {
@@ -736,6 +736,15 @@ func runRun(cmd *cobra.Command, args []string) error {
 
 	fmt.Println(sessionID)
 	return nil
+}
+
+// teamSuffix returns " (team: <name>)" for the team the request was sent under,
+// or "" when no team name is known.
+func teamSuffix(cmd *cobra.Command) string {
+	if teamName := resolveTeamName(cmd); teamName != "" {
+		return fmt.Sprintf(" (team: %s)", teamName)
+	}
+	return ""
 }
 
 // ---------- list ----------
