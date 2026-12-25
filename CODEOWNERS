@@ -9,3 +9,6 @@ staging-tests/               @hosted-pulp-bot @bmbouter @decko @dkliban
 cmd/release-tag/             @hosted-pulp-bot @bmbouter @decko @dkliban
 internal/releasetag/         @hosted-pulp-bot @bmbouter @decko @dkliban
 CODEOWNERS                   @hosted-pulp-bot @bmbouter @decko @dkliban
+scripts/check-migrations.sh  @hosted-pulp-bot @bmbouter @decko @dkliban
+scripts/test-migrations-check.sh @hosted-pulp-bot @bmbouter @decko @dkliban
+scripts/test-line-open-check.sh @hosted-pulp-bot @bmbouter @decko @dkliban

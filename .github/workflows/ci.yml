@@ -6,6 +6,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The merge queue: every job below also runs on the queued commit, so
+  # the functional suites gate the merge, not just the fast check. The
+  # ruleset turns on the queue; nothing here enables it.
+  merge_group:
+    branches: [main]
 
 env:
   ALCOVE_TEST_REF: ${{ github.head_ref || github.ref_name }}
@@ -33,11 +38,15 @@ jobs:
       - name: Staging suite tests
         run: ./staging-tests/test.sh
 
-  # Everything below only runs on pushes to main (post-merge) or manual workflow dispatch.
-  # These are heavier tests that validate the full stack but don't block PRs.
+      - name: Queue line check self-test
+        run: ./scripts/test-line-open-check.sh
+
+  # Everything below runs on pushes to main, manual dispatch, and merge
+  # queue entries. These are heavier tests that validate the full stack;
+  # on pull requests they run only after the merge.
 
   functional-tests-podman:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -243,7 +252,7 @@ jobs:
           podman network rm alcove-external 2>/dev/null || true
 
   functional-tests-k8s:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -562,7 +571,7 @@ jobs:
           kubectl delete namespace alcove --timeout=60s 2>/dev/null || true
 
   dev-container-tests:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -714,3 +723,44 @@ jobs:
         run: |
           docker stop alcove-dev-test 2>/dev/null || true
           docker rm alcove-dev-test 2>/dev/null || true
+
+  # The queue's gate: runs only on the queued commit, because only a queue
+  # entry blocks on it. Verifies the promoter's line state, which is posted
+  # on main by hosted-pulp-bot, and the line-fix exception; the rules are in
+  # the script. Fails closed: missing statuses and API errors fail the check.
+  # It runs after the functional suites: they take tens of minutes, and the
+  # line can stop meanwhile — the queued commit is judged by the line state
+  # at the end, not the one at entry.
+  line-open:
+    if: github.event_name == 'merge_group'
+    needs: [check, functional-tests-podman, functional-tests-k8s, dev-container-tests]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Line check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # The queued commit is a merge commit GitHub created for the
+          # queue, so the check reads the queue's own values instead of
+          # the usual head sha context: the queued commit, main as it
+          # was when the entry queued, and the full queue head_ref.
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+        run: |
+          # head_ref is a full ref:
+          # refs/heads/gh-readonly-queue/main/pr-<number>-<sha>.
+          MG_PR="$(printf '%s' "$MG_HEAD_REF" | sed -n 's#.*/pr-\([0-9][0-9]*\)-.*#\1#p')"
+          case "$MG_PR" in
+            ''|*[!0-9]*) echo "cannot parse PR number from $MG_HEAD_REF"; exit 1 ;;
+          esac
+          export MG_PR
+          .github/scripts/check-line-open.sh
+
