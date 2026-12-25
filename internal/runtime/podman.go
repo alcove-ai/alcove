@@ -47,6 +47,30 @@ type PodmanRuntime struct {
 	// mcpRetryInterval is the time between TCP poll attempts.
 	// Defaults to 1 second if zero.
 	mcpRetryInterval time.Duration
+
+	// orphanGracePeriod is how long a candidate container must have existed
+	// before the orphan sweep may remove it. Defaults to
+	// defaultOrphanGracePeriod if zero. Injectable for tests.
+	orphanGracePeriod time.Duration
+}
+
+// defaultOrphanGracePeriod is how long a gate-/dev-/mcp- container survives
+// the orphan sweep when its skiff container is gone or not running. The
+// sweep runs every 30s and, without a floor, deletes freshly created
+// containers whose skiff does not exist yet or whose status could not be
+// read — which is how it killed live test containers (PR 797 flake,
+// 2026-12-25). RunTask starts gate, MCP, readiness and the dev container
+// before skiff, so a starting session looks orphaned for its whole startup
+// window. Thirty minutes covers the longest start, image pulls included,
+// and only delays cleanup of real crash leftovers.
+const defaultOrphanGracePeriod = 30 * time.Minute
+
+// orphanGrace returns the effective grace period for the orphan sweep.
+func (p *PodmanRuntime) orphanGrace() time.Duration {
+	if p.orphanGracePeriod > 0 {
+		return p.orphanGracePeriod
+	}
+	return defaultOrphanGracePeriod
 }
 
 // Default network names for the dual-network isolation pattern.
@@ -669,7 +693,43 @@ type podmanContainerState struct {
 
 // podmanInspect represents the subset of podman inspect JSON we care about.
 type podmanInspect struct {
-	State podmanContainerState `json:"State"`
+	Created string               `json:"Created"`
+	State   podmanContainerState `json:"State"`
+}
+
+// skiffExists answers whether the skiff container exists, using
+// `podman container exists`: exit 0 means it exists, exit 1 means it is
+// really gone, anything else (125, killed, ...) means the answer could not
+// be read and known is false.
+func (p *PodmanRuntime) skiffExists(ctx context.Context, skiffName string) (exists, known bool) {
+	_, err := p.run(ctx, "container", "exists", skiffName)
+	if err == nil {
+		return true, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, true
+	}
+	return false, false
+}
+
+// containerCreatedAt returns when the container was created. ok is false
+// when the container cannot be inspected or its creation time cannot be
+// parsed; the sweep keeps such containers rather than guessing.
+func (p *PodmanRuntime) containerCreatedAt(ctx context.Context, name string) (time.Time, bool) {
+	out, err := p.run(ctx, "inspect", "--format", "json", name)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var containers []podmanInspect
+	if err := json.Unmarshal(out, &containers); err != nil || len(containers) == 0 {
+		return time.Time{}, false
+	}
+	created, err := time.Parse(time.RFC3339, containers[0].Created)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return created, true
 }
 
 // TaskStatus returns the current status of a Skiff task by inspecting its container.
@@ -811,16 +871,57 @@ func (p *PodmanRuntime) CleanupOrphanedContainers(ctx context.Context, prefix st
 		taskID := strings.TrimPrefix(name, prefix)
 		skiffName := SkiffContainerName(taskID)
 
-		// Check if the skiff container still exists.
-		skiffHandle := TaskHandle{ID: taskID}
-		status, err := p.TaskStatus(ctx, skiffHandle)
-		if err == nil && status == "running" {
-			// Skiff is still running — do not remove its Gate.
+		// Check whether the skiff container exists at all before reading
+		// its status: `podman container exists` answers definitively
+		// (exit 1 = gone), while a failed `podman inspect` is
+		// indistinguishable from "not found" in TaskStatus.
+		exists, known := p.skiffExists(ctx, skiffName)
+		if !known {
+			// The existence check itself failed: keep the container and
+			// let the next sweep decide. Removing on a failed check deletes
+			// live containers whenever podman has a bad moment.
+			log.Printf("cleanup: keeping %s: existence of skiff %s could not be read", name, skiffName)
+			continue
+		}
+		status := "not_found"
+		if exists {
+			skiffHandle := TaskHandle{ID: taskID}
+			var err error
+			status, err = p.TaskStatus(ctx, skiffHandle)
+			if err != nil || status == "unknown" || status == "not_found" {
+				// The status could not be read: keep the container and let
+				// the next sweep decide. "not_found" is grouped here on
+				// purpose: TaskStatus maps every inspect failure — a
+				// timeout, a locked store, a cancelled context — to
+				// "not_found", and the exists check above said the skiff
+				// was just there. If it really went away between the two
+				// calls, the next sweep 30 seconds later removes it.
+				log.Printf("cleanup: keeping %s: skiff %s status could not be read (status: %s, err: %v)", name, skiffName, status, err)
+				continue
+			}
+			if status == "running" {
+				// Skiff is still running — do not remove its Gate.
+				continue
+			}
+		}
+
+		// Skiff is gone or not running — the container is an orphan
+		// candidate, but only once it has existed longer than the grace
+		// period. RunTask creates skiff last, after gate, MCP, readiness
+		// and the dev container, so a starting session looks orphaned for
+		// its whole startup window; the grace period keeps the sweep from
+		// racing task setup.
+		created, ok := p.containerCreatedAt(ctx, name)
+		if !ok {
+			log.Printf("cleanup: keeping %s: its creation time could not be read", name)
+			continue
+		}
+		if time.Since(created) < p.orphanGrace() {
 			continue
 		}
 
-		// Skiff is gone or not running — clean up the orphaned container.
-		log.Printf("cleanup: removing orphaned container %s (skiff %s status: %s)", name, skiffName, status)
+		// Old enough and its skiff is gone — clean up the orphaned container.
+		log.Printf("cleanup: removing orphaned container %s (skiff %s status: %s, age: %s)", name, skiffName, status, time.Since(created).Round(time.Second))
 		_ = p.stopAndRemove(ctx, name)
 		// If cleaning up dev containers, also remove the workspace volume.
 		if prefix == "dev-" {
