@@ -5,10 +5,11 @@
 #
 # Three jobs on purpose:
 # - decide computes the version, recovers a stranded release and waits for
-#   CI. It carries the concurrency group, so a newer commit cancels an older
-#   run that has not finished waiting: one release at a time, newest commit
-#   wins. A recovery decided here is dispatched here too, before wait-ci, so
-#   a red CI on the new commit can never strand an older release again.
+#   CI. It carries the concurrency group, which never cancels: one release
+#   per merge, so a newer commit must not drop an older run's release, and
+#   queued runs serialize instead. A recovery decided here is dispatched
+#   here too, before wait-ci, so a red CI on the new commit can never
+#   strand an older release again.
 # - tag has no concurrency group and is never cancelled once started, so a
 #   run cannot die between pushing the tag and starting the release. If it
 #   does anyway, the stranded latest tag is recovered by the next run.
@@ -51,7 +52,13 @@ jobs:
     timeout-minutes: 90
     concurrency:
       group: release-tag
-      cancel-in-progress: true
+      # One release per merge: never cancel a waiting run, and keep every
+      # pending one — with the default queue: single a newer pending run
+      # replaces (cancels) an older one and that merge loses its release.
+      # queue: max holds up to 100 pending runs and drains them one at a
+      # time; queue: max and cancel-in-progress: true cannot be combined.
+      cancel-in-progress: false
+      queue: max
     outputs:
       skip: ${{ steps.decide.outputs.skip }}
       recover: ${{ steps.decide.outputs.recover }}

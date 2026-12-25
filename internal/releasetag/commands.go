@@ -171,21 +171,11 @@ func WaitCI(c *Client, sha string, timeout, poll time.Duration) error {
 // points at an older commit than the one the run stands on, and a version
 // pushed by another run in the meantime must not fail with "tag exists".
 func TagAndRelease(c *Client, dir, sha, tag, last string, minor bool, dryRun, recovering bool) (string, error) {
-	// Newest commit wins: if main has moved on, this run is superseded —
-	// unless we are recovering a stranded tag, whose release must start no
-	// matter what main points at now.
-	if !dryRun && !recovering {
-		if _, err := Git(dir, "fetch", "-q", "origin", "main"); err != nil {
-			return "", err
-		}
-		head, err := Git(dir, "rev-parse", "origin/main")
-		if err != nil {
-			return "", err
-		}
-		if head != sha {
-			return "", nil
-		}
-	}
+	// One release per merge: a run is never superseded by a newer commit,
+	// so there is no "main has moved" skip here. Runs serialize in the
+	// workflow's concurrency group (release-tag, no cancel), and the
+	// version rework below already keeps a merge from losing its release
+	// to a lost race on the name.
 	// Tags pushed after this checkout happened must be visible too.
 	if _, err := Git(dir, "fetch", "-q", "--tags", "origin"); err != nil {
 		return "", err
