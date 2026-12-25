@@ -620,9 +620,10 @@ func TestTagStrandedTagRecovered(t *testing.T) {
 	}
 }
 
-func TestTagMainMovedStops(t *testing.T) {
+func TestTagMainMovedStillTags(t *testing.T) {
 	f := newFixture(t)
-	// Move origin/main past B, then stand on B: superseded.
+	// One release per merge: move origin/main past B, then stand on B —
+	// the run for B still tags B; a newer commit no longer supersedes it.
 	writeGitFile(f.dir, "more.go", "package more\n")
 	if _, err := Git(f.dir, "add", "-A"); err != nil {
 		t.Fatal(err)
@@ -640,11 +641,15 @@ func TestTagMainMovedStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msg != "" {
-		t.Fatalf("superseded commit must do nothing, got %q", msg)
+	if !strings.Contains(msg, "started the release") {
+		t.Fatalf("main moved; the merge's own release must still start, got %q", msg)
 	}
-	if ds := f.remote.dispatches(); len(ds) != 0 {
-		t.Fatalf("superseded commit must not dispatch, got %v", ds)
+	ds := f.remote.dispatches()
+	if len(ds) != 1 {
+		t.Fatalf("want exactly one dispatch, got %v", ds)
+	}
+	if ds[0] != "v0.1.1" {
+		t.Fatalf("want dispatch of v0.1.1, got %v", ds)
 	}
 }
 
