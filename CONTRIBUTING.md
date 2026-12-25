@@ -138,9 +138,15 @@ don't serialize work waiting for other issues to merge.
 
 ### Releases
 
-Releases are triggered manually today. The
-[release pipeline](/.alcove/workflows/release-pipeline.yml) handles changelog
-generation, tagging, and deployment to staging.
+Releases are automatic. Every merge to `main` that changes shipping code gets
+its own release: the
+[release-tag workflow](/.github/workflows/release-tag.yml) waits until every
+CI check on the merged commit is green, tags the next version, and starts the
+[release workflow](/.github/workflows/release.yml), which builds the release
+assets and container images. A merge that changes only documentation or CI
+ships nothing and makes no release. Pull requests merge one at a time through
+a merge queue; each queued commit runs the full CI suite, functional tests
+included, before it reaches `main`.
 
 ## Code Style
 
