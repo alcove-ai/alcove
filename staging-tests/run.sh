@@ -27,10 +27,11 @@
 # runner image stays small.
 #
 # The login is masked before any output is captured: every line this script
-# prints goes through mask(), and curl bodies are never echoed raw. The suite
-# runner wraps a failed run's whole output into its error text, from there
-# into the pod log and the state file, so masking here is the last line of
-# defense.
+# prints goes through mask() (both the plain and the JSON-escaped form of
+# the password), and the request body and auth header reach curl through
+# files, never the argument list. The suite runner wraps a failed run's
+# whole output into its error text, from there into the pod log and the
+# state file, so masking here is the last line of defense.
 #
 # Every step has its own deadline (the *_TIMEOUT variables below), all of
 # them far below the runner's own overall timeout: a hung step fails this
@@ -65,11 +66,25 @@ wait_timeout="${ALCOVE_SUITE_WAIT_TIMEOUT:-300}"    # our deadline to see it fin
 poll_interval="${ALCOVE_SUITE_POLL_INTERVAL:-5}"
 
 # --- masking ---------------------------------------------------------------
-mask() {
-  # Replace the password (and the session token, once we have one) with a
-  # placeholder in anything we print. Bash literal replacement, not a regex:
-  # the password may contain any character.
+# The password is sent JSON-escaped (json_escape below), so both forms can
+# end up in anything we capture: mask() replaces the plain one and the
+# escaped one. Bash literal replacement, not a regex: the password may
+# contain any character.
+escaped_pass=""
+json_escape() {
   local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "$s"
+}
+escaped_pass="$(json_escape "$pass")"
+mask() {
+  local s="$1"
+  # Escaped first: a plain backslash password would otherwise chew the
+  # escaped form into two redactions.
+  if [ -n "$escaped_pass" ] && [ "$escaped_pass" != "$pass" ]; then
+    s="${s//"$escaped_pass"/**REDACTED**}"
+  fi
   if [ -n "$pass" ]; then
     s="${s//"$pass"/**REDACTED**}"
   fi
@@ -106,6 +121,8 @@ work_exit() {
 
 url="$base/api/v1/health"
 bodyfile="$(mktemp)"
+datafile="$(mktemp)"
+authfile="$(mktemp)"
 
 code="$(curl -sS --max-time 30 -o "$bodyfile" -w '%{http_code}' "$url")" \
   || fail "health endpoint unreachable: $url"
@@ -125,43 +142,59 @@ token=""
 current_session=""
 task_id=""
 
-# json_escape makes a value safe to embed inside a JSON string literal.
-json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  printf '%s' "$s"
-}
-
-# request METHOD PATH [DATA] -> sets code, body. Authenticated once logged in.
+# request METHOD PATH [DATA [TIMEOUT]] -> sets code, body. Authenticated
+# once logged in. The body and the auth header travel through files, not
+# curl's argument list: they hold the password and the token, and the
+# process list is world-readable.
 request() {
-  local method="$1" path="$2" data="${3:-}" auth_args=()
+  local method="$1" path="$2" data="${3:-}" tmo="${4:-$req_timeout}" auth_args=()
   if [ -n "$token" ]; then
-    auth_args=(-H "Authorization: Bearer $token")
+    printf 'Authorization: Bearer %s' "$token" > "$authfile"
+    auth_args=(-H @"$authfile")
   fi
   if [ -n "$data" ]; then
-    code="$(curl -sS --max-time "$req_timeout" -o "$bodyfile" -w '%{http_code}' \
+    printf '%s' "$data" > "$datafile"
+    code="$(curl -sS --max-time "$tmo" -o "$bodyfile" -w '%{http_code}' \
       -X "$method" "${auth_args[@]}" -H 'Content-Type: application/json' \
-      --data "$data" "$base$path")" || return 1
+      --data @"$datafile" "$base$path")" || return 1
   else
-    code="$(curl -sS --max-time "$req_timeout" -o "$bodyfile" -w '%{http_code}' \
+    code="$(curl -sS --max-time "$tmo" -o "$bodyfile" -w '%{http_code}' \
       -X "$method" "${auth_args[@]}" "$base$path")" || return 1
   fi
   body="$(cat "$bodyfile")"
   return 0
 }
 
-# cleanup_sessions cancels and deletes every session the test user can see,
-# except the one named in $1 (keep, may be empty). The test user exists only
-# for this suite and its personal team holds only this suite's sessions, so
-# everything else is a leftover of an earlier run that was cut off. It runs
-# on failure as well: a failed run must leave staging as it found it.
+# cleanup_sessions cancels and deletes only this suite's own leftover
+# sessions — submitter is the test user AND prompt carries the suite's
+# marker prefix — except the one named in $1 (keep, may be empty). The test
+# user's team may hold real sessions that are not ours: anything that does
+# not match both conditions is left alone. It runs on failure as well: a
+# failed run must leave staging as it found it.
 cleanup_sessions() {
-  local keep="${1:-}" id sstatus failed=0
+  local keep="${1:-}" i id sstatus failed=0
   request GET "/api/v1/sessions?per_page=100" || return 1
   [ "$code" = "200" ] || return 1
-  for id in $(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4); do
+  # Every session object carries id, submitter and prompt (Go's encoder
+  # keeps them in that order, omitempty on none of the three), so the three
+  # lists line up index by index. If they ever do not, delete nothing: a
+  # mismatched list means the shape changed and this parser cannot be
+  # trusted to pick the right sessions.
+  mapfile -t ids < <(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4)
+  mapfile -t subs < <(printf '%s' "$body" | grep -o '"submitter":"[^"]*"' | cut -d'"' -f4)
+  mapfile -t prompts < <(printf '%s' "$body" | grep -o '"prompt":"[^"]*"' | cut -d'"' -f4)
+  if [ "${#ids[@]}" -ne "${#subs[@]}" ] || [ "${#ids[@]}" -ne "${#prompts[@]}" ]; then
+    echo "REPORT: FAIL cleanup: session list shape unexpected (ids ${#ids[@]}, submitters ${#subs[@]}, prompts ${#prompts[@]}); nothing deleted" >&2
+    return 1
+  fi
+  for i in "${!ids[@]}"; do
+    id="${ids[$i]}"
     [ "$id" != "$keep" ] || continue
+    [ "${subs[$i]}" = "$user" ] || continue
+    case "${prompts[$i]}" in
+      *ALCOVE-SUITE-MARKER-*) ;;
+      *) continue ;;
+    esac
     # A running session must be cancelled before it can be deleted.
     request GET "/api/v1/sessions/$id" || continue
     sstatus="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
@@ -179,7 +212,7 @@ finish() {
   local rc=$?
   if [ -n "$token" ]; then
     if cleanup_sessions ""; then
-      report PASS cleanup "all sessions of the test user removed"
+      report PASS cleanup "the suite's own sessions removed"
     else
       report FAIL cleanup "cleanup did not complete (see log above)"
       if [ "$mode" = decide ]; then rc=1; fi
@@ -189,6 +222,7 @@ finish() {
     # output by mask() anyway.
     token=""
   fi
+  rm -f "$bodyfile" "$datafile" "$authfile"
   echo "REPORT: staging-work checks: $(( ${work_total:-0} - work_failures - work_skips )) passed, $work_failures failed, $work_skips skipped"
   exit "$rc"
 }
@@ -206,9 +240,11 @@ fi
 
 work_total=6
 
-# 1. Sign in.
+# 1. Sign in (with its own deadline: a wedged login must not eat the
+# request budget of the steps after it).
 request POST /api/v1/auth/login \
-  "$(printf '{"username":"%s","password":"%s"}' "$(json_escape "$user")" "$(json_escape "$pass")")"
+  "$(printf '{"username":"%s","password":"%s"}' "$(json_escape "$user")" "$(json_escape "$pass")")" \
+  "$login_timeout"
 if [ "$code" != "200" ]; then
   report FAIL sign-in "login returned $code: $body"
   note_work_result 1 sign-in
@@ -226,7 +262,7 @@ fi
 
 # 2. Leftovers of an earlier cut-off run: the cleanup in finish() also covers
 # this, but cleaning before we start proves the install takes a delete and
-# keeps the run's own session the only one in the list.
+# keeps the suite the only thing on the install with its marker in a prompt.
 if cleanup_sessions ""; then
   report PASS leftovers "cleared before the run"
 else
@@ -236,12 +272,15 @@ else
 fi
 
 # 3. Start a small task: /bin/sh prints a random marker and the container's
-# hostname. No prompt, no repository, no model — the only moving part is the
-# dispatch path itself.
+# hostname (the task image has no hostname binary; task-command.sh reads
+# /etc/hostname, which the runtime fills with the task pod's name). No
+# repository, no model — the only moving part is the dispatch path itself.
 marker="ALCOVE-SUITE-MARKER-$(tr -dc 'a-f0-9' </dev/urandom | head -c 16)"
-cmd="printf '%s host=%s\\n' '$marker' \"\$(hostname)\""
+cmd="$(bash "$(dirname "$0")/task-command.sh" "$marker")"
+# The prompt carries the marker: it is what tells this suite's sessions
+# apart from everything else on the install (see cleanup_sessions).
 request POST /api/v1/sessions \
-  "$(printf '{"executable":{"url":"/bin/sh","args":["-c","%s"]},"timeout":%s}' "$(json_escape "$cmd")" "$task_timeout")"
+  "$(printf '{"prompt":"%s","executable":{"url":"/bin/sh","args":["-c","%s"]},"timeout":%s}' "$marker" "$(json_escape "$cmd")" "$task_timeout")"
 if [ "$code" != "201" ]; then
   report FAIL dispatch "session create returned $code: $body"
   note_work_result 1 dispatch

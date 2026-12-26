@@ -62,10 +62,12 @@ class Handler(BaseHTTPRequestHandler):
                 '{"status":"healthy","runtime":"kubernetes","db":true,"version":"9.9.9"}')))
             return
         if self.path.startswith("/api/v1/sessions?"):
-            # The list the suite sees: the seeded leftovers plus every
-            # session created during the run, like the real team-scoped list.
-            sessions = json.loads(env("FAKE_LEFTOVERS", "[]")) \
-                + list(self.server.sessions.values())
+            # The list the suite sees: the seeded leftovers (minus any the
+            # suite already deleted, like a real Bridge) plus every session
+            # created during the run.
+            seeded = [s for s in json.loads(env("FAKE_LEFTOVERS", "[]"))
+                      if s["id"] not in self.server.deleted]
+            sessions = seeded + list(self.server.sessions.values())
             self._json(200, {"sessions": sessions, "count": len(sessions),
                              "total": len(sessions), "page": 1, "per_page": 100,
                              "pages": 1})
@@ -120,9 +122,13 @@ class Handler(BaseHTTPRequestHandler):
                 req = {}
             fail = env("FAKE_LOGIN_FAIL")
             if fail:
-                # 500 leaks the submitted password into the body on purpose:
-                # the tests assert run.sh masks it out of its own output.
-                self._json(int(fail), {"error": "boom with %s" % req.get("password", "")})
+                # 500 leaks the submitted password into the body on purpose,
+                # in both forms run.sh must mask: the raw request body (the
+                # JSON-escaped password, exactly as it went onto the wire)
+                # and the parsed plain one. The tests assert run.sh masks
+                # both out of its own output.
+                self._json(int(fail), {"error": "boom with %s (raw: %s)"
+                                       % (req.get("password", ""), body)})
                 return
             if [req.get("username"), req.get("password")] != want:
                 self._json(401, {"error": "bad credentials"})
@@ -141,6 +147,7 @@ class Handler(BaseHTTPRequestHandler):
             sid, tid = str(uuid.uuid4()), str(uuid.uuid4())
             self.server.sessions[sid] = {
                 "id": sid, "task_id": tid, "submitter": "suite",
+                "prompt": req.get("prompt", ""),
                 "status": "running", "started_at": "2026-12-26T00:00:00Z",
                 "transcript_event_count": 0, "proxy_event_count": 0,
                 "marker": marker,
@@ -160,6 +167,11 @@ class Handler(BaseHTTPRequestHandler):
         if env("FAKE_DELETE_FAIL"):
             self._json(500, {"error": "delete refused"})
             return
+        # Only a real delete takes effect: seeded leftovers are remembered as
+        # gone, so a second listing no longer serves them (a cancel alone
+        # must not make a session vanish from the list).
+        if action == "delete":
+            self.server.deleted.add(sid)
         if sid in self.server.sessions:
             del self.server.sessions[sid]
         state_line({"event": action, "id": sid})
@@ -168,5 +180,6 @@ class Handler(BaseHTTPRequestHandler):
 
 server = HTTPServer(("127.0.0.1", int(env("FAKE_PORT", "0"))), Handler)
 server.sessions = {}
+server.deleted = set()
 print(server.server_address[1], flush=True)
 server.serve_forever()

@@ -129,6 +129,21 @@ jobs:
             -t localhost/alcove-bridge:${{ steps.version.outputs.tag }} \
             --build-arg VERSION=${{ steps.version.outputs.tag }} .
 
+      # The staging suite dispatches this exact command line into the task
+      # image and requires its output. The fake Bridge in the fast check
+      # never runs it, so without this step a missing binary in the image
+      # (hostname was never there) would only surface as a failed release.
+      - name: Run the suite's task command in the task image
+        run: |
+          cmd="$(bash staging-tests/task-command.sh ALCOVE-SUITE-CI-MARKER-c0ffee00c0ffee00)"
+          echo "task command: $cmd"
+          out="$(podman run --rm localhost/alcove-skiff-base:${{ steps.version.outputs.tag }} /bin/sh -c "$cmd")" \
+            || { echo "FAIL: the task command does not run in the task image"; exit 1; }
+          echo "$out"
+          printf '%s\n' "$out" \
+            | grep -q '^ALCOVE-SUITE-CI-MARKER-c0ffee00c0ffee00 host=..*$' \
+            || { echo "FAIL: wrong task output in the task image: $out"; exit 1; }
+
       - name: Start podman API service
         run: |
           podman system service --time=0 &

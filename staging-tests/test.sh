@@ -63,13 +63,18 @@ run_case() {
   fi
 }
 
-LEFTOVER_RUNNING='[{"id":"11111111-1111-1111-1111-111111111111","task_id":"11111111-1111-1111-1111-111111111112","submitter":"suite","status":"running","started_at":"2026-12-25T00:00:00Z"}]'
-LEFTOVER_DONE='[{"id":"22222222-2222-2222-2222-222222222222","task_id":"22222222-2222-2222-2222-222222222223","submitter":"suite","status":"completed","exit_code":0,"started_at":"2026-12-25T00:00:00Z"}]'
+LEFTOVER_RUNNING='{"id":"11111111-1111-1111-1111-111111111111","task_id":"11111111-1111-1111-1111-111111111112","submitter":"suite","prompt":"ALCOVE-SUITE-MARKER-oldrun0000000000","status":"running","started_at":"2026-12-25T00:00:00Z"}'
+LEFTOVER_DONE='{"id":"22222222-2222-2222-2222-222222222222","task_id":"22222222-2222-2222-2222-222222222223","submitter":"suite","prompt":"ALCOVE-SUITE-MARKER-anotheroldrun00000","status":"completed","exit_code":0,"started_at":"2026-12-25T00:00:00Z"}'
+# Foreign sessions the cleanup must leave alone: another user's session with
+# the suite's marker in its prompt, and the test user's own real session
+# whose prompt has no marker.
+FOREIGN_USER='{"id":"33333333-3333-3333-3333-333333333333","task_id":"33333333-3333-3333-3333-333333333334","submitter":"someone-else","prompt":"ALCOVE-SUITE-MARKER-looksalike000000","status":"running","started_at":"2026-12-25T00:00:00Z"}'
+FOREIGN_PROMPT='{"id":"44444444-4444-4444-4444-444444444444","task_id":"44444444-4444-4444-4444-444444444445","submitter":"suite","prompt":"a real session of the test user","status":"running","started_at":"2026-12-25T00:00:00Z"}'
 
 # --- the pass route, decide mode, with both kinds of leftover -----------
 
 run_case "decide mode: full pass, leftovers cleaned" 0 \
-  FAKE_LEFTOVERS="[$(printf '%s' "$LEFTOVER_RUNNING" | tr -d '[]'),$(printf '%s' "$LEFTOVER_DONE" | tr -d '[]')]" \
+  FAKE_LEFTOVERS="[$LEFTOVER_RUNNING,$LEFTOVER_DONE,$FOREIGN_USER,$FOREIGN_PROMPT]" \
   ALCOVE_SUITE_MODE=decide
 assert_in  "pass: sign-in reported" "REPORT: PASS sign-in"
 assert_in  "pass: leftovers cleaned" "REPORT: PASS leftovers"
@@ -81,11 +86,13 @@ assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed
 assert_in  "pass: leftover cancelled then deleted (cancel)" '"event": "cancel", "id": "11111111-1111-1111-1111-111111111111"' "$events"
 assert_in  "pass: leftover deleted" '"event": "delete", "id": "11111111-1111-1111-1111-111111111111"' "$events"
 assert_in  "pass: completed leftover deleted" '"event": "delete", "id": "22222222-2222-2222-2222-222222222222"' "$events"
+assert_not_in "pass: foreign user session untouched" '"id": "33333333-3333-3333-3333-333333333333"' "$events"
+assert_not_in "pass: foreign prompt session untouched" '"id": "44444444-4444-4444-4444-444444444444"' "$events"
 own_delete_count="$(grep -c '"event": "delete"' "$events")"
-if [ "$own_delete_count" -ge 3 ]; then
-  ok "pass: own session deleted too"
+if [ "$own_delete_count" -eq 3 ]; then
+  ok "pass: own session deleted too, and only the suite's own"
 else
-  bad "pass: own session deleted too: only $own_delete_count deletes in $events"
+  bad "pass: own session deleted too: $own_delete_count deletes (want exactly 3) in $events"
 fi
 kill "$fake_pid" 2>/dev/null
 
@@ -161,10 +168,23 @@ assert_in "delete fail: cleanup reported" "REPORT: FAIL cleanup"
 kill "$fake_pid" 2>/dev/null
 
 run_case "decide mode: failing run still cleans leftovers" 1 \
-  FAKE_LEFTOVERS="$LEFTOVER_RUNNING" \
+  FAKE_LEFTOVERS="[$LEFTOVER_RUNNING,$FOREIGN_USER]" \
   FAKE_SESSION_MODE=error ALCOVE_SUITE_MODE=decide
 assert_in "leftovers on failure: cancelled" '"event": "cancel", "id": "11111111-1111-1111-1111-111111111111"' "$events"
 assert_in "leftovers on failure: deleted" '"event": "delete", "id": "11111111-1111-1111-1111-111111111111"' "$events"
+assert_not_in "leftovers on failure: foreign untouched" '"id": "33333333-3333-3333-3333-333333333333"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# --- masking of the escaped password ---------------------------------------
+
+# A password with a quote and a backslash reaches the Bridge JSON-escaped;
+# the fake leaks both forms back, and neither may appear in the output.
+run_case "masking: escaped password never in output" 1 \
+  FAKE_CREDENTIALS='suite:p"ss\w0rd' \
+  FAKE_LOGIN_FAIL=500 ALCOVE_SUITE_MODE=decide
+assert_in     "masking (escaped): redaction marker present" "**REDACTED**"
+assert_not_in "masking (escaped): raw password absent" 'p"ss\w0rd'
+assert_not_in "masking (escaped): escaped password absent" 'p\"ss\\w0rd'
 kill "$fake_pid" 2>/dev/null
 
 run_case "report mode: no login skips work checks" 0 \
