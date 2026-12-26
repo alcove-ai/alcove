@@ -278,9 +278,12 @@ func TestRecoveryLeavesApprovalRunsAlone(t *testing.T) {
 	run := insertRecoveryFixture(t, db, "awaiting_approval", &old, nil, &old, nil)
 
 	we := &WorkflowEngine{db: db}
-	we.recoverRun(context.Background(), run)
-	if got := runStatus(t, db, run.ID); got != "running" {
-		t.Fatalf("approval-waiting run status after recovery = %q, want running", got)
+	stale, err := we.runIsStaleForRecovery(context.Background(), run.ID)
+	if err != nil {
+		t.Fatalf("runIsStaleForRecovery on an approval run: %v", err)
+	}
+	if stale {
+		t.Fatal("runIsStaleForRecovery reported an approval-waiting run as stale")
 	}
 }
 
@@ -303,9 +306,47 @@ func TestRecoveryLeavesLiveSessionRunsAlone(t *testing.T) {
 	}
 
 	we := &WorkflowEngine{db: db}
-	we.recoverRun(ctx, run)
-	if got := runStatus(t, db, run.ID); got != "running" {
-		t.Fatalf("live-session run status after recovery = %q, want running", got)
+	stale, err := we.runIsStaleForRecovery(ctx, run.ID)
+	if err != nil {
+		t.Fatalf("runIsStaleForRecovery on a live-session run: %v", err)
+	}
+	if stale {
+		t.Fatal("runIsStaleForRecovery reported a live-session run as stale")
+	}
+}
+
+// TestRecoveryCompletesStepWhoseSessionEnded: a running step whose session
+// already finished while the bridge was down must be completed by
+// resumeWorkflowRun, not left running forever.
+func TestRecoveryCompletesStepWhoseSessionEnded(t *testing.T) {
+	db := getWorkflowEngineTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	old := time.Now().UTC().Add(-72 * time.Hour)
+	sessionID := uuid.New().String()
+	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, &sessionID)
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO sessions (id, task_id, team_id, submitter, prompt, provider, started_at, finished_at, outcome)
+		VALUES ($1, $2, $3, 'recovery-test', 'recovery test session', 'test', $4, $4, 'completed')
+	`, sessionID, uuid.New().String(), run.TeamID, old); err != nil {
+		t.Fatalf("creating session: %v", err)
+	}
+
+	we := &WorkflowEngine{db: db}
+	if err := we.resumeWorkflowRun(ctx, run); err != nil {
+		t.Fatalf("resumeWorkflowRun with an ended session: %v", err)
+	}
+
+	var stepStatus string
+	if err := db.QueryRow(ctx, `
+		SELECT status FROM workflow_run_steps WHERE run_id = $1 AND step_id = 'implement'
+	`, run.ID).Scan(&stepStatus); err != nil {
+		t.Fatalf("reading step status back: %v", err)
+	}
+	if stepStatus != "completed" {
+		t.Fatalf("step status after recovery = %q, want completed", stepStatus)
 	}
 }
 
