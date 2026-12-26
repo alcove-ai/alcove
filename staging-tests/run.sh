@@ -358,13 +358,20 @@ fi
 # hostname is the Job pod name the cluster gave this task,
 # alcove-task-<task_id>-<suffix>, and it is different every run. A response
 # forged or cached anywhere else in the chain cannot know it.
+#
+# DRILL (issue 772 pull request, bench thread): the required prefix below
+# carries a drill- prefix the real cluster never produces, so this check
+# fails against real staging while CI's self-test (whose fake Bridge serves
+# drill- hostnames) stays green. It exists to make one release fail the
+# staging work checks on purpose, proving the decide-mode gate. Reverted in
+# the next pull request.
 hostline="$(printf '%s' "$body" | grep -o "$marker host=[^\"\\\\]*" | head -1)"
 host="${hostline##*host=}"
 if printf '%s' "$body" | grep -q "$marker"; then
-  if [ -n "$host" ] && [ "${host#alcove-task-$task_id}" != "$host" ]; then
+  if [ -n "$host" ] && [ "${host#drill-alcove-task-$task_id}" != "$host" ]; then
     report PASS completion "marker present, exit code 0, ran as pod $host"
   else
-    report FAIL completion "marker present but no pod hostname proof: got '${host:-none}' want prefix alcove-task-$task_id"
+    report FAIL completion "marker present but no pod hostname proof: got '${host:-none}' want prefix drill-alcove-task-$task_id"
     note_work_result 1 completion
     work_exit
   fi

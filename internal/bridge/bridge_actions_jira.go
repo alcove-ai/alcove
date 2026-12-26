@@ -359,8 +359,14 @@ func bridgeActionJiraAddComment(ctx context.Context, inputs map[string]interface
 	}, nil
 }
 
+// jiraCredAcquirer is the credential dependency the Jira search action needs.
+// *CredentialStore satisfies it, and tests pass their own double.
+type jiraCredAcquirer interface {
+	AcquireSCMTokenForOwner(ctx context.Context, service, teamID string) (string, string, error)
+}
+
 // bridgeActionJiraSearchIssues searches JIRA issues using JQL.
-func bridgeActionJiraSearchIssues(ctx context.Context, inputs map[string]interface{}, credStore *CredentialStore, teamID string) (*BridgeActionResult, error) {
+func bridgeActionJiraSearchIssues(ctx context.Context, inputs map[string]interface{}, credStore jiraCredAcquirer, teamID string) (*BridgeActionResult, error) {
 	jql := getStringInput(inputs, "jql")
 
 	if jql == "" {
@@ -464,7 +470,11 @@ func bridgeActionJiraSearchIssues(ctx context.Context, inputs map[string]interfa
 		Outputs: map[string]interface{}{
 			"issues":     issues,
 			"issue_keys": issueKeys,
-			"total":      searchResp.Total,
+			// Count what came back, not the response's total: the
+			// /search/jql endpoint returns total inconsistently (or not
+			// at all), and a zero from a missing field made workflows
+			// create duplicate issues (issue 772).
+			"total": len(searchResp.Issues),
 		},
 	}, nil
 }

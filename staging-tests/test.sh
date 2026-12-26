@@ -89,7 +89,7 @@ run_case "decide mode: full pass, leftovers cleaned" 0 \
 assert_in  "pass: sign-in reported" "REPORT: PASS sign-in"
 assert_in  "pass: leftovers cleaned" "REPORT: PASS leftovers"
 assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
-assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
+assert_in  "pass: pod hostname proof" "ran as pod drill-alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
 assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
