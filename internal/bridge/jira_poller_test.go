@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -626,7 +627,27 @@ func TestJiraPoller_NewCommentDispatchesAgain(t *testing.T) {
 // getTestDB returns a test database connection.
 // This assumes a test database is available (e.g., via Docker or CI).
 func getTestDB(t *testing.T) *pgxpool.Pool {
-	// Try common test database URLs
+	ctx := context.Background()
+
+	// CI's database-backed job points the tests at its dev container
+	// PostgreSQL through this variable. A database named here must be
+	// reachable and migrated; a silent skip would let the suite pass
+	// without the test ever running, so a failure to connect is fatal.
+	if databaseURL := os.Getenv("ALCOVE_TEST_DATABASE_URL"); databaseURL != "" {
+		db, err := pgxpool.New(ctx, databaseURL)
+		if err != nil {
+			t.Fatalf("connect to test database: %v", err)
+		}
+		if err := db.Ping(ctx); err != nil {
+			t.Fatalf("ping test database: %v", err)
+		}
+		if err := Migrate(ctx, db); err != nil {
+			t.Fatalf("migrate test database: %v", err)
+		}
+		return db
+	}
+
+	// Local development: try common test database URLs.
 	testDBURLs := []string{
 		"postgres://postgres:postgres@localhost:5432/alcove_test?sslmode=disable",
 		"postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable",
@@ -636,10 +657,10 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 	var err error
 
 	for _, dbURL := range testDBURLs {
-		db, err = pgxpool.New(context.Background(), dbURL)
+		db, err = pgxpool.New(ctx, dbURL)
 		if err == nil {
 			// Test the connection
-			if pingErr := db.Ping(context.Background()); pingErr == nil {
+			if pingErr := db.Ping(ctx); pingErr == nil {
 				return db
 			}
 			db.Close()
