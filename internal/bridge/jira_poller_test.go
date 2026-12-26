@@ -3,13 +3,14 @@ package bridge
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -128,7 +129,7 @@ func TestJiraPoller_ActiveRunBlocksDispatch(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-id"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-id"
 	triggerRef := "TEST-123"
 
@@ -185,7 +186,7 @@ func TestJiraPoller_ActiveRunBlocksDispatch(t *testing.T) {
 			_, err = db.Exec(ctx, `
 				INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
 				VALUES ($1, $2, $3, 'jira', $4, $5, NOW(), '{}')
-			`, "test-run-id", workflowID, triggerRef, tt.runStatus, teamID)
+			`, uuid.New().String(), workflowID, triggerRef, tt.runStatus, teamID)
 			if err != nil {
 				t.Fatalf("failed to insert test workflow run: %v", err)
 			}
@@ -222,7 +223,7 @@ func TestJiraPoller_CompletedRunAllowsNewDispatch(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-id"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-id"
 	triggerRef := "TEST-124"
 
@@ -264,7 +265,7 @@ func TestJiraPoller_CompletedRunAllowsNewDispatch(t *testing.T) {
 			_, err = db.Exec(ctx, `
 				INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
 				VALUES ($1, $2, $3, 'jira', $4, $5, NOW(), '{}')
-			`, "test-run-id", workflowID, triggerRef, tt.runStatus, teamID)
+			`, uuid.New().String(), workflowID, triggerRef, tt.runStatus, teamID)
 			if err != nil {
 				t.Fatalf("failed to insert test workflow run: %v", err)
 			}
@@ -626,7 +627,27 @@ func TestJiraPoller_NewCommentDispatchesAgain(t *testing.T) {
 // getTestDB returns a test database connection.
 // This assumes a test database is available (e.g., via Docker or CI).
 func getTestDB(t *testing.T) *pgxpool.Pool {
-	// Try common test database URLs
+	ctx := context.Background()
+
+	// CI's database-backed job points the tests at its dev container
+	// PostgreSQL through this variable. A database named here must be
+	// reachable and migrated; a silent skip would let the suite pass
+	// without the test ever running, so a failure to connect is fatal.
+	if databaseURL := os.Getenv("ALCOVE_TEST_DATABASE_URL"); databaseURL != "" {
+		db, err := pgxpool.New(ctx, databaseURL)
+		if err != nil {
+			t.Fatalf("connect to test database: %v", err)
+		}
+		if err := db.Ping(ctx); err != nil {
+			t.Fatalf("ping test database: %v", err)
+		}
+		if err := Migrate(ctx, db); err != nil {
+			t.Fatalf("migrate test database: %v", err)
+		}
+		return db
+	}
+
+	// Local development: try common test database URLs.
 	testDBURLs := []string{
 		"postgres://postgres:postgres@localhost:5432/alcove_test?sslmode=disable",
 		"postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable",
@@ -636,10 +657,10 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 	var err error
 
 	for _, dbURL := range testDBURLs {
-		db, err = pgxpool.New(context.Background(), dbURL)
+		db, err = pgxpool.New(ctx, dbURL)
 		if err == nil {
 			// Test the connection
-			if pingErr := db.Ping(context.Background()); pingErr == nil {
+			if pingErr := db.Ping(ctx); pingErr == nil {
 				return db
 			}
 			db.Close()
@@ -654,8 +675,8 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 func setupDedupTestData(t *testing.T, ctx context.Context, db *pgxpool.Pool, teamID, workflowID, triggerRef string) {
 	// Create team if it doesn't exist
 	_, err := db.Exec(ctx, `
-		INSERT INTO teams (id, name, description, created_at, updated_at)
-		VALUES ($1, 'Test Team', 'Test team for unit tests', NOW(), NOW())
+		INSERT INTO teams (id, name, is_personal, created_at)
+		VALUES ($1, 'Test Team', false, NOW())
 		ON CONFLICT (id) DO NOTHING
 	`, teamID)
 	if err != nil {
@@ -684,7 +705,7 @@ func TestJiraPollerFailureCapBlocks(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-failure-cap"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-failure-cap"
 	triggerRef := "TEST-789"
 
@@ -700,8 +721,8 @@ func TestJiraPollerFailureCapBlocks(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
-		`, fmt.Sprintf("test-run-%d", i), workflowID, triggerRef, teamID, i*5) // 0, 5, 10 minutes ago
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
+		`, uuid.New().String(), workflowID, triggerRef, teamID, i*5) // 0, 5, 10 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert test workflow run %d: %v", i, err)
 		}
@@ -740,7 +761,7 @@ func TestJiraPollerFailureCapAllowsRetry(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-retry-allowed"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-retry-allowed"
 	triggerRef := "TEST-456"
 
@@ -756,8 +777,8 @@ func TestJiraPollerFailureCapAllowsRetry(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
-		`, fmt.Sprintf("test-run-%d", i), workflowID, triggerRef, teamID, i*5) // 0, 5 minutes ago
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
+		`, uuid.New().String(), workflowID, triggerRef, teamID, i*5) // 0, 5 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert test workflow run %d: %v", i, err)
 		}
@@ -796,7 +817,7 @@ func TestJiraPollerFailureCapCooldownExpired(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-cooldown"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-cooldown"
 	triggerRef := "TEST-999"
 
@@ -812,8 +833,8 @@ func TestJiraPollerFailureCapCooldownExpired(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
-		`, fmt.Sprintf("test-run-expired-%d", i), workflowID, triggerRef, teamID, 35+i*5) // 35, 40, 45 minutes ago
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
+		`, uuid.New().String(), workflowID, triggerRef, teamID, 35+i*5) // 35, 40, 45 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert expired test workflow run %d: %v", i, err)
 		}
@@ -848,7 +869,7 @@ func TestJiraPollerFailureCapIgnoresOtherStatuses(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-mixed-status"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-mixed-status"
 	triggerRef := "TEST-555"
 
@@ -865,8 +886,8 @@ func TestJiraPollerFailureCapIgnoresOtherStatuses(t *testing.T) {
 	for i, status := range statuses {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', $4, $5, NOW() - INTERVAL '%d minutes', '{}')
-		`, fmt.Sprintf("test-run-mixed-%d", i), workflowID, triggerRef, status, teamID, i*5)
+			VALUES ($1, $2, $3, 'jira', $4, $5, NOW() - make_interval(mins => $6), '{}')
+		`, uuid.New().String(), workflowID, triggerRef, status, teamID, i*5)
 		if err != nil {
 			t.Fatalf("failed to insert mixed status test workflow run %d: %v", i, err)
 		}
