@@ -675,8 +675,8 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 func setupDedupTestData(t *testing.T, ctx context.Context, db *pgxpool.Pool, teamID, workflowID, triggerRef string) {
 	// Create team if it doesn't exist
 	_, err := db.Exec(ctx, `
-		INSERT INTO teams (id, name, description, created_at, updated_at)
-		VALUES ($1, 'Test Team', 'Test team for unit tests', NOW(), NOW())
+		INSERT INTO teams (id, name, is_personal, created_at)
+		VALUES ($1, 'Test Team', false, NOW())
 		ON CONFLICT (id) DO NOTHING
 	`, teamID)
 	if err != nil {
