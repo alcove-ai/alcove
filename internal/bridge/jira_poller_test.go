@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -129,7 +130,7 @@ func TestJiraPoller_ActiveRunBlocksDispatch(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-id"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-id"
 	triggerRef := "TEST-123"
 
@@ -223,7 +224,7 @@ func TestJiraPoller_CompletedRunAllowsNewDispatch(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-id"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-id"
 	triggerRef := "TEST-124"
 
@@ -705,7 +706,7 @@ func TestJiraPollerFailureCapBlocks(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-failure-cap"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-failure-cap"
 	triggerRef := "TEST-789"
 
@@ -761,7 +762,7 @@ func TestJiraPollerFailureCapAllowsRetry(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-retry-allowed"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-retry-allowed"
 	triggerRef := "TEST-456"
 
@@ -817,7 +818,7 @@ func TestJiraPollerFailureCapCooldownExpired(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-cooldown"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-cooldown"
 	triggerRef := "TEST-999"
 
@@ -869,7 +870,7 @@ func TestJiraPollerFailureCapIgnoresOtherStatuses(t *testing.T) {
 	defer db.Close()
 
 	// Setup test data
-	teamID := "test-team-mixed-status"
+	teamID := uuid.New().String()
 	workflowID := "test-workflow-mixed-status"
 	triggerRef := "TEST-555"
 
