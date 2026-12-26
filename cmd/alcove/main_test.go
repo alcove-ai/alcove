@@ -1087,3 +1087,52 @@ func TestSanitizeStepID(t *testing.T) {
 			}
 		})
 	}
+
+func TestTeamSuffix(t *testing.T) {
+	const profileYAML = `
+active_profile: staging
+profiles:
+  staging:
+    server: https://staging.example.com
+    active_team: Staging Team
+`
+	const noTeamYAML = `
+server: http://localhost:8080
+`
+
+	t.Run("team flag", func(t *testing.T) {
+		cleanup := setupTestConfig(t, profileYAML)
+		defer cleanup()
+
+		cmd := newTestCmd()
+		cmd.ParseFlags([]string{"--team", "Hosted Pulp"})
+
+		if got := teamSuffix(cmd); got != " (team: Hosted Pulp)" {
+			t.Errorf("teamSuffix() = %q, expected %q", got, " (team: Hosted Pulp)")
+		}
+	})
+
+	t.Run("active profile fallback", func(t *testing.T) {
+		cleanup := setupTestConfig(t, profileYAML)
+		defer cleanup()
+
+		cmd := newTestCmd()
+		cmd.ParseFlags([]string{})
+
+		if got := teamSuffix(cmd); got != " (team: Staging Team)" {
+			t.Errorf("teamSuffix() = %q, expected %q", got, " (team: Staging Team)")
+		}
+	})
+
+	t.Run("no team", func(t *testing.T) {
+		cleanup := setupTestConfig(t, noTeamYAML)
+		defer cleanup()
+
+		cmd := newTestCmd()
+		cmd.ParseFlags([]string{})
+
+		if got := teamSuffix(cmd); got != "" {
+			t.Errorf("teamSuffix() = %q, expected empty string", got)
+		}
+	})
+}

@@ -562,7 +562,7 @@ func runAgentsRun(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(os.Stderr)
 	}
 
-	fmt.Fprintf(os.Stderr, "Session dispatched: %s\n", sessionID)
+	fmt.Fprintf(os.Stderr, "Session dispatched: %s%s\n", sessionID, teamSuffix(cmd))
 
 	watch, _ := cmd.Flags().GetBool("watch")
 	if watch {
