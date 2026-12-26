@@ -101,15 +101,15 @@ func TestResumeWorkflowRunToleratesMissingStepRows(t *testing.T) {
 		t.Fatalf("creating team: %v", err)
 	}
 	if _, err := db.Exec(ctx, `
-		INSERT INTO workflows (id, name, team_id, source_key, parsed, definition, owner, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $5, 'recovery-test', NOW(), NOW())
+		INSERT INTO workflows (id, name, team_id, source_key, parsed, definition, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5, NOW(), NOW())
 		ON CONFLICT (id) DO NOTHING
 	`, workflowID, workflow.Name, teamID, "recovery/"+workflowID, parsed); err != nil {
 		t.Fatalf("creating workflow: %v", err)
 	}
 	if _, err := db.Exec(ctx, `
-		INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, team_id, owner, created_at)
-		VALUES ($1, $2, 'running', 'manual', 'recovery-test', 'implement', '{}', $3, 'recovery-test', NOW())
+		INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, team_id, created_at)
+		VALUES ($1, $2, 'running', 'manual', 'recovery-test', 'implement', '{}', $3, NOW())
 	`, runID, workflowID, teamID); err != nil {
 		t.Fatalf("creating workflow run: %v", err)
 	}
@@ -193,15 +193,15 @@ func insertRecoveryFixture(t *testing.T, db *pgxpool.Pool, stepStatus string, st
 		t.Fatalf("creating team: %v", err)
 	}
 	if _, err := db.Exec(ctx, `
-		INSERT INTO workflows (id, name, team_id, source_key, parsed, definition, owner, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $5, 'recovery-test', NOW(), NOW())
+		INSERT INTO workflows (id, name, team_id, source_key, parsed, definition, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5, NOW(), NOW())
 		ON CONFLICT (id) DO NOTHING
 	`, workflowID, workflow.Name, teamID, "recovery/"+workflowID, parsed); err != nil {
 		t.Fatalf("creating workflow: %v", err)
 	}
 	if _, err := db.Exec(ctx, `
-		INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, team_id, owner, created_at, started_at)
-		VALUES ($1, $2, 'running', 'manual', 'recovery-test', 'implement', '{}', $3, 'recovery-test', $4, $4)
+		INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, team_id, created_at, started_at)
+		VALUES ($1, $2, 'running', 'manual', 'recovery-test', 'implement', '{}', $3, $4, $4)
 	`, runID, workflowID, teamID, createdAt); err != nil {
 		t.Fatalf("creating workflow run: %v", err)
 	}
@@ -296,9 +296,9 @@ func TestRecoveryLeavesLiveSessionRunsAlone(t *testing.T) {
 	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, &sessionID)
 
 	if _, err := db.Exec(ctx, `
-		INSERT INTO sessions (id, task_id, submitter, prompt, provider, started_at, outcome)
-		VALUES ($1, $2, 'recovery-test', 'recovery test session', 'test', NOW(), 'running')
-	`, sessionID, uuid.New().String()); err != nil {
+		INSERT INTO sessions (id, task_id, team_id, submitter, prompt, provider, started_at, outcome)
+		VALUES ($1, $2, $3, 'recovery-test', 'recovery test session', 'test', NOW(), 'running')
+	`, sessionID, uuid.New().String(), run.TeamID); err != nil {
 		t.Fatalf("creating session: %v", err)
 	}
 
