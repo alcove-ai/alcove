@@ -69,7 +69,7 @@ jobs:
       # migration upgrade step above leaves the service database at
       # HEAD's state, so they run here with MIGRATION_COMPAT_DSN set.
       - name: Workflow engine database tests
-        run: go test ./internal/bridge -run 'TestGetStepStatusMissingRowIsPending|TestResumeWorkflowRunToleratesMissingStepRows' -count=1 -v
+        run: go test ./internal/bridge -run 'TestGetStepStatusMissingRowIsPending|TestResumeWorkflowRunToleratesMissingStepRows|TestRecoveryMarksStaleRunFailed|TestRecoveryLeavesApprovalRunsAlone|TestRecoveryLeavesLiveSessionRunsAlone|TestRecoveryResumesRecentRun' -count=1 -v
         env:
           MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:15432/alcove_migration?sslmode=disable
           GOPROXY: direct

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -156,5 +157,177 @@ func TestResumeWorkflowRunToleratesMissingStepRows(t *testing.T) {
 	}
 	if rows != 1 {
 		t.Fatalf("recovery created step rows: %d rows, want 1", rows)
+	}
+}
+
+// insertRecoveryFixture creates a team, a workflow with the given steps,
+// a running workflow run created at createdAt, and one recorded step in
+// the given status with the given timestamps and optional session.
+// It returns the run, ready to be recovered.
+func insertRecoveryFixture(t *testing.T, db *pgxpool.Pool, stepStatus string, stepStartedAt, stepFinishedAt, createdAt *time.Time, sessionID *string) *WorkflowRun {
+	t.Helper()
+	ctx := context.Background()
+
+	teamID := uuid.New().String()
+	workflowID := uuid.New().String()
+	runID := uuid.New().String()
+
+	workflow := WorkflowDefinition{
+		Name:   "recovery-staleness",
+		TeamID: teamID,
+		Workflow: []WorkflowStep{
+			{ID: "implement", Agent: "dev"},
+			{ID: "review", Agent: "reviewer", Depends: "implement.Succeeded"},
+		},
+	}
+	parsed, err := json.Marshal(workflow)
+	if err != nil {
+		t.Fatalf("marshaling workflow definition: %v", err)
+	}
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO teams (id, name, is_personal, created_at)
+		VALUES ($1, 'Recovery Fixture Team', false, NOW())
+		ON CONFLICT (id) DO NOTHING
+	`, teamID); err != nil {
+		t.Fatalf("creating team: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO workflows (id, name, team_id, source_key, parsed, definition, owner, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5, 'recovery-test', NOW(), NOW())
+		ON CONFLICT (id) DO NOTHING
+	`, workflowID, workflow.Name, teamID, "recovery/"+workflowID, parsed); err != nil {
+		t.Fatalf("creating workflow: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, team_id, owner, created_at, started_at)
+		VALUES ($1, $2, 'running', 'manual', 'recovery-test', 'implement', '{}', $3, 'recovery-test', $4, $4)
+	`, runID, workflowID, teamID, createdAt); err != nil {
+		t.Fatalf("creating workflow run: %v", err)
+	}
+	if _, err := db.Exec(ctx, `
+		INSERT INTO workflow_run_steps (id, run_id, step_id, session_id, status, started_at, finished_at, iteration, retry_count)
+		VALUES ($1, $2, 'implement', $3, $4, $5, $6, 0, 0)
+	`, uuid.New().String(), runID, sessionID, stepStatus, stepStartedAt, stepFinishedAt); err != nil {
+		t.Fatalf("creating step: %v", err)
+	}
+
+	return &WorkflowRun{
+		ID:          runID,
+		WorkflowID:  workflowID,
+		Status:      "running",
+		TriggerType: "manual",
+		TriggerRef:  "recovery-test",
+		TeamID:      teamID,
+		StepOutputs: map[string]interface{}{},
+	}
+}
+
+// runStatus reads a run's status back from the database.
+func runStatus(t *testing.T, db *pgxpool.Pool, runID string) string {
+	t.Helper()
+	var status string
+	if err := db.QueryRow(context.Background(), `SELECT status FROM workflow_runs WHERE id = $1`, runID).Scan(&status); err != nil {
+		t.Fatalf("reading run status: %v", err)
+	}
+	return status
+}
+
+// TestRecoveryMarksStaleRunFailed: a run whose only activity is days old
+// and that waits on nobody is marked failed and nothing is dispatched.
+func TestRecoveryMarksStaleRunFailed(t *testing.T) {
+	db := getWorkflowEngineTestDB(t)
+	defer db.Close()
+
+	old := time.Now().UTC().Add(-72 * time.Hour)
+	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, nil)
+
+	we := &WorkflowEngine{db: db}
+	if we.recoverRun(context.Background(), run) {
+		t.Fatal("recoverRun reported a stale run as recovered")
+	}
+	if got := runStatus(t, db, run.ID); got != "failed" {
+		t.Fatalf("stale run status after recovery = %q, want failed", got)
+	}
+	// Marking a run failed must not wipe the record of when it started.
+	var startedAt time.Time
+	if err := db.QueryRow(context.Background(), `SELECT started_at FROM workflow_runs WHERE id = $1`, run.ID).Scan(&startedAt); err != nil {
+		t.Fatalf("reading run started_at back: %v", err)
+	}
+	if !startedAt.Equal(old) {
+		t.Fatalf("run started_at after being marked failed = %v, want the original %v", startedAt, old)
+	}
+	var rows int
+	if err := db.QueryRow(context.Background(), `SELECT COUNT(*) FROM workflow_run_steps WHERE run_id = $1`, run.ID).Scan(&rows); err != nil {
+		t.Fatalf("counting step rows: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("stale recovery created step rows: %d, want 1", rows)
+	}
+}
+
+// TestRecoveryLeavesApprovalRunsAlone: a run waiting for a person at an
+// approval step is never stale, however old it is.
+func TestRecoveryLeavesApprovalRunsAlone(t *testing.T) {
+	db := getWorkflowEngineTestDB(t)
+	defer db.Close()
+
+	old := time.Now().UTC().Add(-72 * time.Hour)
+	run := insertRecoveryFixture(t, db, "awaiting_approval", &old, nil, &old, nil)
+
+	we := &WorkflowEngine{db: db}
+	we.recoverRun(context.Background(), run)
+	if got := runStatus(t, db, run.ID); got != "running" {
+		t.Fatalf("approval-waiting run status after recovery = %q, want running", got)
+	}
+}
+
+// TestRecoveryLeavesLiveSessionRunsAlone: a run with a step whose session
+// is still really running is never stale, however old it is.
+func TestRecoveryLeavesLiveSessionRunsAlone(t *testing.T) {
+	db := getWorkflowEngineTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	old := time.Now().UTC().Add(-72 * time.Hour)
+	sessionID := uuid.New().String()
+	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, &sessionID)
+
+	if _, err := db.Exec(ctx, `
+		INSERT INTO sessions (id, task_id, submitter, prompt, provider, started_at, outcome)
+		VALUES ($1, $2, 'recovery-test', 'recovery test session', 'test', NOW(), 'running')
+	`, sessionID, uuid.New().String()); err != nil {
+		t.Fatalf("creating session: %v", err)
+	}
+
+	we := &WorkflowEngine{db: db}
+	we.recoverRun(ctx, run)
+	if got := runStatus(t, db, run.ID); got != "running" {
+		t.Fatalf("live-session run status after recovery = %q, want running", got)
+	}
+}
+
+// TestRecoveryResumesRecentRun: a run with fresh activity is not stale and
+// resumes as before, including tolerating steps with no rows.
+func TestRecoveryResumesRecentRun(t *testing.T) {
+	db := getWorkflowEngineTestDB(t)
+	defer db.Close()
+
+	now := time.Now().UTC()
+	run := insertRecoveryFixture(t, db, "running", &now, nil, &now, nil)
+
+	we := &WorkflowEngine{db: db}
+	if !we.recoverRun(context.Background(), run) {
+		t.Fatal("recoverRun did not resume a recent run")
+	}
+	if got := runStatus(t, db, run.ID); got != "running" {
+		t.Fatalf("recent run status after recovery = %q, want running", got)
+	}
+	var rows int
+	if err := db.QueryRow(context.Background(), `SELECT COUNT(*) FROM workflow_run_steps WHERE run_id = $1`, run.ID).Scan(&rows); err != nil {
+		t.Fatalf("counting step rows: %v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("recovery created step rows: %d, want 1", rows)
 	}
 }
