@@ -160,11 +160,20 @@ func TestResumeWorkflowRunToleratesMissingStepRows(t *testing.T) {
 	}
 }
 
+// recoverySteps is the two-step implement/review chain the recovery
+// tests share.
+func recoverySteps() []WorkflowStep {
+	return []WorkflowStep{
+		{ID: "implement", Agent: "dev"},
+		{ID: "review", Agent: "reviewer", Depends: "implement.Succeeded"},
+	}
+}
+
 // insertRecoveryFixture creates a team, a workflow with the given steps,
 // a running workflow run created at createdAt, and one recorded step in
 // the given status with the given timestamps and optional session.
 // It returns the run, ready to be recovered.
-func insertRecoveryFixture(t *testing.T, db *pgxpool.Pool, stepStatus string, stepStartedAt, stepFinishedAt, createdAt *time.Time, sessionID *string) *WorkflowRun {
+func insertRecoveryFixture(t *testing.T, db *pgxpool.Pool, steps []WorkflowStep, stepStatus string, stepStartedAt, stepFinishedAt, createdAt *time.Time, sessionID *string) *WorkflowRun {
 	t.Helper()
 	ctx := context.Background()
 
@@ -175,10 +184,7 @@ func insertRecoveryFixture(t *testing.T, db *pgxpool.Pool, stepStatus string, st
 	workflow := WorkflowDefinition{
 		Name:   "recovery-staleness",
 		TeamID: teamID,
-		Workflow: []WorkflowStep{
-			{ID: "implement", Agent: "dev"},
-			{ID: "review", Agent: "reviewer", Depends: "implement.Succeeded"},
-		},
+		Workflow: steps,
 	}
 	parsed, err := json.Marshal(workflow)
 	if err != nil {
@@ -242,7 +248,7 @@ func TestRecoveryMarksStaleRunFailed(t *testing.T) {
 	// Postgres keeps timestamps to the microsecond; truncate so the
 	// comparison with the value read back does not depend on nanoseconds.
 	old := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Microsecond)
-	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, nil)
+	run := insertRecoveryFixture(t, db, recoverySteps(), "running", &old, nil, &old, nil)
 
 	we := &WorkflowEngine{db: db}
 	if we.recoverRun(context.Background(), run) {
@@ -275,7 +281,7 @@ func TestRecoveryLeavesApprovalRunsAlone(t *testing.T) {
 	defer db.Close()
 
 	old := time.Now().UTC().Add(-72 * time.Hour)
-	run := insertRecoveryFixture(t, db, "awaiting_approval", &old, nil, &old, nil)
+	run := insertRecoveryFixture(t, db, recoverySteps(), "awaiting_approval", &old, nil, &old, nil)
 
 	we := &WorkflowEngine{db: db}
 	stale, err := we.runIsStaleForRecovery(context.Background(), run.ID)
@@ -296,7 +302,7 @@ func TestRecoveryLeavesLiveSessionRunsAlone(t *testing.T) {
 
 	old := time.Now().UTC().Add(-72 * time.Hour)
 	sessionID := uuid.New().String()
-	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, &sessionID)
+	run := insertRecoveryFixture(t, db, recoverySteps(), "running", &old, nil, &old, &sessionID)
 
 	if _, err := db.Exec(ctx, `
 		INSERT INTO sessions (id, task_id, team_id, submitter, prompt, provider, started_at, outcome)
@@ -325,7 +331,10 @@ func TestRecoveryCompletesStepWhoseSessionEnded(t *testing.T) {
 
 	old := time.Now().UTC().Add(-72 * time.Hour)
 	sessionID := uuid.New().String()
-	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, &sessionID)
+	// One step only: completing it dispatches nothing, and the engine in
+	// this test has no dispatcher to dispatch with.
+	run := insertRecoveryFixture(t, db, []WorkflowStep{{ID: "implement", Agent: "dev"}},
+		"running", &old, nil, &old, &sessionID)
 
 	if _, err := db.Exec(ctx, `
 		INSERT INTO sessions (id, task_id, team_id, submitter, prompt, provider, started_at, finished_at, outcome)
@@ -357,7 +366,7 @@ func TestRecoveryResumesRecentRun(t *testing.T) {
 	defer db.Close()
 
 	now := time.Now().UTC()
-	run := insertRecoveryFixture(t, db, "running", &now, nil, &now, nil)
+	run := insertRecoveryFixture(t, db, recoverySteps(), "running", &now, nil, &now, nil)
 
 	we := &WorkflowEngine{db: db}
 	if !we.recoverRun(context.Background(), run) {
