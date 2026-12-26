@@ -90,7 +90,7 @@ if [ -n "$tag" ]; then
     applied=$(( applied + 1 ))
     echo "ok   applied from $tag: $name"
   done < <(git ls-tree --name-only "$tag" -- internal/bridge/migrations/ \
-           | sed 's|.*/||' | grep -E '^[0-9]+_.+\.sql$' | sort)
+           | grep -E '/[0-9]+_.+\.sql$' | sort)
   [ "$applied" -gt 0 ] || fail "no migration files found in $tag"
   echo "ok   previous state: $applied migration(s) from $tag applied"
 fi
