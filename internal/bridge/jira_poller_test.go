@@ -187,7 +187,7 @@ func TestJiraPoller_ActiveRunBlocksDispatch(t *testing.T) {
 			_, err = db.Exec(ctx, `
 				INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
 				VALUES ($1, $2, $3, 'jira', $4, $5, NOW(), '{}')
-			`, "test-run-id", workflowID, triggerRef, tt.runStatus, teamID)
+			`, uuid.New().String(), workflowID, triggerRef, tt.runStatus, teamID)
 			if err != nil {
 				t.Fatalf("failed to insert test workflow run: %v", err)
 			}
@@ -266,7 +266,7 @@ func TestJiraPoller_CompletedRunAllowsNewDispatch(t *testing.T) {
 			_, err = db.Exec(ctx, `
 				INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
 				VALUES ($1, $2, $3, 'jira', $4, $5, NOW(), '{}')
-			`, "test-run-id", workflowID, triggerRef, tt.runStatus, teamID)
+			`, uuid.New().String(), workflowID, triggerRef, tt.runStatus, teamID)
 			if err != nil {
 				t.Fatalf("failed to insert test workflow run: %v", err)
 			}
@@ -722,7 +722,7 @@ func TestJiraPollerFailureCapBlocks(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
 		`, fmt.Sprintf("test-run-%d", i), workflowID, triggerRef, teamID, i*5) // 0, 5, 10 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert test workflow run %d: %v", i, err)
@@ -778,7 +778,7 @@ func TestJiraPollerFailureCapAllowsRetry(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
 		`, fmt.Sprintf("test-run-%d", i), workflowID, triggerRef, teamID, i*5) // 0, 5 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert test workflow run %d: %v", i, err)
@@ -834,7 +834,7 @@ func TestJiraPollerFailureCapCooldownExpired(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - INTERVAL '%d minutes', '{}')
+			VALUES ($1, $2, $3, 'jira', 'failed', $4, NOW() - make_interval(mins => $5), '{}')
 		`, fmt.Sprintf("test-run-expired-%d", i), workflowID, triggerRef, teamID, 35+i*5) // 35, 40, 45 minutes ago
 		if err != nil {
 			t.Fatalf("failed to insert expired test workflow run %d: %v", i, err)
@@ -887,7 +887,7 @@ func TestJiraPollerFailureCapIgnoresOtherStatuses(t *testing.T) {
 	for i, status := range statuses {
 		_, err = db.Exec(ctx, `
 			INSERT INTO workflow_runs (id, workflow_id, trigger_ref, trigger_type, status, team_id, created_at, step_outputs)
-			VALUES ($1, $2, $3, 'jira', $4, $5, NOW() - INTERVAL '%d minutes', '{}')
+			VALUES ($1, $2, $3, 'jira', $4, $5, NOW() - make_interval(mins => $6), '{}')
 		`, fmt.Sprintf("test-run-mixed-%d", i), workflowID, triggerRef, status, teamID, i*5)
 		if err != nil {
 			t.Fatalf("failed to insert mixed status test workflow run %d: %v", i, err)
