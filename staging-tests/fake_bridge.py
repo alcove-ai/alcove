@@ -30,6 +30,41 @@ def env(name, default=""):
     return os.environ.get(name, default)
 
 
+def go_escape(s):
+    """Encode a string the way Go's encoding/json does with its default HTML
+    escaping — exactly what the real Bridge's writeJSON emits: backslash and
+    quote, the named control escapes, other control characters as \\u00XX,
+    and the HTML characters as \\u003c, \\u003e, \\u0026."""
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif o < 0x20:
+            out.append("\\u%04x" % o)
+        elif ch == "<":
+            out.append("\\u003c")
+        elif ch == ">":
+            out.append("\\u003e")
+        elif ch == "&":
+            out.append("\\u0026")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def state_line(event):
     path = env("FAKE_STATE_FILE")
     if path:
@@ -45,7 +80,10 @@ class Handler(BaseHTTPRequestHandler):
         # Compact separators: the real Bridge serves Go's encoding/json,
         # which puts no spaces after colons, and the suite greps for
         # compact keys like "status":"healthy".
-        body = json.dumps(obj, separators=(",", ":")).encode()
+        self._raw(code, json.dumps(obj, separators=(",", ":")))
+
+    def _raw(self, code, text):
+        body = text.encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -123,12 +161,16 @@ class Handler(BaseHTTPRequestHandler):
             fail = env("FAKE_LOGIN_FAIL")
             if fail:
                 # 500 leaks the submitted password into the body on purpose,
-                # in both forms run.sh must mask: the raw request body (the
-                # JSON-escaped password, exactly as it went onto the wire)
-                # and the parsed plain one. The tests assert run.sh masks
-                # both out of its own output.
-                self._json(int(fail), {"error": "boom with %s (raw: %s)"
-                                       % (req.get("password", ""), body)})
+                # in every form run.sh must mask: the parsed password
+                # re-encoded exactly the way the real Bridge's writeJSON
+                # would (Go's encoder with default HTML escaping, single
+                # backslashes), and the raw request body re-encoded the same
+                # way — which doubles the password's own escapes, since the
+                # body already carries them. The tests assert run.sh masks
+                # all of it out of its own output.
+                self._raw(int(fail), '{"error":"boom with %s (raw: %s)"}'
+                          % (go_escape(req.get("password", "")),
+                             go_escape(body)))
                 return
             if [req.get("username"), req.get("password")] != want:
                 self._json(401, {"error": "bad credentials"})

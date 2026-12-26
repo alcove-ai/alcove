@@ -27,8 +27,9 @@
 # runner image stays small.
 #
 # The login is masked before any output is captured: every line this script
-# prints goes through mask() (both the plain and the JSON-escaped form of
-# the password), and the request body and auth header reach curl through
+# prints goes through mask() (the plain password, its JSON-escaped form and
+# the twice-escaped form a body-echoing server produces), and the request
+# body and auth header reach curl through
 # files, never the argument list. The suite runner wraps a failed run's
 # whole output into its error text, from there into the pod log and the
 # state file, so masking here is the last line of defense.
@@ -66,22 +67,48 @@ wait_timeout="${ALCOVE_SUITE_WAIT_TIMEOUT:-300}"    # our deadline to see it fin
 poll_interval="${ALCOVE_SUITE_POLL_INTERVAL:-5}"
 
 # --- masking ---------------------------------------------------------------
-# The password is sent JSON-escaped (json_escape below), so both forms can
-# end up in anything we capture: mask() replaces the plain one and the
-# escaped one. Bash literal replacement, not a regex: the password may
-# contain any character.
+# The password is sent JSON-escaped (json_escape below), so its plain and
+# escaped forms can both end up in anything we capture, and a server that
+# echoes the raw request body re-encodes the escaped form a second time.
+# mask() replaces all three. Bash literal replacement, not a regex: the
+# password may contain any character.
 escaped_pass=""
+escaped_pass2=""
 json_escape() {
-  local s="$1"
+  # Go's encoding/json escape set, which is what the Bridge's writeJSON
+  # produces: backslash and quote, \n \r \t \b \f, other control characters
+  # as \u00XX, and — with the encoder's default HTML escaping — the angle
+  # bracket and ampersand characters as the escaped forms Go writes for them.
+  local s="$1" i c d out=""
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
-  printf '%s' "$s"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\b'/\\b}"
+  s="${s//$'\f'/\\f}"
+  s="${s//</\\u003c}"
+  s="${s//>/\\u003e}"
+  s="${s//&/\\u0026}"
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    if printf -v d '%d' "'$c" 2>/dev/null && (( d < 32 )); then
+      printf -v c '\\u%04x' "$d"
+    fi
+    out+="$c"
+  done
+  printf '%s' "$out"
 }
 escaped_pass="$(json_escape "$pass")"
+escaped_pass2="$(json_escape "$escaped_pass")"
 mask() {
   local s="$1"
-  # Escaped first: a plain backslash password would otherwise chew the
-  # escaped form into two redactions.
+  # Longest form first: replacing the plain form before the escaped ones
+  # would chew an escaped password into pieces and leave redaction gaps.
+  if [ -n "$escaped_pass2" ] && [ "$escaped_pass2" != "$escaped_pass" ] &&
+     [ "$escaped_pass2" != "$pass" ]; then
+    s="${s//"$escaped_pass2"/**REDACTED**}"
+  fi
   if [ -n "$escaped_pass" ] && [ "$escaped_pass" != "$pass" ]; then
     s="${s//"$escaped_pass"/**REDACTED**}"
   fi

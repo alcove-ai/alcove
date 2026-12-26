@@ -197,6 +197,20 @@ assert_not_in "masking (escaped): raw password absent" 'p"ss\w0rd'
 assert_not_in "masking (escaped): escaped password absent" 'p\"ss\\w0rd'
 kill "$fake_pid" 2>/dev/null
 
+# Go's JSON encoder (the Bridge's writeJSON) escapes <, >, & and control
+# characters as \u00XX even when the password itself contains none, and a
+# server echoing the raw request body re-encodes the escapes a second time.
+# The fake leaks both forms; neither may appear in the output.
+run_case "masking: Go-escaped HTML and newline never in output" 1 \
+  FAKE_CREDENTIALS=$'suite:p<s\ns&w>x' \
+  FAKE_LOGIN_FAIL=500 ALCOVE_SUITE_MODE=decide
+assert_in     "masking (go): redaction marker present" "**REDACTED**"
+assert_not_in "masking (go): Go-escaped form absent" 'p\u003cs\ns\u0026w\u003ex'
+assert_not_in "masking (go): double-escaped form absent" 'p\\u003cs\\ns\\u0026w\\u003ex'
+assert_not_in "masking (go): raw head absent" 'p<s'
+assert_not_in "masking (go): raw tail absent" 'w>x'
+kill "$fake_pid" 2>/dev/null
+
 run_case "report mode: no login skips work checks" 0 \
   FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=report \
   ALCOVE_STAGING_TEST_USERNAME= ALCOVE_STAGING_TEST_PASSWORD=
