@@ -17,6 +17,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -27,6 +28,7 @@ import (
 	"github.com/alcove-ai/alcove/internal"
 	"github.com/alcove-ai/alcove/internal/bridge/condition"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -1971,6 +1973,13 @@ func (we *WorkflowEngine) getStepStatus(ctx context.Context, runID, stepID strin
 		SELECT status FROM workflow_run_steps
 		WHERE run_id = $1 AND step_id = $2
 	`, runID, stepID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// A step that was never dispatched has no row. Recovery walks
+		// every step in the definition after a restart, so a missing row
+		// must read as pending here or one never-started step stops the
+		// recovery of the whole run.
+		return "pending", nil
+	}
 
 	return status, err
 }
