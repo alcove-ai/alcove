@@ -192,6 +192,7 @@ run_case "report mode: no login skips work checks" 0 \
   ALCOVE_STAGING_TEST_USERNAME= ALCOVE_STAGING_TEST_PASSWORD=
 assert_in "no login: skip line" "REPORT: SKIP work-checks"
 assert_in "no login: skip counted" "0 passed, 0 failed, 1 skipped"
+kill "$fake_pid" 2>/dev/null
 
 run_case "decide mode: no login fails the suite" 1 \
   FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=decide \
