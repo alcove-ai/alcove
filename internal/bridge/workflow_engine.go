@@ -1450,7 +1450,7 @@ func (we *WorkflowEngine) runIsStaleForRecovery(ctx context.Context, runID strin
 		SELECT EXISTS (
 			SELECT 1
 			FROM workflow_run_steps wrs
-			JOIN sessions s ON s.id = wrs.session_id
+			JOIN sessions s ON s.id::text = wrs.session_id
 			WHERE wrs.run_id = $1 AND s.outcome = 'running'
 		)
 	`, runID).Scan(&protected); err != nil {
