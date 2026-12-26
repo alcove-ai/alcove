@@ -103,7 +103,7 @@ func TestParseVersion(t *testing.T) {
 func TestMigrateAgainstPreviousReleaseState(t *testing.T) {
 	dsn := os.Getenv("MIGRATION_COMPAT_DSN")
 	if dsn == "" {
-		t.Skip("MIGRATION_COMPAT_DSN not set; run via scripts/check-migration-compat.sh")
+		t.Skip("MIGRATION_COMPAT_DSN not set; run via scripts/check-migration-upgrade.sh")
 	}
 
 	ctx := context.Background()
