@@ -93,11 +93,13 @@ func TestParseVersion(t *testing.T) {
 }
 
 // TestMigrateAgainstPreviousReleaseState runs the new code's Migrate
-// against a database that scripts/check-migration-compat.sh brought to
+// against a database that scripts/check-migration-upgrade.sh brought to
 // the latest release tag's migration state, the shape every real deploy
 // has: the old pod made the schema, the new one must move it forward.
 // Skipped unless MIGRATION_COMPAT_DSN points at that database; the CI
-// check job sets it up on every pull request and queue branch.
+// check job sets it up on every pull request and queue branch, and
+// scripts/check-migration-backcompat.sh reuses the same setup before
+// starting the last release's bridge against the migrated schema.
 func TestMigrateAgainstPreviousReleaseState(t *testing.T) {
 	dsn := os.Getenv("MIGRATION_COMPAT_DSN")
 	if dsn == "" {

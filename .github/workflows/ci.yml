@@ -23,13 +23,16 @@ jobs:
       # Throwaway database for the migration compatibility check: it is
       # brought to the latest release tag's migration state and then the
       # new code's Migrate runs against it.
+      # Port 15432 and its own database name: several database tests
+      # dial localhost:5432 and skip when nothing listens there; a service
+      # on 5432 would wake them against an empty database.
       postgres:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: alcove
+          POSTGRES_DB: alcove_migration
         ports:
-          - 5432:5432
+          - 15432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -63,7 +66,7 @@ jobs:
       - name: Migration upgrade check
         run: ./scripts/check-migration-upgrade.sh
         env:
-          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:5432/alcove?sslmode=disable
+          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:15432/alcove_migration?sslmode=disable
           GOPROXY: direct
 
       - name: Staging suite tests
@@ -88,16 +91,16 @@ jobs:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: alcove
+          POSTGRES_DB: alcove_migration
         ports:
-          - 5432:5432
+          - 15432:5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
       hail:
-        image: nats:latest
+        image: nats:2.11.17
         ports:
           - 4222:4222
     steps:
@@ -113,7 +116,7 @@ jobs:
       - name: Backward compatibility check
         run: ./scripts/check-migration-backcompat.sh
         env:
-          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:5432/alcove?sslmode=disable
+          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:15432/alcove_migration?sslmode=disable
           MIGRATION_COMPAT_HAIL_URL: nats://localhost:4222
           GOPROXY: direct
 

@@ -72,11 +72,12 @@ if [ -n "$tag" ]; then
   # transaction) has to be written as multiple statements and this check
   # will need updating alongside it.
   applied=0
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
+  while IFS= read -r full; do
+    [ -n "$full" ] || continue
+    name="${full##*/}"
     num=$(( 10#${name%%_*} ))
     tmp="$(mktemp)"
-    sql="$(git show "$tag:$name")" || fail "cannot read $name from $tag"
+    sql="$(git show "$tag:$full")" || fail "cannot read $name from $tag"
     {
       echo 'BEGIN;'
       printf '%s\n' "$sql"
