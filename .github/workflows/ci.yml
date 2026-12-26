@@ -65,6 +65,9 @@ jobs:
 
       - name: Migration upgrade check
         run: ./scripts/check-migration-upgrade.sh
+        env:
+          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:15432/alcove_migration?sslmode=disable
+          GOPROXY: direct
       # The workflow engine's database tests need a migrated schema; the
       # migration upgrade step above leaves the service database at
       # HEAD's state, so they run here with MIGRATION_COMPAT_DSN set.
