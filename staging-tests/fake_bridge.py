@@ -139,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
         marker = sess["marker"]
         if mode == "wrong-marker":
             marker = "ALCOVE-SUITE-MARKER-someothermarker0000"
-        host = "alcove-task-%s-abcde" % sess["task_id"]
+        host = "drill-alcove-task-%s-abcde" % sess["task_id"]
         if mode == "wrong-host":
             host = "somewhere-else"
         sess["status"] = "completed"

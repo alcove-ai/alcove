@@ -1203,3 +1203,50 @@ func TestJiraSearchIssuesWithLabels(t *testing.T) {
 	}
 }
 
+
+// TestJiraSearchIssuesTotalCountsReturnedIssues exercises the action end to
+// end against a fake Jira whose search response carries issues but no total
+// field, the shape the /search/jql endpoint really returns (issue 772): the
+// output's total must count the issues that came back, not a missing field
+// that unmarshals as zero.
+func TestJiraSearchIssuesTotalCountsReturnedIssues(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || !strings.Contains(r.URL.Path, "/rest/api/3/search/jql") {
+			t.Errorf("Expected GET to /rest/api/3/search/jql, got %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// No "total" field on purpose: this is the bug's trigger.
+		fmt.Fprint(w, `{
+			"issues": [
+				{
+					"key": "PULP-2105",
+					"fields": {
+						"summary": "Implementation Plan for PULP-2104",
+						"status": {"name": "Open"},
+						"issuetype": {"name": "Task"},
+						"priority": null,
+						"labels": ["needs-planning"]
+					}
+				}
+			]
+		}`)
+	}))
+	defer server.Close()
+
+	result, err := bridgeActionJiraSearchIssues(context.Background(), map[string]interface{}{
+		"jql": "project = PULP AND labels = needs-planning",
+	}, &mockCredentialStore{token: "user@example.com:token", apiHost: server.URL}, "team1")
+	if err != nil {
+		t.Fatalf("bridgeActionJiraSearchIssues: %v", err)
+	}
+	if result.Status != "succeeded" {
+		t.Fatalf("status = %q, error = %q", result.Status, result.Error)
+	}
+	if result.Outputs["total"] != 1 {
+		t.Errorf("total = %v, want 1 (issues were returned; a missing API total must not read as zero)", result.Outputs["total"])
+	}
+	keys, ok := result.Outputs["issue_keys"].([]string)
+	if !ok || len(keys) != 1 || keys[0] != "PULP-2105" {
+		t.Errorf("issue_keys = %v, want [PULP-2105]", result.Outputs["issue_keys"])
+	}
+}

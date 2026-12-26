@@ -82,7 +82,9 @@ func RegisterBridgeActions() map[string]BridgeActionHandler {
 		"jira-create-issue":     bridgeActionJiraCreateIssue,
 		"jira-transition-issue": bridgeActionJiraTransitionIssue,
 		"jira-add-comment":      bridgeActionJiraAddComment,
-		"jira-search-issues":    bridgeActionJiraSearchIssues,
+		"jira-search-issues": func(ctx context.Context, inputs map[string]interface{}, credStore *CredentialStore, teamID string) (*BridgeActionResult, error) {
+			return bridgeActionJiraSearchIssues(ctx, inputs, credStore, teamID)
+		},
 		"jira-update-issue":     bridgeActionJiraUpdateIssue,
 		"jira-get-issue":        bridgeActionJiraGetIssue,
 		"jira-link-issues":      bridgeActionJiraLinkIssues,
