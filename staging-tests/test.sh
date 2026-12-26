@@ -1,54 +1,193 @@
 #!/usr/bin/env bash
-# Tests for staging-tests/run.sh against a fake Bridge, run in CI. Serves
-# canned health responses with python3's http server and checks that run.sh
-# passes a healthy install on the right version and fails everything else.
+# Tests for staging-tests/run.sh against a fake Bridge (fake_bridge.py), run
+# in CI. Covers the deciding checks (health + exact version) and every work
+# check (sign-in, leftovers, dispatch, completion with the pod-hostname
+# proof, delete, cleanup), in both modes: report (work checks decide nothing)
+# and decide (a failed work check fails the suite). Credential masking is
+# asserted by making the fake leak the password back and checking the
+# suite's own output never contains it.
 
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-root="$(mktemp -d)"
-mkdir -p "$root/api/v1"
-port="$(( 18000 + RANDOM % 20000 ))"
-( cd "$root" && exec python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1 ) &
-server=$!
-trap 'kill $server 2>/dev/null; rm -rf "$root"' EXIT
-
-for _ in $(seq 1 50); do
-  curl -s -o /dev/null "http://127.0.0.1:$port/api/v1/health" && break
-  sleep 0.1
-done
 
 failures=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; failures=$(( failures + 1 )); }
 
-check() { # name expected(0=pass) body version
-  local name="$1" want="$2" body="$3" version="$4" got
-  printf '%s' "$body" > "$root/api/v1/health"
-  ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
-    ALCOVE_EXPECTED_VERSION="$version" \
-    bash "$here/run.sh" > "$root/out" 2>&1
+# assert_in NAME NEEDLE [FILE]
+assert_in() {
+  if grep -qF -- "$2" "${3:-$out}"; then ok "$1"; else bad "$1: missing: $2"; fi
+}
+assert_not_in() {
+  if grep -qF -- "$2" "${3:-$out}"; then bad "$1: present: $2"; else ok "$1"; fi
+}
+
+# run_case NAME EXPECTED_EXIT [extra env assignments...]
+# Starts a fresh fake Bridge, runs run.sh against it with shrunken step
+# timeouts, captures the output in $out and the fake's event log in $events.
+run_case() {
+  local name="$1" want="$2"
+  shift 2
+  work="$(mktemp -d)"
+  out="$work/out"
+  events="$work/events"
+  : > "$events"
+  port_file="$work/port"
+  env FAKE_STATE_FILE="$events" FAKE_PORT=0 "$@" \
+    python3 "$here/fake_bridge.py" > "$port_file" &
+  fake_pid=$!
+  for _ in $(seq 1 50); do
+    [ -s "$port_file" ] && break
+    sleep 0.1
+  done
+  port="$(cat "$port_file")"
+
+  env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+      ALCOVE_EXPECTED_VERSION="9.9.9" \
+      ALCOVE_STAGING_TEST_USERNAME="suite" \
+      ALCOVE_STAGING_TEST_PASSWORD="s3cret-p4ssw0rd" \
+      ALCOVE_SUITE_LOGIN_TIMEOUT=5 \
+      ALCOVE_SUITE_REQUEST_TIMEOUT=5 \
+      ALCOVE_SUITE_TASK_TIMEOUT=2 \
+      ALCOVE_SUITE_WAIT_TIMEOUT=3 \
+      ALCOVE_SUITE_POLL_INTERVAL=0.2 \
+      "$@" \
+      bash "$here/run.sh" > "$out" 2>&1
   got=$?
   if [ "$got" != "$want" ]; then
-    echo "FAIL $name: run.sh exited $got, want $want"
-    sed 's/^/    /' "$root/out"
-    failures=$(( failures + 1 ))
+    bad "$name: run.sh exited $got, want $want"
+    sed 's/^/    /' "$out"
   else
-    echo "ok   $name"
+    ok "$name (exit $got)"
   fi
 }
 
-healthy='{"status":"healthy","runtime":"kubernetes","db":true,"version":"9.9.9"}'
+LEFTOVER_RUNNING='[{"id":"11111111-1111-1111-1111-111111111111","task_id":"11111111-1111-1111-1111-111111111112","submitter":"suite","status":"running","started_at":"2026-12-25T00:00:00Z"}]'
+LEFTOVER_DONE='[{"id":"22222222-2222-2222-2222-222222222222","task_id":"22222222-2222-2222-2222-222222222223","submitter":"suite","status":"completed","exit_code":0,"started_at":"2026-12-25T00:00:00Z"}]'
 
-check "healthy on the right version" 0 "$healthy" "9.9.9"
-check "wrong version" 1 "$healthy" "9.9.8"
-check "degraded database" 1 '{"status":"degraded","runtime":"kubernetes","db":false,"version":"9.9.9"}' "9.9.9"
-check "unhealthy status" 1 '{"status":"unhealthy","runtime":"kubernetes","db":true,"version":"9.9.9"}' "9.9.9"
-check "garbage body" 1 'not json at all' "9.9.9"
+# --- the pass route, decide mode, with both kinds of leftover -----------
 
-# An unreachable endpoint must fail too.
+run_case "decide mode: full pass, leftovers cleaned" 0 \
+  FAKE_LEFTOVERS="[$(printf '%s' "$LEFTOVER_RUNNING" | tr -d '[]'),$(printf '%s' "$LEFTOVER_DONE" | tr -d '[]')]" \
+  ALCOVE_SUITE_MODE=decide
+assert_in  "pass: sign-in reported" "REPORT: PASS sign-in"
+assert_in  "pass: leftovers cleaned" "REPORT: PASS leftovers"
+assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
+assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
+assert_in  "pass: delete reported" "REPORT: PASS delete"
+assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
+assert_in  "pass: leftover cancelled then deleted (cancel)" '"event": "cancel", "id": "11111111-1111-1111-1111-111111111111"' "$events"
+assert_in  "pass: leftover deleted" '"event": "delete", "id": "11111111-1111-1111-1111-111111111111"' "$events"
+assert_in  "pass: completed leftover deleted" '"event": "delete", "id": "22222222-2222-2222-2222-222222222222"' "$events"
+own_delete_count="$(grep -c '"event": "delete"' "$events")"
+if [ "$own_delete_count" -ge 3 ]; then
+  ok "pass: own session deleted too"
+else
+  bad "pass: own session deleted too: only $own_delete_count deletes in $events"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# --- the deciding checks still decide in report mode ---------------------
+
+run_case "report mode: health failure still fails" 1 \
+  FAKE_HEALTH='{"status":"unhealthy","runtime":"kubernetes","db":true,"version":"9.9.9"}' \
+  ALCOVE_SUITE_MODE=report
+assert_in "unhealthy: fail line" "FAIL: install not healthy"
+kill "$fake_pid" 2>/dev/null
+
+run_case "report mode: wrong version still fails" 1 \
+  ALCOVE_SUITE_MODE=report ALCOVE_EXPECTED_VERSION=9.9.8
+assert_in "wrong version: fail line" "FAIL: wrong version"
+kill "$fake_pid" 2>/dev/null
+
+# --- work-check failures: decide fails, report reports -------------------
+
+run_case "decide mode: login failure fails the suite" 1 \
+  FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=decide
+assert_in "login fail: reported" "REPORT: FAIL sign-in"
+kill "$fake_pid" 2>/dev/null
+
+run_case "report mode: login failure decides nothing" 0 \
+  FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=report
+assert_in "login fail (report): reported" "REPORT: FAIL sign-in"
+assert_in "login fail (report): summary" "REPORT: staging-work checks: 5 passed, 1 failed, 0 skipped"
+kill "$fake_pid" 2>/dev/null
+
+run_case "default mode is report: login failure exits 0" 0 \
+  FAKE_LOGIN_FAIL=401
+kill "$fake_pid" 2>/dev/null
+
+# --- masking ---------------------------------------------------------------
+
+run_case "masking: leaked password never in output (decide)" 1 \
+  FAKE_LOGIN_FAIL=500 ALCOVE_SUITE_MODE=decide
+assert_in  "masking: redaction marker present" "**REDACTED**"
+assert_not_in "masking: raw password absent" "s3cret-p4ssw0rd"
+kill "$fake_pid" 2>/dev/null
+
+# --- the task itself -------------------------------------------------------
+
+run_case "decide mode: wrong marker fails" 1 \
+  FAKE_SESSION_MODE=wrong-marker ALCOVE_SUITE_MODE=decide
+assert_in "wrong marker: reported" "REPORT: FAIL completion"
+kill "$fake_pid" 2>/dev/null
+
+run_case "decide mode: task ends as error" 1 \
+  FAKE_SESSION_MODE=error ALCOVE_SUITE_MODE=decide
+assert_in "error task: reported" "task ended as error"
+kill "$fake_pid" 2>/dev/null
+
+run_case "decide mode: hung task hits the suite's own deadline" 1 \
+  FAKE_SESSION_MODE=never ALCOVE_SUITE_MODE=decide
+assert_in "hung task: timeout reported" "timeout after 3s"
+# The hung task was cancelled and deleted by the always-run cleanup.
+assert_in "hung task: cancelled by cleanup" '"event": "cancel"' "$events"
+assert_in "hung task: deleted by cleanup" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+run_case "decide mode: hostname proof enforced" 1 \
+  FAKE_SESSION_MODE=wrong-host ALCOVE_SUITE_MODE=decide
+assert_in "wrong host: reported" "no pod hostname proof"
+kill "$fake_pid" 2>/dev/null
+
+# --- cleanup, leftovers, and the no-login window ---------------------------
+
+run_case "decide mode: delete failure fails the suite" 1 \
+  FAKE_DELETE_FAIL=500 ALCOVE_SUITE_MODE=decide
+assert_in "delete fail: step reported" "REPORT: FAIL delete"
+assert_in "delete fail: cleanup reported" "REPORT: FAIL cleanup"
+kill "$fake_pid" 2>/dev/null
+
+run_case "decide mode: failing run still cleans leftovers" 1 \
+  FAKE_LEFTOVERS="$LEFTOVER_RUNNING" \
+  FAKE_SESSION_MODE=error ALCOVE_SUITE_MODE=decide
+assert_in "leftovers on failure: cancelled" '"event": "cancel", "id": "11111111-1111-1111-1111-111111111111"' "$events"
+assert_in "leftovers on failure: deleted" '"event": "delete", "id": "11111111-1111-1111-1111-111111111111"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+run_case "report mode: no login skips work checks" 0 \
+  FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=report \
+  ALCOVE_STAGING_TEST_USERNAME= ALCOVE_STAGING_TEST_PASSWORD=
+assert_in "no login: skip line" "REPORT: SKIP work-checks"
+assert_in "no login: skip counted" "0 passed, 0 failed, 1 skipped"
+
+run_case "decide mode: no login fails the suite" 1 \
+  FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=decide \
+  ALCOVE_STAGING_TEST_USERNAME= ALCOVE_STAGING_TEST_PASSWORD=
+assert_in "no login (decide): fail line" "FAIL: decide mode requires the test login"
+kill "$fake_pid" 2>/dev/null
+
+# --- a final sanity check on the unreachable case --------------------------
+
+work="$(mktemp -d)"
+out="$work/out"
 ALCOVE_TARGET_URL="http://127.0.0.1:1" ALCOVE_EXPECTED_VERSION="9.9.9" \
-  bash "$here/run.sh" > "$root/out" 2>&1 \
-  && { echo "FAIL unreachable: run.sh exited 0, want 1"; failures=$(( failures + 1 )); } \
-  || echo "ok   unreachable"
+  ALCOVE_SUITE_LOGIN_TIMEOUT=2 \
+  bash "$here/run.sh" > "$out" 2>&1 \
+  && bad "unreachable: run.sh exited 0, want 1" \
+  || ok "unreachable: run.sh fails"
 
 if [ "$failures" != 0 ]; then
   echo "$failures staging test(s) failed"
