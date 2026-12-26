@@ -19,6 +19,22 @@ jobs:
   # Fast check — runs on every PR and push. Should complete in <2 minutes.
   check:
     runs-on: ubuntu-latest
+    services:
+      # Throwaway database for the migration compatibility check: it is
+      # brought to the latest release tag's migration state and then the
+      # new code's Migrate runs against it.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: alcove
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       # Full history and tags: the migration check compares HEAD against
       # the latest release tag.
@@ -44,6 +60,12 @@ jobs:
           ./scripts/check-migrations.sh
           ./scripts/test-migrations-check.sh
 
+      - name: Migration upgrade check
+        run: ./scripts/check-migration-upgrade.sh
+        env:
+          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:5432/alcove?sslmode=disable
+          GOPROXY: direct
+
       - name: Staging suite tests
         run: ./staging-tests/test.sh
 
@@ -53,6 +75,47 @@ jobs:
   # Everything below runs on pushes to main, manual dispatch, and merge
   # queue entries. These are heavier tests that validate the full stack;
   # on pull requests they run only after the merge.
+
+  # Backward compatibility of database migrations: the last release's
+  # bridge must keep working on the new schema, because that is what a
+  # rollback, or a rollout with both versions running, needs. Making this
+  # a required check is an organization owner's ruleset change.
+  migration-backcompat:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: alcove
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      hail:
+        image: nats:latest
+        ports:
+          - 4222:4222
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache: true
+
+      - name: Backward compatibility check
+        run: ./scripts/check-migration-backcompat.sh
+        env:
+          MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:5432/alcove?sslmode=disable
+          MIGRATION_COMPAT_HAIL_URL: nats://localhost:4222
+          GOPROXY: direct
 
   functional-tests-podman:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group'

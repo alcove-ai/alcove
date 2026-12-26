@@ -15,10 +15,14 @@
 package bridge
 
 import (
+	"context"
 	"io/fs"
+	"os"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // entriesFor lists a fake migrations directory the way Migrate reads the
@@ -85,5 +89,82 @@ func TestParseVersion(t *testing.T) {
 		if _, err := parseVersion(name); err == nil {
 			t.Errorf("parseVersion(%q) accepted; want error", name)
 		}
+	}
+}
+
+// TestMigrateAgainstPreviousReleaseState runs the new code's Migrate
+// against a database that scripts/check-migration-compat.sh brought to
+// the latest release tag's migration state, the shape every real deploy
+// has: the old pod made the schema, the new one must move it forward.
+// Skipped unless MIGRATION_COMPAT_DSN points at that database; the CI
+// check job sets it up on every pull request and queue branch.
+func TestMigrateAgainstPreviousReleaseState(t *testing.T) {
+	dsn := os.Getenv("MIGRATION_COMPAT_DSN")
+	if dsn == "" {
+		t.Skip("MIGRATION_COMPAT_DSN not set; run via scripts/check-migration-compat.sh")
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	defer pool.Close()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate against the previous release state: %v", err)
+	}
+
+	// The final state must hold exactly HEAD's migration set: every
+	// embedded migration applied, and nothing the new set does not name
+	// (a version the tag had but HEAD dropped would also fail here).
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		t.Fatalf("reading embedded migrations: %v", err)
+	}
+	want := map[int]bool{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		v, err := parseVersion(entry.Name())
+		if err != nil {
+			t.Fatalf("parsing %s: %v", entry.Name(), err)
+		}
+		want[v] = true
+	}
+
+	rows, err := pool.Query(ctx, "SELECT version FROM schema_migrations")
+	if err != nil {
+		t.Fatalf("reading schema_migrations: %v", err)
+	}
+	defer rows.Close()
+	got := map[int]bool{}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("scanning version: %v", err)
+		}
+		got[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterating versions: %v", err)
+	}
+
+	for v := range want {
+		if !got[v] {
+			t.Errorf("migration %d is in HEAD's set but not applied", v)
+		}
+	}
+	for v := range got {
+		if !want[v] {
+			t.Errorf("schema_migrations holds version %d, which HEAD's set does not name", v)
+		}
+	}
+
+	// A second run must be a clean no-op: the deploy shape also has the
+	// new pod restart while it is the newest thing running.
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("second Migrate run: %v", err)
 	}
 }
