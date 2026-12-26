@@ -239,7 +239,9 @@ func TestRecoveryMarksStaleRunFailed(t *testing.T) {
 	db := getWorkflowEngineTestDB(t)
 	defer db.Close()
 
-	old := time.Now().UTC().Add(-72 * time.Hour)
+	// Postgres keeps timestamps to the microsecond; truncate so the
+	// comparison with the value read back does not depend on nanoseconds.
+	old := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Microsecond)
 	run := insertRecoveryFixture(t, db, "running", &old, nil, &old, nil)
 
 	we := &WorkflowEngine{db: db}

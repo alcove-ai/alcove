@@ -1406,8 +1406,11 @@ func (we *WorkflowEngine) RecoverWorkflows(ctx context.Context) error {
 func (we *WorkflowEngine) recoverRun(ctx context.Context, run *WorkflowRun) bool {
 	stale, err := we.runIsStaleForRecovery(ctx, run.ID)
 	if err != nil {
+		// Unknown age means leave the run alone; the next pass tries again.
 		log.Printf("error checking staleness of workflow run %s: %v", run.ID, err)
-	} else if stale {
+		return false
+	}
+	if stale {
 		now := time.Now()
 		if err := we.updateWorkflowRunStatus(ctx, run.ID, "failed", nil, &now); err != nil {
 			log.Printf("error marking stale workflow run %s failed: %v", run.ID, err)
