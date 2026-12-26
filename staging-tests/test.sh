@@ -15,6 +15,15 @@ failures=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; failures=$(( failures + 1 )); }
 
+# Every fake Bridge this script starts is killed on exit, success or
+# failure, so a leftover process can never hold the output pipe open.
+declare -a fake_pids=()
+kill_fakes() {
+  local p
+  for p in "${fake_pids[@]}"; do kill "$p" 2>/dev/null; done
+}
+trap kill_fakes EXIT
+
 # assert_in NAME NEEDLE [FILE]
 assert_in() {
   if grep -qF -- "$2" "${3:-$out}"; then ok "$1"; else bad "$1: missing: $2"; fi
@@ -37,6 +46,7 @@ run_case() {
   env FAKE_STATE_FILE="$events" FAKE_PORT=0 "$@" \
     python3 "$here/fake_bridge.py" > "$port_file" &
   fake_pid=$!
+  fake_pids+=("$fake_pid")
   for _ in $(seq 1 50); do
     [ -s "$port_file" ] && break
     sleep 0.1
