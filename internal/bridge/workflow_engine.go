@@ -17,6 +17,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -27,11 +28,20 @@ import (
 	"github.com/alcove-ai/alcove/internal"
 	"github.com/alcove-ai/alcove/internal/bridge/condition"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // templateRegex matches template references like {{steps.X.outputs.Y}}.
 var templateRegex = regexp.MustCompile(`\{\{[^}]+\}\}`)
+
+// recoveryMaxAge is how long a running workflow run may go without any
+// activity (its own start, or any step starting or finishing) before
+// recovery gives up on it. Runs waiting on a person at an approval step,
+// or on a session that is still really running, are never stale.
+// RecoverWorkflows runs both at startup and from the dispatcher loop, so
+// this guard applies during normal operation as well as after a restart.
+const recoveryMaxAge = 24 * time.Hour
 
 // parseSinceParam parses relative date terms (1d, 7d, 30d) or ISO date strings.
 func parseSinceParam(since string) (*time.Time, error) {
@@ -1372,10 +1382,9 @@ func (we *WorkflowEngine) RecoverWorkflows(ctx context.Context) error {
 			run.StepOutputs = make(map[string]interface{})
 		}
 
-		// Resume workflow evaluation
-		if err := we.resumeWorkflowRun(ctx, run); err != nil {
-			log.Printf("error resuming workflow run %s: %v", runID, err)
-		} else {
+		// Resume workflow evaluation, or give up on a run that has
+		// been silent for too long.
+		if we.recoverRun(ctx, run) {
 			recovered++
 		}
 	}
@@ -1386,6 +1395,87 @@ func (we *WorkflowEngine) RecoverWorkflows(ctx context.Context) error {
 
 	log.Printf("recovered %d running workflows", recovered)
 	return nil
+}
+
+// recoverRun resumes one running workflow run, unless it has gone stale:
+// nothing has happened on it for more than recoveryMaxAge. A stale run is
+// marked failed instead of resumed, so a run orphaned by a lost pod or a
+// dead session cannot sit in running forever. Runs waiting on a person at
+// an approval step, or on a session that is still really running, resume
+// however old they are. Returns true when the run was resumed.
+func (we *WorkflowEngine) recoverRun(ctx context.Context, run *WorkflowRun) bool {
+	stale, err := we.runIsStaleForRecovery(ctx, run.ID)
+	if err != nil {
+		// Unknown age means leave the run alone; the next pass tries again.
+		log.Printf("error checking staleness of workflow run %s: %v", run.ID, err)
+		return false
+	}
+	if stale {
+		now := time.Now()
+		if err := we.updateWorkflowRunStatus(ctx, run.ID, "failed", nil, &now); err != nil {
+			log.Printf("error marking stale workflow run %s failed: %v", run.ID, err)
+		} else {
+			log.Printf("recovery: marking stale workflow run %s as failed (no activity for more than %s)", run.ID, recoveryMaxAge)
+		}
+		return false
+	}
+
+	if err := we.resumeWorkflowRun(ctx, run); err != nil {
+		log.Printf("error resuming workflow run %s: %v", run.ID, err)
+		return false
+	}
+	return true
+}
+
+// runIsStaleForRecovery reports whether a running workflow run's newest
+// activity is older than recoveryMaxAge. Activity is the run's creation or
+// start, or any step starting or finishing. A run with a step waiting for
+// a person's approval, or whose step session is still really running, is
+// never stale.
+func (we *WorkflowEngine) runIsStaleForRecovery(ctx context.Context, runID string) (bool, error) {
+	var protected bool
+	if err := we.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM workflow_run_steps
+			WHERE run_id = $1 AND status = 'awaiting_approval'
+		)
+	`, runID).Scan(&protected); err != nil {
+		return false, fmt.Errorf("checking for approval steps: %w", err)
+	}
+	if protected {
+		return false, nil
+	}
+
+	if err := we.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM workflow_run_steps wrs
+			JOIN sessions s ON s.id::text = wrs.session_id
+			WHERE wrs.run_id = $1 AND s.outcome = 'running'
+		)
+	`, runID).Scan(&protected); err != nil {
+		return false, fmt.Errorf("checking for live sessions: %w", err)
+	}
+	if protected {
+		return false, nil
+	}
+
+	var newest time.Time
+	if err := we.db.QueryRow(ctx, `
+		SELECT MAX(t) FROM (
+			SELECT created_at AS t FROM workflow_runs WHERE id = $1
+			UNION ALL
+			SELECT started_at FROM workflow_runs WHERE id = $1
+			UNION ALL
+			SELECT started_at FROM workflow_run_steps WHERE run_id = $1
+			UNION ALL
+			SELECT finished_at FROM workflow_run_steps WHERE run_id = $1
+		) activity
+	`, runID).Scan(&newest); err != nil {
+		return false, fmt.Errorf("reading newest activity: %w", err)
+	}
+
+	return time.Since(newest) > recoveryMaxAge, nil
 }
 
 // resumeWorkflowRun resumes evaluation of a running workflow.
@@ -1439,10 +1529,12 @@ func (we *WorkflowEngine) resumeWorkflowRun(ctx context.Context, run *WorkflowRu
 			err := we.db.QueryRow(ctx, `
 				SELECT wrs.session_id, COALESCE(s.outcome, 'running')
 				FROM workflow_run_steps wrs
-				LEFT JOIN sessions s ON s.id = wrs.session_id
+				LEFT JOIN sessions s ON s.id::text = wrs.session_id
 				WHERE wrs.run_id = $1 AND wrs.step_id = $2
 			`, run.ID, step.ID).Scan(&sessionID, &sessionOutcome)
-			if err == nil && sessionID != nil && sessionOutcome != "running" {
+			if err != nil {
+				log.Printf("error reading session state for step %s during recovery: %v", step.ID, err)
+			} else if sessionID != nil && sessionOutcome != "running" {
 				log.Printf("recovery: step %s session %s already in state %s, triggering completion",
 					step.ID, *sessionID, sessionOutcome)
 				if compErr := we.OnStepCompletion(ctx, *sessionID, sessionOutcome, nil); compErr != nil {
@@ -1926,7 +2018,7 @@ func (we *WorkflowEngine) insertWorkflowRunStep(ctx context.Context, step *Workf
 func (we *WorkflowEngine) updateWorkflowRunStatus(ctx context.Context, runID, status string, startedAt, finishedAt *time.Time) error {
 	_, err := we.db.Exec(ctx, `
 		UPDATE workflow_runs
-		SET status = $2, started_at = $3, finished_at = $4
+		SET status = $2, started_at = COALESCE($3, started_at), finished_at = $4
 		WHERE id = $1
 	`, runID, status, startedAt, finishedAt)
 
@@ -1971,6 +2063,13 @@ func (we *WorkflowEngine) getStepStatus(ctx context.Context, runID, stepID strin
 		SELECT status FROM workflow_run_steps
 		WHERE run_id = $1 AND step_id = $2
 	`, runID, stepID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// A step that was never dispatched has no row. Recovery walks
+		// every step in the definition after a restart, so a missing row
+		// must read as pending here or one never-started step stops the
+		// recovery of the whole run.
+		return "pending", nil
+	}
 
 	return status, err
 }
