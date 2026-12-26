@@ -464,7 +464,11 @@ func bridgeActionJiraSearchIssues(ctx context.Context, inputs map[string]interfa
 		Outputs: map[string]interface{}{
 			"issues":     issues,
 			"issue_keys": issueKeys,
-			"total":      searchResp.Total,
+			// Count what came back, not the response's total: the
+			// /search/jql endpoint returns total inconsistently (or not
+			// at all), and a zero from a missing field made workflows
+			// create duplicate issues (issue 772).
+			"total": len(searchResp.Issues),
 		},
 	}, nil
 }
