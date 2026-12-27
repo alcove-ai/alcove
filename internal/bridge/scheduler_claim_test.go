@@ -78,8 +78,8 @@ func createDueSchedule(t *testing.T, db *pgxpool.Pool) string {
 	teamID := createTestTeam(t, db, "claim-test-"+uuid.New().String()[:8], false)
 	schedID := uuid.New().String()
 	_, err := db.Exec(ctx, `
-		INSERT INTO schedules (id, name, cron, prompt, enabled, next_run, created_at, team_id, source, trigger_type)
-		VALUES ($1, 'claim-test', '* * * * *', '', true, $2, NOW(), $3, 'manual', 'cron')
+		INSERT INTO schedules (id, name, cron, prompt, provider, scope_preset, timeout, enabled, next_run, created_at, team_id, source, trigger_type)
+		VALUES ($1, 'claim-test', '* * * * *', '', '', '', 3600, true, $2, NOW(), $3, 'manual', 'cron')
 	`, schedID, time.Now().UTC().Add(-time.Minute), teamID)
 	require.NoError(t, err)
 	return schedID
