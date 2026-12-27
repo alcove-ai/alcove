@@ -68,18 +68,18 @@ jobs:
         env:
           MIGRATION_COMPAT_DSN: postgres://postgres:postgres@localhost:15432/alcove_migration?sslmode=disable
           GOPROXY: direct
-      # The workflow engine's database tests need a migrated schema; the
-      # migration upgrade step above leaves the service database at
-      # HEAD's state, so they run here with MIGRATION_COMPAT_DSN set.
-      - name: Workflow engine database tests
+      # The workflow engine's and scheduler's database tests need a migrated
+      # schema; the migration upgrade step above leaves the service database
+      # at HEAD's state, so they run here with MIGRATION_COMPAT_DSN set.
+      - name: Workflow engine and scheduler database tests
         # The pattern, not a test list, so a new test in this family runs
         # by itself. A skip fails the step: a skip here has hidden a
         # broken test three times in one day.
         run: |
           set -o pipefail
-          go test ./internal/bridge -run '^(TestGetStepStatus|TestResumeWorkflowRun|TestRecovery)' -count=1 -v 2>&1 | tee /tmp/workflow-engine-tests.log
+          go test ./internal/bridge -run '^(TestGetStepStatus|TestResumeWorkflowRun|TestRecovery|TestTwoSchedulerTicks|TestSchedulerClaim)' -count=1 -v 2>&1 | tee /tmp/workflow-engine-tests.log
           if grep -q -- '^--- SKIP' /tmp/workflow-engine-tests.log; then
-            echo 'FAIL: a workflow engine database test skipped; these tests must run, not skip'
+            echo 'FAIL: a database test skipped; these tests must run, not skip'
             exit 1
           fi
         env:
