@@ -15,10 +15,12 @@ executable:
   args:
     - -c
     - >-
-      echo "ALCOVE-SUITE-SCHEDULE-FIXTURE host=$(cat /etc/hostname)"; sleep 270
-# Every five minutes, and the run sleeps most of the slot: a run is always
-# in flight, so every Bridge replacement crosses one and the suite can
-# require it (the release-crossing check fails when no run was in flight).
+      echo "ALCOVE-SUITE-SCHEDULE-FIXTURE host=$(cat /etc/hostname)"; sleep 330
+# Every five minutes, and each run sleeps past its slot (330 s of a 300 s
+# slot), so consecutive runs overlap and one is always in flight: every
+# Bridge replacement crosses a live run and the suite can require it (the
+# release-crossing check fails when no run was in flight), and there is
+# never a gap with nothing running that a good release could land in.
 # One minute cannot work with this scheduler: it ticks every 60 s from
 # whenever the Bridge started, so a run lands up to a tick into its slot and
 # a restart moves the phase. Five minutes gives the suite's slack (one tick
