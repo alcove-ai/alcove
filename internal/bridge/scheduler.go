@@ -231,11 +231,18 @@ func contains(vals []int, v int) bool {
 	return false
 }
 
+// taskDispatcher is the dispatch surface the scheduler needs; *Dispatcher
+// implements it. An interface so tests can count dispatches without a
+// running NATS or runtime.
+type taskDispatcher interface {
+	DispatchTask(ctx context.Context, req TaskRequest, submitter string, teamID ...string) (*internal.Session, error)
+}
+
 // Scheduler runs recurring tasks based on cron schedules stored in PostgreSQL
 // and polls GitHub Events API for event-triggered schedules.
 type Scheduler struct {
 	db            *pgxpool.Pool
-	dispatcher    *Dispatcher
+	dispatcher    taskDispatcher
 	cfg           *Config
 	defStore      *AgentDefStore
 	settingsStore *SettingsStore
@@ -369,6 +376,39 @@ func (s *Scheduler) tick(ctx context.Context) {
 	}
 
 	for _, sched := range due {
+		if sched.NextRun == nil {
+			continue
+		}
+
+		cronExpr, err := ParseCron(sched.Cron)
+		if err != nil {
+			log.Printf("scheduler: error parsing cron for schedule %s: %v", sched.ID, err)
+			continue
+		}
+		nextRun := cronExpr.Next(now)
+
+		// Claim the slot before dispatching. The UPDATE succeeds for exactly
+		// one caller: it moves next_run off the value this tick read, so any
+		// other tick that read the same due slot (a second Bridge pod alive
+		// during a rolling replacement, or this same Bridge's next tick racing
+		// a slow dispatch) finds next_run changed and its own claim fails.
+		// Without the claim, dispatch happened first and next_run moved only
+		// afterwards, so every overlap dispatched the slot twice and a Bridge
+		// that died between dispatch and update ran the slot again on
+		// restart.
+		tag, err := s.db.Exec(ctx, `
+			UPDATE schedules SET next_run = $1
+			WHERE id = $2 AND next_run = $3
+		`, nextRun, sched.ID, *sched.NextRun)
+		if err != nil {
+			log.Printf("scheduler: error claiming schedule %s: %v", sched.ID, err)
+			continue
+		}
+		if tag.RowsAffected() == 0 {
+			log.Printf("scheduler: schedule %s (%s) claimed by another tick, skipping", sched.Name, sched.ID)
+			continue
+		}
+
 		log.Printf("scheduler: dispatching schedule %s (%s)", sched.Name, sched.ID)
 
 		var req TaskRequest
@@ -404,19 +444,23 @@ func (s *Scheduler) tick(ctx context.Context) {
 
 		if _, err := s.dispatcher.DispatchTask(ctx, req, "scheduler", sched.TeamID); err != nil {
 			log.Printf("scheduler: error dispatching schedule %s: %v", sched.ID, err)
+			// Give the slot back so the next tick retries it, as before the
+			// claim: only this tick could have claimed it, so only this tick
+			// un-claims it.
+			if _, err := s.db.Exec(ctx, `
+				UPDATE schedules SET next_run = $1
+				WHERE id = $2 AND next_run = $3
+			`, *sched.NextRun, sched.ID, nextRun); err != nil {
+				log.Printf("scheduler: error un-claiming schedule %s: %v", sched.ID, err)
+			}
 			continue
 		}
 
-		// Update last_run and compute next_run.
-		cronExpr, err := ParseCron(sched.Cron)
-		if err != nil {
-			log.Printf("scheduler: error parsing cron for schedule %s: %v", sched.ID, err)
-			continue
-		}
-		nextRun := cronExpr.Next(now)
+		// Record the successful run. next_run was already advanced by the
+		// claim; last_run is bookkeeping.
 		_, err = s.db.Exec(ctx, `
-			UPDATE schedules SET last_run = $1, next_run = $2 WHERE id = $3
-		`, now, nextRun, sched.ID)
+			UPDATE schedules SET last_run = $1 WHERE id = $2
+		`, now, sched.ID)
 		if err != nil {
 			log.Printf("scheduler: error updating schedule %s: %v", sched.ID, err)
 		}
