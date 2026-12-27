@@ -29,8 +29,10 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_SCHEDULE_MODE   what the fixture schedule does once attached:
                          once    (default) fire one run at the next slot boundary
                          double  like once, but two runs in the same slot
-                         every   one run per slot boundary, 60s before
-                                 attach included (survival-check history)
+                         every   one run per slot boundary, from
+                                 FAKE_EVERY_SPAN seconds before attach
+                                 (default 60) through now
+                                 (survival-check history)
                          never   never fire
   FAKE_SCHEDULE_HOLE_AT   epoch: that slot never fires (missed)
   FAKE_DOUBLE_AT          epoch: that slot fires twice (doubled)
@@ -159,9 +161,10 @@ def fixture_sessions(server):
     Modes (FAKE_SCHEDULE_MODE):
       once    fire a single run at the first slot boundary after attach
       double  like once, but two runs in the same slot (the doubling bug)
-      every   one run for every slot boundary, the last minute before
-              attach included (as if the schedule had been running all
-              along) — for the survival check's history
+      every   one run for every slot boundary, from FAKE_EVERY_SPAN
+              seconds before attach (default 60) through now (as if the
+              schedule had been running all along) — for the survival
+              check's history
       never   never fire
     FAKE_SCHEDULE_HOLE_AT / FAKE_DOUBLE_AT / FAKE_STUCK_AT take an epoch
     boundary and make that slot empty / doubled / never finishing.
@@ -183,7 +186,8 @@ def fixture_sessions(server):
     hole = float(env("FAKE_SCHEDULE_HOLE_AT", "0") or 0)
     double_at = float(env("FAKE_DOUBLE_AT", "0") or 0)
     if mode == "every":
-        b = math.ceil((server.attach_time - 60) / slot) * slot
+        span = float(env("FAKE_EVERY_SPAN", "60") or 60)
+        b = math.ceil((server.attach_time - span) / slot) * slot
         while b <= now:
             if not near(b, hole, slot):
                 count = 2 if near(b, double_at, slot) else 1

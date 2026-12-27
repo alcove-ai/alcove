@@ -81,7 +81,12 @@ schedule_fire_timeout="${ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT:-480}"
 # slot fires up to a tick late, and a replacement adds its own start-up gap.
 # One tick plus a restart, about 150 s.
 schedule_slack="${ALCOVE_SUITE_SCHEDULE_SLACK:-150}"
-schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-300}" # a run older than this must have finished
+# A run still "running" this long after its slot started is stuck, not
+# slow: a healthy run is dispatched within the slack and bounded by the
+# fixture's own timeout, so slack plus timeout is the longest a healthy
+# run can outlive its slot start. "Missed" never depends on this: an
+# empty slot is a miss as soon as its count is final (start plus slack).
+schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-$(( fixture_timeout + schedule_slack ))}"
 # The survival walk judges only a bounded window that surely contains the
 # deploy: the newest fully closed slot back to one hour ago (or the last
 # verified slot, when that is more recent). Slots older than the window are
@@ -784,11 +789,18 @@ fi
 
 # 8. A schedule survives a release. Every expected slot inside the judged
 # window produced exactly one run — none missed, none doubled — and every
-# run finished with its result. The window is bounded: from the last
-# verified slot, or one hour ago when that is older, through the newest
-# slot that has fully closed (its boundary, its whole length and the
-# dispatch slack all in the past — a slot still open could still take a
-# second run, so judging it would read a count that is not final). Slots
+# run finished with its result. A slot's count is final once its start
+# plus the dispatch slack has passed: dispatch lands inside that window,
+# so no run can join the slot after it and a no-show is a miss — the
+# slot does not have to be fully closed first, and "missed" never waits
+# for the stuck-after rule. A run still in flight in a judged slot is
+# fine: it is counted, and judged pending or stuck by the stuck-after
+# rule. The window is bounded: from the last verified slot, or one hour
+# ago when that is older, through the newest slot whose count is final.
+# The deploy's own slot and the one after it are waited for and judged by
+# this very run — the suite starts a minute or so after the deploy, and
+# those are the slots a release can miss or double, so they must not be
+# left to be forgiven by the next release. Slots
 # older than the window, and slots from before this version's own deploy,
 # are never judged: they are not this release's to answer for, so one
 # missed slot cannot block every later release including its own fix; the
@@ -813,8 +825,8 @@ elif [ -z "$deployed_at" ]; then
   work_skips=$(( work_skips + 1 ))
 else
   now="$(date -u +%s)"
-  # The newest slot that can be judged: its whole length plus the dispatch
-  # slack must be in the past.
+  # The newest settled slot, for the first observation's baseline only:
+  # its whole length plus the dispatch slack must be in the past.
   verify_floor=$(( (now - schedule_slack - fixture_slot) / fixture_slot * fixture_slot ))
   # The earliest slot this version answers for: the one before its own deploy.
   # Everything older was served by a previous version — a fix released inside
@@ -822,11 +834,6 @@ else
   # forgiven exactly like the pre-window slots, never judged and pruned.
   deploy_floor=$(( deployed_at / fixture_slot * fixture_slot - fixture_slot ))
   [ "$deploy_floor" -ge 0 ] || deploy_floor=0
-  # The walk's lower bound: a bounded window that surely contains the
-  # deploy. Slots before it are never judged; their runs are pruned in bulk.
-  window_start=$(( now - judge_window ))
-  [ "$window_start" -gt 0 ] || window_start=0
-  window_start=$(( window_start / fixture_slot * fixture_slot ))
   if [ ! -f "$state_file" ]; then
     # First observation: nothing to compare against yet. Everything that has
     # already closed is baseline, pruned in bulk; counting starts here.
@@ -847,6 +854,37 @@ else
       note_work_result 1 schedule-survives
       work_exit ;;
     esac
+    # The deploy's own slot and the one after it are this release's to
+    # answer for — exactly the slots a release can miss or double — and a
+    # slot's count is final once its start plus the dispatch slack has
+    # passed, not its whole length. The suite starts a minute or so after
+    # the deploy, so wait (one slot plus the slack at most) until both
+    # reach that point before listing: those two slots are always judged
+    # by the release's own suite run, never forgiven by the next release.
+    # A run still going there is fine: it is counted, and the stuck-after
+    # rule below judges it. A deploy time in the future would never
+    # settle, so the wait is capped and fails instead of hanging.
+    count_final_at=$(( deploy_floor + 2 * fixture_slot + schedule_slack ))
+    # A past deploy needs at most one slot plus the slack to settle; the
+    # cap adds a small margin (poll_interval may be fractional).
+    wait_cap=$(( now + schedule_slack + 2 * fixture_slot + 2 ))
+    while [ "$now" -lt "$count_final_at" ]; do
+      if [ "$now" -ge "$wait_cap" ]; then
+        report FAIL schedule-survives "the deploy time ($deployed_at) is not in the past: its own slots can never be judged"
+        note_work_result 1 schedule-survives
+        work_exit
+      fi
+      sleep "$poll_interval"
+      now="$(date -u +%s)"
+    done
+    # The newest slot whose count is final: its start plus the dispatch
+    # slack is in the past.
+    count_floor=$(( (now - schedule_slack) / fixture_slot * fixture_slot ))
+    # The walk's lower bound: a bounded window that surely contains the
+    # deploy. Slots before it are never judged; their runs are pruned in bulk.
+    window_start=$(( now - judge_window ))
+    [ "$window_start" -gt 0 ] || window_start=0
+    window_start=$(( window_start / fixture_slot * fixture_slot ))
     if ! fixture_list 0; then
       report FAIL schedule-survives "could not list fixture sessions"
       note_work_result 1 schedule-survives
@@ -911,7 +949,7 @@ else
       fi
       crossed_note=" run $crossed_id was in flight across the replacement and finished with its result;"
     fi
-    if [ "$judge_from" -ge "$verify_floor" ]; then
+    if [ "$judge_from" -ge "$count_floor" ]; then
       # Nothing this version answers for has fully closed yet (the deploy is
       # recent, or the last run already verified everything): the forgiven
       # slots are pruned and the state advances past them.
@@ -924,15 +962,13 @@ else
       pending=0
       slots_verified=0
       verified_until="$judge_from"
-      for (( b = judge_from + fixture_slot; b <= verify_floor; b += fixture_slot )); do
+      for (( b = judge_from + fixture_slot; b <= count_floor; b += fixture_slot )); do
         n_in_slot="$(fixture_count_in_slot "$b" "$(( b + fixture_slot ))")"
         if [ "$n_in_slot" = "0" ]; then
-          # Young slots may not have fired yet; old empty slots are missed.
-          if [ $(( now - b )) -gt "$(( schedule_stuck_after + fixture_slot ))" ]; then
-            fail_detail="slot $b has no run (missed)"
-            break
-          fi
-          pending=1
+          # Every judged slot's count is final (its start plus the slack
+          # has passed), so an empty slot is a miss right now: "missed"
+          # never waits for the stuck-after rule.
+          fail_detail="slot $b has no run (missed)"
           break
         fi
         if [ "$n_in_slot" != "1" ]; then

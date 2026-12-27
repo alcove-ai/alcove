@@ -54,12 +54,17 @@ and then proves:
    hour, or since the last verified slot when that is more recent, and never
    anything from before this version's own deploy — produced exactly one
    run, none missed, none doubled, including a run that was in progress
-   while the Bridge pod was replaced and finished with its result.
+   while the Bridge pod was replaced and finished with its result. The
+   release's own deploy slots are waited for and judged by that release's
+   suite run itself, as soon as each slot's count is final (its start plus
+   the dispatch slack), not left to be forgiven by the next release.
 
-The fixture fires every five minutes and each run sleeps 270 seconds (most
-of its slot), so a run is always in flight: every Bridge replacement crosses
-one, and the release-crossing check can require it (it fails when no run was
-in flight). One minute cannot work with the Bridge's scheduler: it ticks
+The fixture fires every five minutes and each run sleeps 330 seconds (past
+its slot), so consecutive runs overlap and one is always in flight: every
+Bridge replacement crosses one, the release-crossing check can require it
+(it fails when no run was in flight), and there is never a gap with nothing
+running that a good release could land in. One minute cannot work with the
+Bridge's scheduler: it ticks
 every 60 s from whenever the Bridge started, so a run lands up to a tick
 into its slot and any restart moves the phase — a one-minute slot would fail
 the on-time check about half the time. The suite's slack (default 150 s)
