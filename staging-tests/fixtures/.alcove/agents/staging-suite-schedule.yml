@@ -1,24 +1,27 @@
 # Staging-suite fixture agent (goal: staging tests cover real team usage).
-# Test data only. It belongs to a throwaway fixture branch of the goals
-# repository and exists so the staging suite can prove that schedules fire
-# on their own, once per slot, and survive a release.
+# Test data only. It belongs to a throwaway fixture branch of the public
+# alcove repository and exists so the staging suite can prove that schedules
+# fire on their own, once per slot, and survive a release.
 #
 # The name is the fixed marker the suite matches scheduled sessions by:
 # never change it without updating staging-tests/run.sh to match.
 name: alcove-suite-schedule-fixture
 description: >-
-  Staging-suite fixture: fires every two minutes and prints a marker plus the
-  task pod's hostname. Test data for the staging suite; not a real agent.
+  Staging-suite fixture: fires every minute, prints a marker plus the task
+  pod's hostname, then sleeps. Test data for the staging suite; not a real
+  agent.
 executable:
   url: /bin/sh
   args:
     - -c
     - >-
-      echo "ALCOVE-SUITE-SCHEDULE-FIXTURE host=$(cat /etc/hostname)"
-# Every 2 minutes: guarantees a slot inside every deploy window, so the
-# schedule-survival check always has a run that was in flight during the
-# Bridge replacement. Keep in sync with ALCOVE_SUITE_FIXTURE_SLOT (run.sh).
+      echo "ALCOVE-SUITE-SCHEDULE-FIXTURE host=$(cat /etc/hostname)"; sleep 90
+# Every minute, and the run sleeps well past half the slot: a run is always
+# in flight, so every Bridge replacement crosses one and the suite can
+# require it (the release-crossing check fails when no run was in flight).
+# Keep the cron, the sleep and ALCOVE_SUITE_FIXTURE_SLOT (run.sh) in sync;
+# the timeout must exceed the sleep.
 schedule:
-  cron: "*/2 * * * *"
+  cron: "* * * * *"
   enabled: true
-timeout: 60
+timeout: 180

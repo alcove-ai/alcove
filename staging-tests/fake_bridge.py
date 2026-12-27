@@ -18,10 +18,14 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_LEFTOVERS       JSON list of pre-seeded leftover sessions
   FAKE_STATE_FILE      path: the fake appends one JSON line per event
                        (login-ok, created <id>, delete <id>, cancel <id>,
-                       repos-put) so the tests can assert what the suite
-                       actually did.
+                       repos-put, bulk-delete) so the tests can assert what
+                       the suite actually did.
   FAKE_FIXTURE_SLOT    the schedule fixture's slot length in seconds
-                       (default 120; the suite is told the same number)
+                       (default 60; the suite is told the same number)
+  FAKE_FIXTURE_RUN_HOLD  seconds a fixture run stays "running" after its
+                       start before it completes (default 0). A real run is
+                       in flight while its pod works; the hold lets the
+                       tests exercise the suite's waiting.
   FAKE_SCHEDULE_MODE   what the fixture schedule does once attached:
                          once    (default) fire one run at the next slot boundary
                          double  like once, but two runs in the same slot
@@ -36,7 +40,16 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_HIDE_SCHEDULE   non-empty to keep the schedule out of /api/v1/schedules
   FAKE_SEEDED_SCHEDULE_SESSIONS  JSON list of fixture runs the schedule
                        supposedly created before this run (id, task_id,
-                       started_at, status), for the survival check.
+                       started_at), for the survival check. They obey
+                       FAKE_FIXTURE_RUN_HOLD and FAKE_STUCK_AT like any
+                       other fixture run. An optional "appears_at" epoch
+                       keeps a seeded run out of every listing until that
+                       time: its slot looks settled before the second run
+                       turns up in it.
+
+The session list pages like the real Bridge: per_page capped at 100, a
+"pages" count to follow, newest first. DELETE /api/v1/sessions is the bulk
+endpoint: a JSON body with an ids list, terminal sessions only.
 """
 import json
 import math
@@ -60,7 +73,8 @@ def iso(epoch):
 
 
 def parse_iso(text):
-    # The suite sends "YYYY-MM-DDTHH:MM:SSZ" (from date -u +%Y-%m-%dT%H:%M:%SZ).
+    # The suite sends "YYYY-MM-DDTHH:MM:SSZ" (from date -u +%Y-%m-%dT%H:%M:%SZ);
+    # started_at values this fake serves are the same shape.
     import calendar
     try:
         return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
@@ -68,21 +82,57 @@ def parse_iso(text):
         return 0
 
 
-def make_fixture_run(started_at, stuck=False):
+def make_fixture_run(started_at):
     sid, tid = str(uuid.uuid4()), str(uuid.uuid4())
-    sess = {
+    return {
         "id": sid, "task_id": tid, "submitter": "scheduler",
-        "prompt": "", "status": "running" if stuck else "completed",
+        "prompt": "", "status": "running",
         "started_at": iso(started_at),
         "task_name": FIXTURE_AGENT, "trigger_type": "cron",
     }
-    if not stuck:
-        sess["exit_code"] = 0
-    return sess
 
 
 def near(a, b, slot):
     return b != 0 and abs(a - b) < slot / 2
+
+
+def materialize(sess):
+    """A fixture run's state at serve time. Like a real run, it is
+    "running" from its start until it finishes: after the hold (default 0)
+    it becomes completed with exit code 0 and a finished_at. A slot marked
+    stuck never finishes."""
+    out = dict(sess)
+    out.pop("appears_at", None)
+    st = parse_iso(out["started_at"])
+    slot = int(env("FAKE_FIXTURE_SLOT", "60"))
+    stuck_at = float(env("FAKE_STUCK_AT", "0") or 0)
+    if near(st, stuck_at, slot):
+        out["status"] = "running"
+        return out
+    hold = max(float(env("FAKE_FIXTURE_RUN_HOLD", "0") or 0), 0.0)
+    if st + hold > time.time():
+        out["status"] = "running"
+        return out
+    out["status"] = "completed"
+    out["exit_code"] = 0
+    out["finished_at"] = iso(st + hold)
+    return out
+
+
+def load_seeded_fixture():
+    # Seeded runs are normalized to bare fixture runs: their life cycle is
+    # governed by the hold and stuck settings like any other.
+    out = []
+    for s in json.loads(env("FAKE_SEEDED_SCHEDULE_SESSIONS", "[]")):
+        s = dict(s)
+        s.setdefault("submitter", "scheduler")
+        s.setdefault("prompt", "")
+        s["task_name"] = FIXTURE_AGENT
+        s["status"] = "running"
+        s.pop("exit_code", None)
+        s.pop("finished_at", None)
+        out.append(s)
+    return out
 
 
 def fixture_sessions(server):
@@ -101,15 +151,18 @@ def fixture_sessions(server):
     comes from FAKE_FIXTURE_SLOT (the suite is told the same number).
     """
     mode = env("FAKE_SCHEDULE_MODE", "once")
-    seeded = [s for s in server.seeded_fixture
-              if s["id"] not in server.deleted]
-    if not server.fixture_attached or mode == "never":
-        return seeded
     now = time.time()
-    slot = int(env("FAKE_FIXTURE_SLOT", "120"))
+    # A seeded run may carry "appears_at" (an epoch): it is absent from
+    # every listing until then — a run whose record shows up late, after
+    # the suite already counted its slot.
+    seeded = [s for s in server.seeded_fixture
+              if s["id"] not in server.deleted
+              and float(s.get("appears_at", 0) or 0) <= now]
+    if not server.fixture_attached or mode == "never":
+        return [materialize(s) for s in seeded]
+    slot = int(env("FAKE_FIXTURE_SLOT", "60"))
     hole = float(env("FAKE_SCHEDULE_HOLE_AT", "0") or 0)
     double_at = float(env("FAKE_DOUBLE_AT", "0") or 0)
-    stuck_at = float(env("FAKE_STUCK_AT", "0") or 0)
     if mode == "every":
         b = math.ceil((server.attach_time - 60) / slot) * slot
         while b <= now:
@@ -118,25 +171,25 @@ def fixture_sessions(server):
                 for j in range(count):
                     key = "%d/%d" % (int(b), j)
                     if key not in server.fixture_fired:
-                        sess = make_fixture_run(b, stuck=near(b, stuck_at, slot))
+                        sess = make_fixture_run(b)
                         server.fixture_fired.add(key)
                         server.fixture_sessions[sess["id"]] = sess
             b += slot
-        return seeded + list(server.fixture_sessions.values())
-    if server.fire_at is None or now < server.fire_at:
-        return seeded
-    if "once" not in server.fixture_fired:
+    elif server.fire_at is not None and now >= server.fire_at and \
+            "once" not in server.fixture_fired:
         count = 2 if mode == "double" else 1
         for j in range(count):
             sess = make_fixture_run(server.fire_at)
             server.fixture_sessions[sess["id"]] = sess
         server.fixture_fired.add("once")
-    return seeded + list(server.fixture_sessions.values())
+    return [materialize(s) for s in seeded + list(server.fixture_sessions.values())]
 
 
 def fixture_detail(sess):
-    """A finished fixture run's detail, with the transcript line the real
-    executable prints: the marker and the task pod's hostname."""
+    """A fixture run's detail, with the transcript line the real
+    executable prints: the marker and the task pod's hostname. The real
+    executable prints the marker first and then sleeps, so the transcript
+    line is there once the run completes."""
     out = dict(sess)
     out["transcript"] = [
         {"type": "text", "content": "%s host=alcove-task-%s-abcde"
@@ -188,6 +241,13 @@ def state_line(event):
             f.write(json.dumps(event) + "\n")
 
 
+def int_arg(q, name, default):
+    try:
+        return int(q.get(name, [str(default)])[0])
+    except ValueError:
+        return default
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # silence the default request logging
         pass
@@ -210,6 +270,19 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n).decode() if n else ""
 
+    def _paged(self, sess, q):
+        # The real Bridge: per_page capped at 100, a pages count, newest
+        # first (ORDER BY started_at DESC).
+        per_page = min(max(int_arg(q, "per_page", 50), 1), 100)
+        page = max(int_arg(q, "page", 1), 1)
+        sess = sorted(sess, key=lambda x: parse_iso(x["started_at"]), reverse=True)
+        total = len(sess)
+        pages = max((total + per_page - 1) // per_page, 1)
+        chunk = sess[(page - 1) * per_page: page * per_page]
+        self._json(200, {"sessions": chunk, "count": len(chunk),
+                         "total": total, "page": page, "per_page": per_page,
+                         "pages": pages})
+
     def do_GET(self):
         if self.path == "/api/v1/health":
             self._json(200, json.loads(env("FAKE_HEALTH",
@@ -223,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                 scheds = [{
                     "id": "55555555-5555-5555-5555-555555555555",
                     "name": FIXTURE_AGENT,
-                    "cron": "*/2 * * * *",
+                    "cron": "* * * * *",
                     "prompt": "",
                     "enabled": True,
                     "source": "yaml",
@@ -241,9 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 if since:
                     s = parse_iso(since)
                     sess = [x for x in sess if parse_iso(x["started_at"]) >= s]
-                self._json(200, {"sessions": sess, "count": len(sess),
-                                 "total": len(sess), "page": 1, "per_page": 100,
-                                 "pages": 1})
+                self._paged(sess, q)
                 return
             # The list the suite sees: the seeded leftovers (minus any the
             # suite already deleted, like a real Bridge) plus every session
@@ -252,9 +323,7 @@ class Handler(BaseHTTPRequestHandler):
                       if s["id"] not in self.server.deleted]
             sessions = seeded + list(self.server.sessions.values()) \
                 + fixture_sessions(self.server)
-            self._json(200, {"sessions": sessions, "count": len(sessions),
-                             "total": len(sessions), "page": 1, "per_page": 100,
-                             "pages": 1})
+            self._paged(sessions, q)
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
@@ -265,14 +334,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found: " + self.path})
 
+    def session_status(self, sid):
+        if sid in self.server.fixture_sessions:
+            return materialize(self.server.fixture_sessions[sid])["status"]
+        for s in self.server.seeded_fixture:
+            if s["id"] == sid:
+                return materialize(s)["status"]
+        if sid in self.server.sessions:
+            return self.server.sessions[sid].get("status", "running")
+        for s in json.loads(env("FAKE_LEFTOVERS", "[]")):
+            if s["id"] == sid:
+                return s.get("status", "running")
+        return None
+
     def session_detail(self, sid):
         # Fixture runs served with their transcript.
         if sid in self.server.fixture_sessions:
-            return fixture_detail(self.server.fixture_sessions[sid])
-        seeded_fixture = {s["id"]: s
-                          for s in json.loads(env("FAKE_SEEDED_SCHEDULE_SESSIONS", "[]"))}
+            return fixture_detail(materialize(self.server.fixture_sessions[sid]))
+        seeded_fixture = {s["id"]: s for s in self.server.seeded_fixture}
         if sid in seeded_fixture:
-            return fixture_detail(seeded_fixture[sid])
+            return fixture_detail(materialize(seeded_fixture[sid]))
         # Sessions created during the run; leftovers are served from the
         # seeded list as running unless the seed says otherwise.
         seeded = {s["id"]: s for s in json.loads(env("FAKE_LEFTOVERS", "[]"))}
@@ -370,8 +451,7 @@ class Handler(BaseHTTPRequestHandler):
             for repo in self.server.repos:
                 if repo.get("name") == "alcove-suite-fixture":
                     if not self.server.fixture_attached:
-                        import math
-                        slot = int(env("FAKE_FIXTURE_SLOT", "120"))
+                        slot = int(env("FAKE_FIXTURE_SLOT", "60"))
                         delay = float(env("FAKE_SCHEDULE_DELAY", "1"))
                         boundary = math.ceil((time.time() + delay) / slot) * slot
                         self.server.fire_at = float(boundary)
@@ -385,6 +465,28 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
+        if self.path.split("?")[0] == "/api/v1/sessions":
+            # The bulk endpoint: an ids list, terminal sessions only, like
+            # the real Bridge.
+            try:
+                req = json.loads(self._body() or "{}")
+            except ValueError:
+                req = {}
+            ids = req.get("ids") or []
+            terminal = ("completed", "error", "timeout", "cancelled")
+            deleted = []
+            for sid in ids:
+                if sid in self.server.deleted:
+                    continue
+                if self.session_status(sid) in terminal:
+                    self.server.deleted.add(sid)
+                    self.server.sessions.pop(sid, None)
+                    self.server.fixture_sessions.pop(sid, None)
+                    deleted.append(sid)
+            state_line({"event": "bulk-delete", "count": len(deleted),
+                        "ids": deleted})
+            self._json(200, {"deleted_count": len(deleted)})
+            return
         if not self.path.startswith("/api/v1/sessions/"):
             self._json(404, {"error": "not found"})
             return
@@ -415,6 +517,6 @@ server.fixture_fired = set()
 server.attach_time = 0.0
 server.fixture_sessions = {}
 server.fire_at = None
-server.seeded_fixture = json.loads(env("FAKE_SEEDED_SCHEDULE_SESSIONS", "[]"))
+server.seeded_fixture = load_seeded_fixture()
 print(server.server_address[1], flush=True)
 server.serve_forever()

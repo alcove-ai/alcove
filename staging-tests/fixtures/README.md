@@ -8,15 +8,18 @@ real agent.
 ## The fixture agent repository
 
 The staging Bridge only schedules agents that come from an agent repository
-it syncs, so the suite needs one it owns. To avoid creating a new GitHub
-repository, the fixture lives on a dedicated branch of the public goals
-repository, which contains no `.alcove/` content of its own:
+it syncs, so the suite needs one it owns. The fixture lives on a dedicated
+branch of this repository — public, so the staging test user needs no
+credential to clone it, and carrying nothing but the fixture (the default
+branch's own `.alcove/` content is never touched):
 
-- repository: `https://github.com/alcove-ai/alcove-goals`
-- branch (the whole fixture repo): `suite-fixtures`
+- repository: `https://github.com/alcove-ai/alcove`
+- branch (the whole fixture repo): `staging-suite-fixture`
 
 The branch carries exactly the `.alcove/agents/` directory from this folder
 (and nothing else), so what the Bridge clones and syncs is only the fixture.
+The syncer clones with `--depth=1 --branch`, so the branch's history does not
+travel with it.
 
 ## Pushing the fixture branch
 
@@ -25,44 +28,52 @@ to it. From the root of this repository:
 
 ```bash
 git fetch origin
-git worktree add -B suite-fixtures ../wt-suite-fixtures origin/suite-fixtures 2>/dev/null \
-  || git worktree add --orphan -B suite-fixtures ../wt-suite-fixtures
-rm -rf ../wt-suite-fixtures/.alcove
-cp -r staging-tests/fixtures/.alcove ../wt-suite-fixtures/
-git -C ../wt-suite-fixtures add -A
-git -C ../wt-suite-fixtures commit -m "staging suite: refresh fixture agents" --allow-empty
-git -C ../wt-suite-fixtures push origin suite-fixtures
+git worktree add -B staging-suite-fixture ../wt-suite-fixture origin/staging-suite-fixture 2>/dev/null \
+  || git worktree add --orphan -B staging-suite-fixture ../wt-suite-fixture
+rm -rf ../wt-suite-fixture/.alcove
+cp -r staging-tests/fixtures/.alcove ../wt-suite-fixture/
+git -C ../wt-suite-fixture add -A
+git -C ../wt-suite-fixture commit -m "staging suite: refresh fixture agents" --allow-empty
+git -C ../wt-suite-fixture push origin staging-suite-fixture
 ```
 
-The orphan form is used the first time; afterwards the fetch form updates
-the existing branch. A person or bot with push access to the goals
-repository runs this; the staging Bridge and the suite only read from it.
+The orphan form is used the first time; afterwards the fetch form updates the
+existing branch. A person or bot with push access to this repository runs
+this; the staging Bridge and the suite only read from it.
 
 ## What the suite does with it
 
 The suite attaches the fixture repository to the staging test user's agent
 repos (marker-named entry `alcove-suite-fixture`, with `ref:
-suite-fixtures`), waits for the Bridge's syncer to create the schedule, and
-then proves:
+staging-suite-fixture`), waits for the Bridge's syncer to create the schedule,
+and then proves:
 
 1. the schedule fires by itself, inside its slot plus slack, exactly once
    per slot, with the run completing on a real pod (the pod-hostname proof);
-2. across releases, every expected slot since the last check produced
-   exactly one run — none missed, none doubled — including a run that was
-   in progress while the Bridge pod was replaced.
+2. across releases, every expected slot inside the judged window — the last
+   hour, or since the last verified slot when that is more recent — produced
+   exactly one run, none missed, none doubled, including a run that was in
+   progress while the Bridge pod was replaced and finished with its result.
 
+The fixture fires every minute and each run sleeps 90 seconds, so a run is
+always in flight: every Bridge replacement crosses one, and the
+release-crossing check can require it (it fails when no run was in flight).
 The attachment is deliberate and permanent between runs: the schedule must
-live across releases for check 2 to have something to count. The suite
-prunes its own completed fixture runs once a newer run has verified them,
-so the install carries only a few minutes of fixture history at any time.
+live across releases for check 2 to have anything to count. The suite prunes
+its own finished fixture runs in bulk once they are verified or older than
+the judged window, so the install carries only a short while of fixture
+history at any time.
 
 The checks run only when the suite is given the fixture settings:
 
 ```
 ALCOVE_SUITE_FIXTURE_REPO_URL   repository the fixture branch lives in
-ALCOVE_SUITE_FIXTURE_REPO_REF   the fixture branch (default: suite-fixtures)
-ALCOVE_SUITE_FIXTURE_SLOT       slot length in seconds (default: 120)
+ALCOVE_SUITE_FIXTURE_REPO_REF   the fixture branch (default: staging-suite-fixture)
+ALCOVE_SUITE_FIXTURE_SLOT       slot length in seconds (default: 60)
 ALCOVE_SUITE_STATE_FILE         path for the schedule-survival state
+ALCOVE_SUITE_JUDGE_WINDOW       how far back slots are judged (default: 3600)
+ALCOVE_SUITE_DEPLOYED_AT        epoch the promoter deployed this version
+                                (optional; the release-crossing check's boundary)
 ```
 
 Without them the schedule checks are SKIPped (not failed), so releases keep
