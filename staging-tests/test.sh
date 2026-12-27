@@ -238,16 +238,25 @@ kill "$fake_pid" 2>/dev/null
 # old deploy when the whole window's history is this version's to answer
 # for, a fresh one for the release-crossing and deploy-floor cases.
 
+SCHED_ENV=(
+  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo"
+  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1
+  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1
+  FAKE_SCHEDULE_PHASE_MAX=1
+  ALCOVE_SUITE_MODE=decide
+)
+
 sdir="$(mktemp -d)"
 dep_now="$(( $(date -u +%s) ))"
 dep_old="$(( $(date -u +%s) - 3600 ))"
 
+# The early cases share SCHED_ENV (which pins the fake's firing phase to
+# the suite's slack — the count-final rule requires a fire to land inside
+# it); only what differs is spelled out.
 run_case "schedule: first run fires and records (decide)" 0 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
-  FAKE_SCHEDULE_MODE=once ALCOVE_SUITE_MODE=decide \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-a"
 assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
@@ -269,11 +278,8 @@ kill "$fake_pid" 2>/dev/null
 # check verifies the window's history and prunes what it verified in bulk.
 printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 40) / 4 * 4 ))" > "$sdir/state-b"
 run_case "schedule: survival verifies the window's history" 0 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
-  FAKE_SCHEDULE_MODE=every ALCOVE_SUITE_MODE=decide \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_old" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-b"
 assert_in  "survival: passes" "REPORT: PASS schedule-survives"
@@ -288,13 +294,10 @@ kill "$fake_pid" 2>/dev/null
 
 printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-c"
 run_case "schedule: a missed slot fails the release (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
+  "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=every \
   FAKE_SCHEDULE_HOLE_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
-  ALCOVE_SUITE_MODE=decide ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-c"
 assert_in "missed slot: reported" "REPORT: FAIL schedule-survives"
 assert_in "missed slot: wording" "no run (missed)"
@@ -302,13 +305,10 @@ kill "$fake_pid" 2>/dev/null
 
 printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-d"
 run_case "schedule: a doubled slot fails the release (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
+  "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=every \
   FAKE_DOUBLE_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
-  ALCOVE_SUITE_MODE=decide ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-d"
 assert_in "doubled slot: reported" "REPORT: FAIL schedule-survives"
 assert_in "doubled slot: wording" "want exactly 1 (doubled)"
@@ -316,24 +316,19 @@ kill "$fake_pid" 2>/dev/null
 
 printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-e"
 run_case "schedule: a run stuck across a release fails it (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
+  "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=every \
   FAKE_STUCK_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
-  ALCOVE_SUITE_MODE=decide ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-e"
 assert_in "stuck run: reported" "REPORT: FAIL schedule-survives"
 assert_in "stuck run: wording" "still running"
 kill "$fake_pid" 2>/dev/null
 
 run_case "schedule: no slot firing fails the release (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
-  FAKE_SCHEDULE_MODE=never ALCOVE_SUITE_MODE=decide \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 \
+  FAKE_SCHEDULE_MODE=never \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-f"
 assert_in "never fires: reported" "REPORT: FAIL schedule-fires"
@@ -341,11 +336,8 @@ assert_in "never fires: wording" "no slot fired"
 kill "$fake_pid" 2>/dev/null
 
 run_case "schedule: a doubled fresh slot fails the release (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
-  FAKE_SCHEDULE_MODE=double ALCOVE_SUITE_MODE=decide \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=double \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-g"
 assert_in "fresh doubled: reported" "REPORT: FAIL schedule-fires"
@@ -353,11 +345,9 @@ assert_in "fresh doubled: wording" "has 2 runs, want exactly 1"
 kill "$fake_pid" 2>/dev/null
 
 run_case "schedule: schedule not appearing fails the release (decide)" 1 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=3 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
-  FAKE_SCHEDULE_MODE=once FAKE_HIDE_SCHEDULE=1 ALCOVE_SUITE_MODE=decide \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=3 \
+  FAKE_SCHEDULE_MODE=once FAKE_HIDE_SCHEDULE=1 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-h"
 assert_in "no schedule: reported" "REPORT: FAIL schedule-fires"
@@ -365,10 +355,8 @@ assert_in "no schedule: wording" "fixture schedule did not appear"
 kill "$fake_pid" 2>/dev/null
 
 run_case "schedule: a firing failure decides nothing in report mode" 0 \
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8 \
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 ALCOVE_SUITE_SCHEDULE_SLACK=1 \
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 \
   FAKE_SCHEDULE_MODE=never ALCOVE_SUITE_MODE=report \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-i"
@@ -384,14 +372,6 @@ kill "$fake_pid" 2>/dev/null
 # (FAKE_FIXTURE_RUN_HOLD) and pages the session list at 100 like the real
 # one, so the suite's waiting and paging are exercised for real.
 
-SCHED_ENV=(
-  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo"
-  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8
-  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1
-  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1
-  FAKE_SCHEDULE_PHASE_MAX=1
-  ALCOVE_SUITE_MODE=decide
-)
 
 # bulk_total [EVENTS] -> how many sessions the suite deleted in bulk.
 bulk_total() {
