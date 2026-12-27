@@ -103,7 +103,6 @@ func NewProxy(cfg Config) *Proxy {
 			log.Printf("gate: failed to initialize MITM handler: %v", err)
 		} else {
 			p.MITMHandler = m
-			m.logLLMEntry = p.appendLogEntry
 			log.Printf("gate: MITM mode enabled for service domains")
 		}
 	}
@@ -182,17 +181,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Monitor mode: allow all traffic, log for observation
 	if p.config.EnforcementMode == "monitor" {
 		if isLLMHost(hostname) {
-			if p.MITMHandler != nil {
-				// MITM the LLM tunnel so the upstream response status
-				// reaches the proxy log; without a MITM handler the
-				// tunnel is an opaque passthrough and no upstream
-				// status can be seen.
-				log.Printf("gate: monitor: routing %s through MITM for upstream status logging", host)
-				p.MITMHandler.HandleCONNECT(w, r, host)
-			} else {
-				log.Printf("gate: monitor: routing %s to LLM tunnel", host)
-				p.tunnelToLLM(w, r, host)
-			}
+			log.Printf("gate: monitor: routing %s to LLM tunnel", host)
+			p.tunnelToLLM(w, r, host)
 		} else if isMITMDomain {
 			log.Printf("gate: monitor: routing %s through MITM", host)
 			p.MITMHandler.HandleCONNECT(w, r, host)
@@ -207,13 +197,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Enforcement mode: normal routing with scope checking
 	switch {
 	case isLLMHost(hostname):
-		if p.MITMHandler != nil {
-			log.Printf("gate: enforce: routing %s through MITM for upstream status logging", host)
-			p.MITMHandler.HandleCONNECT(w, r, host)
-		} else {
-			log.Printf("gate: enforce: routing %s to LLM tunnel", host)
-			p.tunnelToLLM(w, r, host)
-		}
+		log.Printf("gate: enforce: routing %s to LLM tunnel", host)
+		p.tunnelToLLM(w, r, host)
 	case isMITMDomain:
 		log.Printf("gate: enforce: routing %s through MITM", host)
 		p.MITMHandler.HandleCONNECT(w, r, host)
@@ -631,12 +616,6 @@ func (p *Proxy) logEntryUpstream(method, rawURL, service, operation, decision st
 		SessionID:          p.config.SessionID,
 	}
 
-	p.appendLogEntry(entry)
-}
-
-// appendLogEntry adds a pre-built entry to the proxy log buffer. It is the
-// hook the MITM handler uses to log proxied LLM requests.
-func (p *Proxy) appendLogEntry(entry internal.ProxyLogEntry) {
 	p.mu.Lock()
 	p.logBuf = append(p.logBuf, entry)
 	p.mu.Unlock()

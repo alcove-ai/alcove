@@ -40,14 +40,6 @@ import (
 
 const certCacheMaxSize = 256
 
-// mitmUpstreamDial connects to the real upstream over TLS. A package var so
-// tests can point it at a local fake upstream instead of the internet.
-var mitmUpstreamDial = func(targetHost, serverName string) (net.Conn, error) {
-	return tls.Dial("tcp", ensurePort(targetHost, "443"), &tls.Config{
-		ServerName: serverName,
-	})
-}
-
 // CertCache is an LRU cache for per-hostname leaf certificates.
 type CertCache struct {
 	mu      sync.Mutex
@@ -164,10 +156,6 @@ type MITMHandler struct {
 	config          *Config
 	domains         map[string]bool          // set of MITM-eligible hostnames (exact)
 	policyRuleHosts []internal.PolicyRule     // for wildcard host matching
-	// logLLMEntry, set by the owning Proxy, records a proxy log entry for
-	// a proxied LLM request. Nil in tests that never set it; never called
-	// for non-LLM hosts, so service-domain logging is unchanged.
-	logLLMEntry func(entry internal.ProxyLogEntry)
 }
 
 // NewMITMHandler parses the PEM-encoded CA cert+key and initializes the handler.
@@ -363,35 +351,9 @@ func (m *MITMHandler) HandleCONNECT(w http.ResponseWriter, r *http.Request, targ
 }
 
 func (m *MITMHandler) handleMITMRequest(clientConn net.Conn, req *http.Request, hostname, targetHost string) {
-	isLLM := isLLMHost(hostname)
-	// logLLM records a proxy log entry for a proxied LLM request, carrying
-	// the upstream response status when one was seen (0 otherwise, e.g. a
-	// Gate-side rejection, so upstream answers stay distinguishable).
-	logLLM := func(statusCode, upstreamStatusCode int, decision string) {
-		if !isLLM || m.logLLMEntry == nil {
-			return
-		}
-		m.logLLMEntry(internal.ProxyLogEntry{
-			Timestamp:          time.Now(),
-			Method:             req.Method,
-			URL:                req.URL.String(),
-			Service:            "llm",
-			Operation:          m.config.LLMProvider,
-			Decision:           decision,
-			StatusCode:         statusCode,
-			UpstreamStatusCode: upstreamStatusCode,
-			SessionID:          m.config.SessionID,
-		})
-	}
-
-	// Check scope. LLM hosts are exempt: a CONNECT tunnel to an LLM host
-	// was always allowed regardless of scope (the LLM path is gated by
-	// routing, not by the service scope), and MITM-ing the tunnel must not
-	// newly deny it.
+	// Check scope
 	var result AccessResult
-	if isLLM {
-		result = AccessResult{Allowed: true, Reason: "llm host"}
-	} else if len(m.config.PolicyRules) > 0 {
+	if len(m.config.PolicyRules) > 0 {
 		result = CheckPolicyRules(req.Method, req.URL.String(), m.config.PolicyRules)
 		log.Printf("gate: MITM %s: policy check result: allowed=%v reason=%q", hostname, result.Allowed, result.Reason)
 	} else {
@@ -412,7 +374,6 @@ func (m *MITMHandler) handleMITMRequest(clientConn net.Conn, req *http.Request, 
 			resp.Header.Set("Content-Type", "text/plain")
 			_ = resp.Write(clientConn)
 			log.Printf("gate: MITM denied %s %s: %s", req.Method, req.URL.String(), result.Reason)
-			logLLM(http.StatusForbidden, 0, "deny")
 			return
 		}
 	}
@@ -437,7 +398,9 @@ func (m *MITMHandler) handleMITMRequest(clientConn net.Conn, req *http.Request, 
 
 	// Forward to real upstream over TLS
 	log.Printf("gate: MITM %s: dialing upstream %s...", hostname, ensurePort(targetHost, "443"))
-	upstreamConn, err := mitmUpstreamDial(targetHost, hostname)
+	upstreamConn, err := tls.Dial("tcp", ensurePort(targetHost, "443"), &tls.Config{
+		ServerName: hostname,
+	})
 	if err != nil {
 		log.Printf("gate: MITM upstream dial FAILED for %s: %v", targetHost, err)
 		resp := &http.Response{
@@ -448,7 +411,6 @@ func (m *MITMHandler) handleMITMRequest(clientConn net.Conn, req *http.Request, 
 			Body:       io.NopCloser(strings.NewReader("Bad Gateway")),
 		}
 		_ = resp.Write(clientConn)
-		logLLM(http.StatusBadGateway, 0, "allow")
 		return
 	}
 	defer upstreamConn.Close()
@@ -475,7 +437,6 @@ func (m *MITMHandler) handleMITMRequest(clientConn net.Conn, req *http.Request, 
 	}
 	defer resp.Body.Close()
 	log.Printf("gate: MITM %s: upstream response: %d %s (content-length=%d)", hostname, resp.StatusCode, resp.Status, resp.ContentLength)
-	logLLM(resp.StatusCode, resp.StatusCode, "allow")
 
 	// Forward response to client
 	log.Printf("gate: MITM %s: forwarding response to client...", hostname)
