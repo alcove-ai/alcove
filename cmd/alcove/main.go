@@ -371,7 +371,7 @@ func dialAddresses(ctx context.Context, network, addr string) (net.Conn, error) 
 	}
 	var lastErr error
 	for _, ip := range ips {
-		conn, err := (&net.Dialer{Timeout: dialAddressTimeout}).DialContext(ctx, network, net.JoinHostPort(ip, port))
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ip, port))
 		if err == nil {
 			return conn, nil
 		}
