@@ -37,6 +37,13 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_STUCK_AT           epoch: that slot's run never finishes (stuck)
   FAKE_SCHEDULE_DELAY  seconds before the next slot boundary counts as the
                        fire time (default 1)
+  FAKE_SCHEDULE_PHASE_MAX  the most seconds after a slot boundary a run may
+                       land (default 60). A real scheduler never fires on
+                       the boundary: the Bridge ticks every 60 s from
+                       whenever it started, so a slot's run lands at a
+                       phase into the slot that moves with every restart.
+                       Capped at half the slot so a fired run always stays
+                       inside its slot.
   FAKE_HIDE_SCHEDULE   non-empty to keep the schedule out of /api/v1/schedules
   FAKE_SEEDED_SCHEDULE_SESSIONS  JSON list of fixture runs the schedule
                        supposedly created before this run (id, task_id,
@@ -54,6 +61,7 @@ endpoint: a JSON body with an ids list, terminal sessions only.
 import json
 import math
 import os
+import random
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -94,6 +102,16 @@ def make_fixture_run(started_at):
 
 def near(a, b, slot):
     return b != 0 and abs(a - b) < slot / 2
+
+
+def phase_for(boundary, slot):
+    """How far into its slot a boundary's run lands, in seconds. A real
+    scheduler never fires on the boundary: the Bridge ticks every 60 s from
+    whenever it started, so a slot's run lands up to a minute in, at a phase
+    that moves with every restart. Deterministic per boundary, so a history
+    the tests walk is stable across listings."""
+    cap = min(float(env("FAKE_SCHEDULE_PHASE_MAX", "60") or 60), slot / 2.0)
+    return random.Random(int(boundary)).uniform(0, cap)
 
 
 def materialize(sess):
@@ -147,7 +165,8 @@ def fixture_sessions(server):
       never   never fire
     FAKE_SCHEDULE_HOLE_AT / FAKE_DOUBLE_AT / FAKE_STUCK_AT take an epoch
     boundary and make that slot empty / doubled / never finishing.
-    Fires land on slot boundaries, like a real scheduler; the slot length
+    Fires land at a phase into the slot (see phase_for), like a real
+    scheduler whose 60 s tick started at a random point; the slot length
     comes from FAKE_FIXTURE_SLOT (the suite is told the same number).
     """
     mode = env("FAKE_SCHEDULE_MODE", "once")
@@ -168,12 +187,14 @@ def fixture_sessions(server):
         while b <= now:
             if not near(b, hole, slot):
                 count = 2 if near(b, double_at, slot) else 1
-                for j in range(count):
-                    key = "%d/%d" % (int(b), j)
-                    if key not in server.fixture_fired:
-                        sess = make_fixture_run(b)
-                        server.fixture_fired.add(key)
-                        server.fixture_sessions[sess["id"]] = sess
+                fire = b + phase_for(b, slot)
+                if fire <= now:
+                    for j in range(count):
+                        key = "%d/%d" % (int(b), j)
+                        if key not in server.fixture_fired:
+                            sess = make_fixture_run(fire)
+                            server.fixture_fired.add(key)
+                            server.fixture_sessions[sess["id"]] = sess
             b += slot
     elif server.fire_at is not None and now >= server.fire_at and \
             "once" not in server.fixture_fired:
@@ -296,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                 scheds = [{
                     "id": "55555555-5555-5555-5555-555555555555",
                     "name": FIXTURE_AGENT,
-                    "cron": "* * * * *",
+                    "cron": "*/5 * * * *",
                     "prompt": "",
                     "enabled": True,
                     "source": "yaml",
@@ -446,15 +467,15 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(body)
             self.server.repos = req.get("repos", [])
             # Attaching the fixture repository creates the schedule; its
-            # first slot fires at the next slot boundary (a real scheduler
-            # fires at boundaries, never mid-slot).
+            # first slot fires at the next slot boundary plus a phase (a
+            # real scheduler's tick lands mid-slot, never on the boundary).
             for repo in self.server.repos:
                 if repo.get("name") == "alcove-suite-fixture":
                     if not self.server.fixture_attached:
                         slot = int(env("FAKE_FIXTURE_SLOT", "60"))
                         delay = float(env("FAKE_SCHEDULE_DELAY", "1"))
                         boundary = math.ceil((time.time() + delay) / slot) * slot
-                        self.server.fire_at = float(boundary)
+                        self.server.fire_at = float(boundary) + phase_for(boundary, slot)
                         self.server.fixture_attached = True
                         self.server.attach_time = time.time()
                     break

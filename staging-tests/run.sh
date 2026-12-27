@@ -59,11 +59,6 @@ esac
 user="${ALCOVE_STAGING_TEST_USERNAME:-}"
 pass="${ALCOVE_STAGING_TEST_PASSWORD:-}"
 
-# This run's own start: the release-crossing check treats it as the first
-# contact with the newly deployed Bridge (the promoter runs the suite right
-# after the replacement finishes).
-t0="$(date -u +%s)"
-
 # Per-step deadlines, in seconds. Overridable so the tests can shrink them.
 login_timeout="${ALCOVE_SUITE_LOGIN_TIMEOUT:-30}"
 req_timeout="${ALCOVE_SUITE_REQUEST_TIMEOUT:-30}"
@@ -77,10 +72,15 @@ poll_interval="${ALCOVE_SUITE_POLL_INTERVAL:-5}"
 # window before the promoter learns to pass them.
 fixture_repo_url="${ALCOVE_SUITE_FIXTURE_REPO_URL:-}"
 fixture_repo_ref="${ALCOVE_SUITE_FIXTURE_REPO_REF:-staging-suite-fixture}"
-fixture_slot="${ALCOVE_SUITE_FIXTURE_SLOT:-60}"      # the fixture cron's slot, seconds
+fixture_slot="${ALCOVE_SUITE_FIXTURE_SLOT:-300}"     # the fixture cron's slot, seconds
+fixture_timeout="${ALCOVE_SUITE_FIXTURE_TIMEOUT:-480}" # the fixture run's own timeout, seconds
 schedule_sync_timeout="${ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT:-300}"
 schedule_fire_timeout="${ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT:-480}"
-schedule_slack="${ALCOVE_SUITE_SCHEDULE_SLACK:-30}"  # dispatch may land this late in a slot
+# Dispatch may land this late in a slot: the Bridge's scheduler ticks every
+# 60 s from whenever the Bridge started (a restart moves the phase), so a due
+# slot fires up to a tick late, and a replacement adds its own start-up gap.
+# One tick plus a restart, about 150 s.
+schedule_slack="${ALCOVE_SUITE_SCHEDULE_SLACK:-150}"
 schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-300}" # a run older than this must have finished
 # The survival walk judges only a bounded window that surely contains the
 # deploy: the newest fully closed slot back to one hour ago (or the last
@@ -89,10 +89,12 @@ schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-300}" # a run older than this 
 # are pruned in bulk. Keeps a quiet week from turning into a walk over
 # thousands of slots.
 judge_window="${ALCOVE_SUITE_JUDGE_WINDOW:-3600}"
-# When the promoter supplies it, the epoch this version was deployed; the
-# release-crossing check judges the run in flight at that instant. Without
-# it the check uses this run's own start: the first contact with the new
-# Bridge, which is moments after the replacement finished.
+# The epoch this version was deployed, supplied by the runner. The survival
+# check needs it: the release-crossing check judges the run in flight at that
+# instant, and the walk judges only slots from the one before it — a fix
+# released within the judged window must not answer for the slot it fixes.
+# Required: without it the survival check is SKIPped, so the runner change
+# that turns the checks on must pass it too.
 deployed_at="${ALCOVE_SUITE_DEPLOYED_AT:-}"
 state_file="${ALCOVE_SUITE_STATE_FILE:-}"
 # Fixed markers shared with the fixture agent definition. Never change one
@@ -649,12 +651,11 @@ work_total=$(( work_total + 1 ))
 report PASS sign-out "token discarded (the Bridge has no revocation endpoint; it expires on its own)"
 
 # 7. A schedule fires by itself, on time, once per slot. The fixture agent
-# (staging-tests/fixtures/) carries an every-2-minutes cron; the suite
-# attaches its repository, waits for the syncer to create the schedule, and
-# then proves a slot fires with no dispatch from anyone: exactly one run for
-# the slot, completing on a real pod. The attachment is permanent by design:
-# the schedule must live across releases for check 8 to have anything to
-# count.
+# (staging-tests/fixtures/) carries a */5 cron; the suite attaches its
+# repository, waits for the syncer to create the schedule, and then proves a
+# slot fires with no dispatch from anyone: exactly one run for the slot,
+# completing on a real pod. The attachment is permanent by design: the
+# schedule must live across releases for check 8 to have anything to count.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP schedule-fires "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -788,15 +789,18 @@ fi
 # slot that has fully closed (its boundary, its whole length and the
 # dispatch slack all in the past — a slot still open could still take a
 # second run, so judging it would read a count that is not final). Slots
-# older than the window are never judged: they are not this release's to
-# answer for, so one missed slot cannot block every later release including
-# its own fix. Their runs are pruned in bulk, not one request at a time.
-# The state is written even when the walk fails — through the last slot it
-# verified — so the failing slot is re-judged while it stays inside the
-# window and forgiven once it leaves it: a rerun of the same version never
-# waves a failure through. On a release crossing (the state carries a
-# different version) the run in flight across the Bridge replacement must
-# exist and must have finished with its result.
+# older than the window, and slots from before this version's own deploy,
+# are never judged: they are not this release's to answer for, so one
+# missed slot cannot block every later release including its own fix; the
+# deploy time (ALCOVE_SUITE_DEPLOYED_AT, required) draws that line. Their
+# runs are pruned in bulk, not one request at a time. The state is written
+# even when the walk fails — through the last slot it verified — so the
+# failing slot is re-judged while it stays inside the window and forgiven
+# once it leaves it: a rerun of the same version never waves a failure
+# through. On a release crossing (the state carries a different version)
+# the run in flight across the Bridge replacement must exist and must have
+# finished with its result; until it has, the state keeps the old version,
+# so a failed crossing fails the rerun too.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP schedule-survives "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -804,11 +808,20 @@ if [ -z "$fixture_repo_url" ]; then
 elif [ -z "$state_file" ]; then
   report SKIP schedule-survives "no state file configured (ALCOVE_SUITE_STATE_FILE unset); nothing recorded"
   work_skips=$(( work_skips + 1 ))
+elif [ -z "$deployed_at" ]; then
+  report SKIP schedule-survives "no deploy time recorded (ALCOVE_SUITE_DEPLOYED_AT unset); a version cannot be held to slots from before its own deploy"
+  work_skips=$(( work_skips + 1 ))
 else
   now="$(date -u +%s)"
   # The newest slot that can be judged: its whole length plus the dispatch
   # slack must be in the past.
   verify_floor=$(( (now - schedule_slack - fixture_slot) / fixture_slot * fixture_slot ))
+  # The earliest slot this version answers for: the one before its own deploy.
+  # Everything older was served by a previous version — a fix released inside
+  # the judged window must not be blocked by the very slot it fixes — so it is
+  # forgiven exactly like the pre-window slots, never judged and pruned.
+  deploy_floor=$(( deployed_at / fixture_slot * fixture_slot - fixture_slot ))
+  [ "$deploy_floor" -ge 0 ] || deploy_floor=0
   # The walk's lower bound: a bounded window that surely contains the
   # deploy. Slots before it are never judged; their runs are pruned in bulk.
   window_start=$(( now - judge_window ))
@@ -834,71 +847,79 @@ else
       note_work_result 1 schedule-survives
       work_exit ;;
     esac
-    if [ "$checked_until" -ge "$verify_floor" ]; then
-      write_state "$checked_until" "$ALCOVE_EXPECTED_VERSION" \
-        || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
-      report PASS schedule-survives "no completed slots since the last run (last verified slot $checked_until)"
-    else
-      if ! fixture_list 0; then
-        report FAIL schedule-survives "could not list fixture sessions"
+    if ! fixture_list 0; then
+      report FAIL schedule-survives "could not list fixture sessions"
+      note_work_result 1 schedule-survives
+      work_exit
+    fi
+    # What this run judges: the window, or the last verified slot when that
+    # is more recent — and never anything from before this version's own
+    # deploy. Everything older is forgiven, never re-judged.
+    judge_from="$checked_until"
+    [ "$judge_from" -ge "$window_start" ] || judge_from="$window_start"
+    [ "$judge_from" -ge "$deploy_floor" ] || judge_from="$deploy_floor"
+    crossed=""
+    crossed_note=""
+    if [ "$old_version" != "$ALCOVE_EXPECTED_VERSION" ]; then
+      crossed=" release crossed $old_version -> $ALCOVE_EXPECTED_VERSION;"
+      # A release crossing must show the run that was in flight across the
+      # replacement: the fixture sleeps well past half its slot (a run is
+      # always in flight), so exactly one recent run should have been live
+      # when the new Bridge took over. Only runs that started within one
+      # fixture timeout before the deploy can have been in flight across it,
+      # so the search never fetches the whole window's history one by one.
+      d_at="$deployed_at"
+      crossed_id=""
+      crossed_start=""
+      for i in "${!fs_ids[@]}"; do
+        [ "${fs_starts[$i]}" -le "$d_at" ] || continue
+        [ "${fs_starts[$i]}" -ge "$(( d_at - fixture_timeout ))" ] || continue
+        if [ "${fs_statuss[$i]}" = "running" ]; then
+          crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
+        fi
+        request GET "/api/v1/sessions/${fs_ids[$i]}" || continue
+        [ "$code" = "200" ] || continue
+        fin="$(printf '%s' "$body" | grep -o '"finished_at":"[^"]*"' | head -1 | cut -d'"' -f4)"
+        [ -n "$fin" ] || continue
+        fts="${fin%Z}"; fts="${fts%.*}"; fts="${fts/T/ }"
+        fe="$(date -u -d "$fts" +%s)" || continue
+        if [ "$fe" -gt "$d_at" ]; then
+          crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
+        fi
+      done
+      if [ -z "$crossed_id" ]; then
+        fixture_prune "$window_start"
+        # Keep the old version in the state until the crossing has passed:
+        # with the new version recorded, a rerun would see old equal to new
+        # and skip the crossing check, waving the failure through.
+        write_state "$checked_until" "$old_version" || true
+        report FAIL schedule-survives "no fixture run was in flight across the replacement (deploy at $(date -u -d "@$d_at" +%Y-%m-%dT%H:%M:%SZ));$crossed $pruned pre-window run(s) pruned in bulk"
         note_work_result 1 schedule-survives
         work_exit
       fi
-      # What this run judges: the window, or the last verified slot when
-      # that is more recent. Everything older is forgiven, never re-judged.
-      if [ "$checked_until" -ge "$window_start" ]; then
-        judge_from="$checked_until"
-      else
-        judge_from="$window_start"
+      # The crossed run must still finish, with its result: it was
+      # dispatched by the old Bridge and has to complete on the new one.
+      if ! fixture_wait_run "$crossed_id" "$schedule_fire_timeout" || \
+         ! fixture_verify_run "$crossed_id"; then
+        fixture_prune "$window_start"
+        # Same as above: the crossing has not passed, so the state keeps the
+        # old version and the rerun judges the crossing again.
+        write_state "$checked_until" "$old_version" || true
+        report FAIL schedule-survives "the run in flight across the replacement ($crossed_id, slot $crossed_start) did not finish with its result: see above;$crossed $pruned pre-window run(s) pruned in bulk"
+        note_work_result 1 schedule-survives
+        work_exit
       fi
-      crossed=""
-      crossed_note=""
-      if [ "$old_version" != "$ALCOVE_EXPECTED_VERSION" ]; then
-        crossed=" release crossed $old_version -> $ALCOVE_EXPECTED_VERSION;"
-        # A release crossing must show the run that was in flight across the
-        # replacement: the fixture sleeps well past half its slot (a run is
-        # always in flight), so exactly one recent run should have been live
-        # when the new Bridge took over. Without the promoter-supplied deploy
-        # time the boundary is this run's own start — the first contact with
-        # the new Bridge, moments after the replacement finished.
-        d_at="$t0"
-        case "${deployed_at:-}" in ''|*[!0-9]*) ;; *) d_at="$deployed_at" ;; esac
-        crossed_id=""
-        crossed_start=""
-        for i in "${!fs_ids[@]}"; do
-          [ "${fs_starts[$i]}" -le "$d_at" ] || continue
-          if [ "${fs_statuss[$i]}" = "running" ]; then
-            crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
-          fi
-          request GET "/api/v1/sessions/${fs_ids[$i]}" || continue
-          [ "$code" = "200" ] || continue
-          fin="$(printf '%s' "$body" | grep -o '"finished_at":"[^"]*"' | head -1 | cut -d'"' -f4)"
-          [ -n "$fin" ] || continue
-          fts="${fin%Z}"; fts="${fts%.*}"; fts="${fts/T/ }"
-          fe="$(date -u -d "$fts" +%s)" || continue
-          if [ "$fe" -gt "$d_at" ]; then
-            crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
-          fi
-        done
-        if [ -z "$crossed_id" ]; then
-          fixture_prune "$window_start"
-          write_state "$window_start" "$ALCOVE_EXPECTED_VERSION" || true
-          report FAIL schedule-survives "no fixture run was in flight across the replacement (deploy at $(date -u -d "@$d_at" +%Y-%m-%dT%H:%M:%SZ));$crossed $pruned pre-window run(s) pruned in bulk"
-          note_work_result 1 schedule-survives
-          work_exit
-        fi
-        # The crossed run must still finish, with its result: it was
-        # dispatched by the old Bridge and has to complete on the new one.
-        if ! fixture_wait_run "$crossed_id" "$schedule_fire_timeout" || \
-           ! fixture_verify_run "$crossed_id"; then
-          fixture_prune "$window_start"
-          write_state "$window_start" "$ALCOVE_EXPECTED_VERSION" || true
-          report FAIL schedule-survives "the run in flight across the replacement ($crossed_id, slot $crossed_start) did not finish with its result: see above;$crossed $pruned pre-window run(s) pruned in bulk"
-          note_work_result 1 schedule-survives
-          work_exit
-        fi
-        crossed_note=" run $crossed_id was in flight across the replacement and finished with its result;"
-      fi
+      crossed_note=" run $crossed_id was in flight across the replacement and finished with its result;"
+    fi
+    if [ "$judge_from" -ge "$verify_floor" ]; then
+      # Nothing this version answers for has fully closed yet (the deploy is
+      # recent, or the last run already verified everything): the forgiven
+      # slots are pruned and the state advances past them.
+      fixture_prune "$(( judge_from + fixture_slot ))"
+      write_state "$judge_from" "$ALCOVE_EXPECTED_VERSION" \
+        || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
+      report PASS schedule-survives "no slots to judge yet for this version (forgiven through slot $judge_from;$crossed$crossed_note)"
+    else
       fail_detail=""
       pending=0
       slots_verified=0

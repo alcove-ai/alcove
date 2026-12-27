@@ -51,29 +51,38 @@ and then proves:
 1. the schedule fires by itself, inside its slot plus slack, exactly once
    per slot, with the run completing on a real pod (the pod-hostname proof);
 2. across releases, every expected slot inside the judged window — the last
-   hour, or since the last verified slot when that is more recent — produced
-   exactly one run, none missed, none doubled, including a run that was in
-   progress while the Bridge pod was replaced and finished with its result.
+   hour, or since the last verified slot when that is more recent, and never
+   anything from before this version's own deploy — produced exactly one
+   run, none missed, none doubled, including a run that was in progress
+   while the Bridge pod was replaced and finished with its result.
 
-The fixture fires every minute and each run sleeps 90 seconds, so a run is
-always in flight: every Bridge replacement crosses one, and the
-release-crossing check can require it (it fails when no run was in flight).
-The attachment is deliberate and permanent between runs: the schedule must
-live across releases for check 2 to have anything to count. The suite prunes
-its own finished fixture runs in bulk once they are verified or older than
-the judged window, so the install carries only a short while of fixture
-history at any time.
+The fixture fires every five minutes and each run sleeps 270 seconds (most
+of its slot), so a run is always in flight: every Bridge replacement crosses
+one, and the release-crossing check can require it (it fails when no run was
+in flight). One minute cannot work with the Bridge's scheduler: it ticks
+every 60 s from whenever the Bridge started, so a run lands up to a tick
+into its slot and any restart moves the phase — a one-minute slot would fail
+the on-time check about half the time. The suite's slack (default 150 s)
+covers one tick plus a restart. The attachment is deliberate and permanent
+between runs: the schedule must live across releases for check 2 to have
+anything to count. The suite prunes its own finished fixture runs in bulk
+once they are verified or older than the judged window, so the install
+carries only a short while of fixture history at any time.
 
 The checks run only when the suite is given the fixture settings:
 
 ```
 ALCOVE_SUITE_FIXTURE_REPO_URL   repository the fixture branch lives in
 ALCOVE_SUITE_FIXTURE_REPO_REF   the fixture branch (default: staging-suite-fixture)
-ALCOVE_SUITE_FIXTURE_SLOT       slot length in seconds (default: 60)
+ALCOVE_SUITE_FIXTURE_SLOT       slot length in seconds (default: 300)
+ALCOVE_SUITE_FIXTURE_TIMEOUT    the fixture run's timeout (default: 480)
 ALCOVE_SUITE_STATE_FILE         path for the schedule-survival state
 ALCOVE_SUITE_JUDGE_WINDOW       how far back slots are judged (default: 3600)
-ALCOVE_SUITE_DEPLOYED_AT        epoch the promoter deployed this version
-                                (optional; the release-crossing check's boundary)
+ALCOVE_SUITE_DEPLOYED_AT        epoch the runner deployed this version
+                                (required: the walk judges only slots from
+                                the one before this deploy onward, and the
+                                release-crossing check uses it as its
+                                boundary; without it check 2 is SKIPped)
 ```
 
 Without them the schedule checks are SKIPped (not failed), so releases keep
