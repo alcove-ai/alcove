@@ -20,7 +20,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/spf13/cobra"
 )
 
 func TestSchedulesList(t *testing.T) {
