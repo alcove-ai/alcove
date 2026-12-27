@@ -16,6 +16,7 @@ package gate
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -551,5 +553,220 @@ func TestDecodePEMFromBase64(t *testing.T) {
 
 	if string(decoded) != string(certPEM) {
 		t.Error("decoded PEM does not match original")
+	}
+}
+
+// --------------------------------------------------------------------
+// LLM CONNECT tunnels: upstream status in the proxy log
+// --------------------------------------------------------------------
+
+// requestFullyRead reports whether the buffered bytes hold a complete
+// HTTP/1.1 request: header terminator plus Content-Length bytes of body.
+func requestFullyRead(b []byte) bool {
+	i := bytes.Index(b, []byte("\r\n\r\n"))
+	if i < 0 {
+		return false
+	}
+	cl := 0
+	for _, line := range strings.Split(string(b[:i]), "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+			cl, _ = strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+		}
+	}
+	return len(b)-i-4 >= cl
+}
+
+// fakeUpstreamConn returns a net.Conn whose other end is served by a
+// goroutine speaking HTTP/1.1: it drains the proxied request, then writes
+// the given response status and body. Used as the MITM upstream dial
+// result so tests never reach the internet.
+func fakeUpstreamConn(t *testing.T, status int, body string) net.Conn {
+	t.Helper()
+	client, server := net.Pipe()
+	go func() {
+		defer server.Close()
+		acc := make([]byte, 0, 8192)
+		buf := make([]byte, 4096)
+		for {
+			n, err := server.Read(buf)
+			if n > 0 {
+				acc = append(acc, buf[:n]...)
+				if requestFullyRead(acc) {
+					break
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+		resp := fmt.Sprintf("HTTP/1.1 %d %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			status, http.StatusText(status), len(body), body)
+		_, _ = server.Write([]byte(resp))
+	}()
+	return client
+}
+
+// doLLMConnect sends a CONNECT for an LLM host and returns the TLS
+// connection to the MITM'd tunnel.
+func doLLMConnect(t *testing.T, ts *httptest.Server, certPEM []byte) *tls.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("connecting to gate: %v", err)
+	}
+	fmt.Fprintf(conn, "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("reading CONNECT response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from CONNECT, got %d", resp.StatusCode)
+	}
+
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(certPEM)
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName: "api.anthropic.com",
+		RootCAs:    caPool,
+		NextProtos: []string{"http/1.1"},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("TLS handshake with MITM: %v", err)
+	}
+	return tlsConn
+}
+
+// TestMITM_LLMConnectLogsUpstreamStatus tests that a CONNECT-tunneled LLM
+// request carries the upstream response status in the proxy log, not a
+// hard-coded 200 for the tunnel. It also covers the scope exemption: an
+// empty scope must not deny an LLM host the old tunnel always allowed.
+func TestMITM_LLMConnectLogsUpstreamStatus(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+
+	cfg := Config{
+		SessionID:    "test-session",
+		Scope:        internal.Scope{Services: map[string]internal.ServiceScope{}},
+		Credentials:  map[string]string{},
+		ToolConfigs:  map[string]ToolConfig{},
+		SessionToken: "session-tok",
+		LLMToken:     "llm-secret-key",
+		LLMProvider:  "anthropic",
+		LLMTokenType: "api_key",
+		CACertPEM:    certPEM,
+		CAKeyPEM:     keyPEM,
+	}
+	p := NewProxy(cfg)
+	ts := httptest.NewServer(p.Handler())
+	t.Cleanup(func() { ts.Close(); p.Stop() })
+
+	origDial := mitmUpstreamDial
+	mitmUpstreamDial = func(targetHost, serverName string) (net.Conn, error) {
+		return fakeUpstreamConn(t, http.StatusTooManyRequests, `{"error":{"type":"rate_limit_error"}}`), nil
+	}
+	t.Cleanup(func() { mitmUpstreamDial = origDial })
+
+	tlsConn := doLLMConnect(t, ts, certPEM)
+	defer tlsConn.Close()
+
+	req, _ := http.NewRequest("POST", "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"m","messages":[]}`))
+	req.Header.Set("x-api-key", "session-tok")
+	if err := req.Write(tlsConn); err != nil {
+		t.Fatalf("writing request through MITM: %v", err)
+	}
+	mitmResp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		t.Fatalf("reading MITM response: %v", err)
+	}
+	defer mitmResp.Body.Close()
+	if mitmResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 through the tunnel, got %d", mitmResp.StatusCode)
+	}
+
+	entries := p.FlushLogs()
+	var entry *internal.ProxyLogEntry
+	for i := range entries {
+		if entries[i].Service == "llm" {
+			entry = &entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf("expected an llm proxy log entry; got: %+v", entries)
+	}
+	if entry.Decision != "allow" {
+		t.Errorf("expected decision allow, got %q", entry.Decision)
+	}
+	if entry.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("expected logged status 429, got %d", entry.StatusCode)
+	}
+	if entry.UpstreamStatusCode != http.StatusTooManyRequests {
+		t.Errorf("expected upstream status 429, got %d", entry.UpstreamStatusCode)
+	}
+	if entry.Method != "POST" {
+		t.Errorf("expected method POST, got %q", entry.Method)
+	}
+}
+
+// TestMITM_LLMConnectUpstreamUnreachableKeepsOwnStatus tests that when the
+// upstream dial fails inside a CONNECT tunnel, the entry carries Gate's own
+// 502 and no upstream status.
+func TestMITM_LLMConnectUpstreamUnreachableKeepsOwnStatus(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+
+	cfg := Config{
+		SessionID:    "test-session",
+		Scope:        internal.Scope{Services: map[string]internal.ServiceScope{}},
+		Credentials:  map[string]string{},
+		ToolConfigs:  map[string]ToolConfig{},
+		SessionToken: "session-tok",
+		LLMToken:     "llm-secret-key",
+		LLMProvider:  "anthropic",
+		LLMTokenType: "api_key",
+		CACertPEM:    certPEM,
+		CAKeyPEM:     keyPEM,
+	}
+	p := NewProxy(cfg)
+	ts := httptest.NewServer(p.Handler())
+	t.Cleanup(func() { ts.Close(); p.Stop() })
+
+	origDial := mitmUpstreamDial
+	mitmUpstreamDial = func(targetHost, serverName string) (net.Conn, error) {
+		return nil, fmt.Errorf("simulated upstream dial failure")
+	}
+	t.Cleanup(func() { mitmUpstreamDial = origDial })
+
+	tlsConn := doLLMConnect(t, ts, certPEM)
+	defer tlsConn.Close()
+
+	req, _ := http.NewRequest("POST", "https://api.anthropic.com/v1/messages", strings.NewReader(`{}`))
+	if err := req.Write(tlsConn); err != nil {
+		t.Fatalf("writing request through MITM: %v", err)
+	}
+	mitmResp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+	if err != nil {
+		t.Fatalf("reading MITM response: %v", err)
+	}
+	defer mitmResp.Body.Close()
+	if mitmResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 through the tunnel, got %d", mitmResp.StatusCode)
+	}
+
+	entries := p.FlushLogs()
+	var entry *internal.ProxyLogEntry
+	for i := range entries {
+		if entries[i].Service == "llm" {
+			entry = &entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		t.Fatalf("expected an llm proxy log entry; got: %+v", entries)
+	}
+	if entry.StatusCode != http.StatusBadGateway {
+		t.Errorf("expected logged status 502, got %d", entry.StatusCode)
+	}
+	if entry.UpstreamStatusCode != 0 {
+		t.Errorf("expected no upstream status when the dial failed, got %d", entry.UpstreamStatusCode)
 	}
 }

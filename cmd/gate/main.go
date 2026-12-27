@@ -28,6 +28,7 @@
 //	GATE_LLM_TOKEN         — bearer token or API key (falls back to GATE_LLM_API_KEY)
 //	GATE_LLM_PROVIDER      — "anthropic" or "google-vertex"
 //	GATE_LLM_TOKEN_TYPE    — "api_key" or "bearer" (default: "api_key")
+//	GATE_LLM_BASE_URL      — override for the Anthropic upstream base URL (empty = https://api.anthropic.com)
 //	GATE_TOKEN_REFRESH_URL — Bridge endpoint for token refresh
 //	GATE_TOKEN_REFRESH_SECRET — session-scoped secret for refresh auth
 //	GATE_VERTEX_REGION     — Vertex AI region (default: "us-east5")
@@ -158,6 +159,7 @@ func loadConfig() (gate.Config, error) {
 	if llmTokenType == "" {
 		llmTokenType = "api_key"
 	}
+	llmBaseURL := os.Getenv("GATE_LLM_BASE_URL")
 	tokenRefreshURL := os.Getenv("GATE_TOKEN_REFRESH_URL")
 	tokenRefreshSecret := os.Getenv("GATE_TOKEN_REFRESH_SECRET")
 	llmProvider := os.Getenv("GATE_LLM_PROVIDER")
@@ -248,6 +250,7 @@ func loadConfig() (gate.Config, error) {
 		LLMToken:           llmToken,
 		LLMProvider:        llmProvider,
 		LLMTokenType:       llmTokenType,
+		LLMBaseURL:         llmBaseURL,
 		TokenRefreshURL:    tokenRefreshURL,
 		TokenRefreshSecret: tokenRefreshSecret,
 		VertexRegion:       vertexRegion,

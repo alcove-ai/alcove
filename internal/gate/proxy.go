@@ -69,6 +69,7 @@ type Config struct {
 	LLMTokenType       string                  // "api_key", "bearer", or "oauth_token"
 	TokenRefreshURL    string                  // Bridge endpoint for token refresh
 	TokenRefreshSecret string                  // session-scoped secret for refresh auth
+	LLMBaseURL         string                  // override for the Anthropic upstream (empty = https://api.anthropic.com)
 	VertexRegion       string // Vertex AI region (e.g., "us-east5")
 	VertexProject      string // Vertex AI project ID
 	LedgerURL          string
@@ -102,6 +103,7 @@ func NewProxy(cfg Config) *Proxy {
 			log.Printf("gate: failed to initialize MITM handler: %v", err)
 		} else {
 			p.MITMHandler = m
+			m.logLLMEntry = p.appendLogEntry
 			log.Printf("gate: MITM mode enabled for service domains")
 		}
 	}
@@ -180,8 +182,17 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Monitor mode: allow all traffic, log for observation
 	if p.config.EnforcementMode == "monitor" {
 		if isLLMHost(hostname) {
-			log.Printf("gate: monitor: routing %s to LLM tunnel", host)
-			p.tunnelToLLM(w, r, host)
+			if p.MITMHandler != nil {
+				// MITM the LLM tunnel so the upstream response status
+				// reaches the proxy log; without a MITM handler the
+				// tunnel is an opaque passthrough and no upstream
+				// status can be seen.
+				log.Printf("gate: monitor: routing %s through MITM for upstream status logging", host)
+				p.MITMHandler.HandleCONNECT(w, r, host)
+			} else {
+				log.Printf("gate: monitor: routing %s to LLM tunnel", host)
+				p.tunnelToLLM(w, r, host)
+			}
 		} else if isMITMDomain {
 			log.Printf("gate: monitor: routing %s through MITM", host)
 			p.MITMHandler.HandleCONNECT(w, r, host)
@@ -196,8 +207,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Enforcement mode: normal routing with scope checking
 	switch {
 	case isLLMHost(hostname):
-		log.Printf("gate: enforce: routing %s to LLM tunnel", host)
-		p.tunnelToLLM(w, r, host)
+		if p.MITMHandler != nil {
+			log.Printf("gate: enforce: routing %s through MITM for upstream status logging", host)
+			p.MITMHandler.HandleCONNECT(w, r, host)
+		} else {
+			log.Printf("gate: enforce: routing %s to LLM tunnel", host)
+			p.tunnelToLLM(w, r, host)
+		}
 	case isMITMDomain:
 		log.Printf("gate: enforce: routing %s through MITM", host)
 		p.MITMHandler.HandleCONNECT(w, r, host)
@@ -262,10 +278,15 @@ func (p *Proxy) handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 // handleLLMRequest handles LLM API calls that arrive as direct HTTP requests
 // (when ANTHROPIC_BASE_URL=http://localhost:8443).
 func (p *Proxy) handleLLMRequest(w http.ResponseWriter, r *http.Request) {
+	upstreamStatus := 0
 	var targetURL string
 	switch p.config.LLMProvider {
 	case "anthropic", "claude-oauth":
-		targetURL = "https://api.anthropic.com" + r.URL.Path
+		baseURL := p.config.LLMBaseURL
+		if baseURL == "" {
+			baseURL = "https://api.anthropic.com"
+		}
+		targetURL = baseURL + r.URL.Path
 		if r.URL.RawQuery != "" {
 			targetURL += "?" + r.URL.RawQuery
 		}
@@ -395,6 +416,7 @@ func (p *Proxy) handleLLMRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		upstreamStatus = resp.StatusCode
 		if resp.StatusCode == http.StatusUnauthorized {
 			log.Println("gate: LLM returned 401, attempting token refresh")
 			if err := p.refreshToken(); err != nil {
@@ -404,12 +426,18 @@ func (p *Proxy) handleLLMRequest(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 
-	proxy.ServeHTTP(w, r)
-	p.logEntry(r.Method, r.URL.Path, "llm", p.config.LLMProvider, "allow", http.StatusOK)
+	rec := &statusRecorder{ResponseWriter: w}
+	proxy.ServeHTTP(rec, r)
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	p.logEntryUpstream(r.Method, r.URL.Path, "llm", p.config.LLMProvider, "allow", status, upstreamStatus)
 }
 
 // handleLLMForward forwards an LLM request that came through the proxy (absolute URL).
 func (p *Proxy) handleLLMForward(w http.ResponseWriter, r *http.Request) {
+	upstreamStatus := 0
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			req.URL = r.URL
@@ -436,8 +464,17 @@ func (p *Proxy) handleLLMForward(w http.ResponseWriter, r *http.Request) {
 			}
 		},
 	}
-	proxy.ServeHTTP(w, r)
-	p.logEntry(r.Method, r.URL.String(), "llm", p.config.LLMProvider, "allow", http.StatusOK)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		upstreamStatus = resp.StatusCode
+		return nil
+	}
+	rec := &statusRecorder{ResponseWriter: w}
+	proxy.ServeHTTP(rec, r)
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	p.logEntryUpstream(r.Method, r.URL.String(), "llm", p.config.LLMProvider, "allow", status, upstreamStatus)
 }
 
 
@@ -576,20 +613,52 @@ func (p *Proxy) injectServiceCredential(req *http.Request, service string) {
 
 // logEntry records a proxy log entry.
 func (p *Proxy) logEntry(method, rawURL, service, operation, decision string, statusCode int) {
+	p.logEntryUpstream(method, rawURL, service, operation, decision, statusCode, 0)
+}
+
+// logEntryUpstream records a proxy log entry that also carries the upstream
+// response status, when Gate saw one (0 when it did not).
+func (p *Proxy) logEntryUpstream(method, rawURL, service, operation, decision string, statusCode, upstreamStatusCode int) {
 	entry := internal.ProxyLogEntry{
-		Timestamp:  time.Now(),
-		Method:     method,
-		URL:        rawURL,
-		Service:    service,
-		Operation:  operation,
-		Decision:   decision,
-		StatusCode: statusCode,
-		SessionID:  p.config.SessionID,
+		Timestamp:          time.Now(),
+		Method:             method,
+		URL:                rawURL,
+		Service:            service,
+		Operation:          operation,
+		Decision:           decision,
+		StatusCode:         statusCode,
+		UpstreamStatusCode: upstreamStatusCode,
+		SessionID:          p.config.SessionID,
 	}
 
+	p.appendLogEntry(entry)
+}
+
+// appendLogEntry adds a pre-built entry to the proxy log buffer. It is the
+// hook the MITM handler uses to log proxied LLM requests.
+func (p *Proxy) appendLogEntry(entry internal.ProxyLogEntry) {
 	p.mu.Lock()
 	p.logBuf = append(p.logBuf, entry)
 	p.mu.Unlock()
+}
+
+// statusRecorder records the status code Gate wrote to the client, so the
+// proxy log carries what the client actually saw. Flush passes through so
+// streamed (SSE/chunked) upstream answers keep flushing chunk by chunk.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // FlushLogs returns and clears the accumulated proxy log entries.

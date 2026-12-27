@@ -114,7 +114,12 @@ type ProxyLogEntry struct {
 	Operation  string    `json:"operation,omitempty"`
 	Decision   string    `json:"decision"` // allow, deny
 	StatusCode int       `json:"status_code,omitempty"`
-	SessionID  string    `json:"session_id"`
+	// UpstreamStatusCode carries the response status the upstream service
+	// returned, when Gate saw it. Empty for requests Gate rejected or
+	// failed to forward itself, so upstream answers stay distinguishable
+	// from Gate's own statuses in the proxy log.
+	UpstreamStatusCode int    `json:"upstream_status_code,omitempty"`
+	SessionID          string `json:"session_id"`
 }
 
 // ExecutableSpec defines a pre-compiled executable agent to run instead of Claude Code.

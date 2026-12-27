@@ -1451,3 +1451,201 @@ func TestCONNECT_MonitorMode_MITMsServiceHost(t *testing.T) {
 	}
 	tlsConn.Close()
 }
+
+// --------------------------------------------------------------------
+// Proxy log upstream status (issue: LLM quota errors showed as 200)
+// --------------------------------------------------------------------
+
+// newLLMTestProxy creates a Gate proxy whose Anthropic upstream points at
+// the given fake upstream server, so proxied LLM requests and their proxy
+// log entries can be exercised end to end.
+func newLLMTestProxy(t *testing.T, upstream *httptest.Server) (*Proxy, *httptest.Server) {
+	t.Helper()
+	cfg := Config{
+		SessionID:    "test-session",
+		Scope:        internal.Scope{Services: map[string]internal.ServiceScope{}},
+		Credentials:  map[string]string{},
+		ToolConfigs:  map[string]ToolConfig{},
+		SessionToken: "session-tok",
+		LLMToken:     "llm-secret-key",
+		LLMProvider:  "anthropic",
+		LLMTokenType: "api_key",
+		LLMBaseURL:   upstream.URL,
+	}
+	p := NewProxy(cfg)
+	ts := httptest.NewServer(p.Handler())
+	t.Cleanup(func() { ts.Close(); p.Stop() })
+	return p, ts
+}
+
+// findLLMEntry returns the proxy log entry for service "llm".
+func findLLMEntry(t *testing.T, p *Proxy) internal.ProxyLogEntry {
+	t.Helper()
+	entries := p.FlushLogs()
+	for _, e := range entries {
+		if e.Service == "llm" {
+			return e
+		}
+	}
+	t.Fatalf("expected an llm proxy log entry; got: %+v", entries)
+	return internal.ProxyLogEntry{}
+}
+
+// TestProxyLog_LLMUpstreamSuccess tests that a proxied LLM request whose
+// upstream answers 200 logs status 200 with the upstream status set.
+func TestProxyLog_LLMUpstreamSuccess(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"content":[]}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	p, ts := newLLMTestProxy(t, upstream)
+	code, _ := doRequest(t, "POST", ts.URL+"/v1/messages", `{"model":"m","messages":[]}`)
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 from proxied LLM call, got %d", code)
+	}
+
+	entry := findLLMEntry(t, p)
+	if entry.Decision != "allow" {
+		t.Errorf("expected decision allow, got %q", entry.Decision)
+	}
+	if entry.StatusCode != http.StatusOK {
+		t.Errorf("expected logged status 200, got %d", entry.StatusCode)
+	}
+	if entry.UpstreamStatusCode != http.StatusOK {
+		t.Errorf("expected upstream status 200, got %d", entry.UpstreamStatusCode)
+	}
+}
+
+// TestProxyLog_LLMUpstreamErrorStatusIsNot200 tests that an upstream 429
+// (the quota case from the issue) reaches the proxy log as 429, not the
+// hard-coded 200 the proxy operation used to log.
+func TestProxyLog_LLMUpstreamErrorStatusIsNot200(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	p, ts := newLLMTestProxy(t, upstream)
+	code, _ := doRequest(t, "POST", ts.URL+"/v1/messages", `{"model":"m","messages":[]}`)
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from proxied LLM call, got %d", code)
+	}
+
+	entry := findLLMEntry(t, p)
+	if entry.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("expected logged status 429, got %d", entry.StatusCode)
+	}
+	if entry.UpstreamStatusCode != http.StatusTooManyRequests {
+		t.Errorf("expected upstream status 429, got %d", entry.UpstreamStatusCode)
+	}
+}
+
+// TestProxyLog_LLMStreamedUpstreamCarriesStatus tests that a streamed
+// (SSE-style, flushed chunk by chunk) upstream answer still logs the
+// upstream status.
+func TestProxyLog_LLMStreamedUpstreamCarriesStatus(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusTooManyRequests)
+		flusher := w.(http.Flusher)
+		for i := 0; i < 3; i++ {
+			_, _ = w.Write([]byte("data: {\"chunk\":true}\n\n"))
+			flusher.Flush()
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	p, ts := newLLMTestProxy(t, upstream)
+	code, _ := doRequest(t, "POST", ts.URL+"/v1/messages", `{"model":"m","stream":true,"messages":[]}`)
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from streamed LLM call, got %d", code)
+	}
+
+	entry := findLLMEntry(t, p)
+	if entry.StatusCode != http.StatusTooManyRequests || entry.UpstreamStatusCode != http.StatusTooManyRequests {
+		t.Errorf("expected streamed 429 to log as 429 (status=%d upstream=%d)",
+			entry.StatusCode, entry.UpstreamStatusCode)
+	}
+}
+
+// TestProxyLog_LLMUpstreamUnreachableKeepsOwnStatus tests that when the
+// upstream cannot be reached at all, the entry carries Gate's own 502 and
+// no upstream status, so proxy-side failures stay distinguishable from
+// upstream answers.
+func TestProxyLog_LLMUpstreamUnreachableKeepsOwnStatus(t *testing.T) {
+	// An upstream server that is closed before the request goes out.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := upstream.URL
+	upstream.Close()
+
+	cfg := Config{
+		SessionID:    "test-session",
+		Scope:        internal.Scope{Services: map[string]internal.ServiceScope{}},
+		Credentials:  map[string]string{},
+		ToolConfigs:  map[string]ToolConfig{},
+		SessionToken: "session-tok",
+		LLMToken:     "llm-secret-key",
+		LLMProvider:  "anthropic",
+		LLMTokenType: "api_key",
+		LLMBaseURL:   url,
+	}
+	p := NewProxy(cfg)
+	ts := httptest.NewServer(p.Handler())
+	t.Cleanup(func() { ts.Close(); p.Stop() })
+
+	code, _ := doRequest(t, "POST", ts.URL+"/v1/messages", `{"model":"m","messages":[]}`)
+	if code != http.StatusBadGateway {
+		t.Fatalf("expected 502 from unreachable upstream, got %d", code)
+	}
+
+	entry := findLLMEntry(t, p)
+	if entry.StatusCode != http.StatusBadGateway {
+		t.Errorf("expected logged status 502, got %d", entry.StatusCode)
+	}
+	if entry.UpstreamStatusCode != 0 {
+		t.Errorf("expected no upstream status on a Gate-side failure, got %d", entry.UpstreamStatusCode)
+	}
+}
+
+// TestProxyLog_DeniedRequestHasNoUpstreamStatus tests that a request Gate
+// rejects itself keeps its own status and carries no upstream status.
+func TestProxyLog_DeniedRequestHasNoUpstreamStatus(t *testing.T) {
+	scope := internal.Scope{Services: map[string]internal.ServiceScope{}}
+	p, ts := newTestProxy(t, scope, map[string]string{})
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	defer conn.Close()
+
+	fmt.Fprintf(conn, "CONNECT unknown.example.com:443 HTTP/1.1\r\nHost: unknown.example.com:443\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatalf("reading response: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unknown host CONNECT, got %d", resp.StatusCode)
+	}
+
+	entries := p.FlushLogs()
+	found := false
+	for _, e := range entries {
+		if e.Decision == "deny" {
+			found = true
+			if e.StatusCode != http.StatusForbidden {
+				t.Errorf("expected deny entry status 403, got %d", e.StatusCode)
+			}
+			if e.UpstreamStatusCode != 0 {
+				t.Errorf("expected no upstream status on a deny entry, got %d", e.UpstreamStatusCode)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("expected a deny entry; got: %+v", entries)
+	}
+}
