@@ -62,11 +62,12 @@ type userOwnedOverview struct {
 		StartedAt string `json:"started_at"`
 	} `json:"sessions"`
 	Schedules []struct {
-		ID      string `json:"id"`
-		Name    string `json:"name"`
-		Cron    string `json:"cron"`
-		Team    string `json:"team"`
-		Enabled *bool  `json:"enabled"`
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Cron         string `json:"cron"`
+		Team         string `json:"team"`
+		TeamPersonal bool   `json:"team_personal"`
+		Enabled      *bool  `json:"enabled"`
 	} `json:"schedules"`
 	Tokens []struct {
 		ID        string `json:"id"`
@@ -178,6 +179,27 @@ func runUsersCreate(cmd *cobra.Command, args []string) error {
 		tokenName = username
 	}
 
+	// Open the destinations before anything goes live: if a path is bad or
+	// the file already exists, the command must fail before the account or
+	// the token exists, not after.
+	passwordFile, err := openSecretFile(passwordOut)
+	if err != nil {
+		return fmt.Errorf("opening --password-out destination: %w", err)
+	}
+	if passwordFile != nil {
+		defer passwordFile.Close()
+	}
+	var tokenFile *os.File
+	if tokenOut != "" {
+		tokenFile, err = openSecretFile(tokenOut)
+		if err != nil {
+			return fmt.Errorf("opening --token-out destination: %w", err)
+		}
+		if tokenFile != nil {
+			defer tokenFile.Close()
+		}
+	}
+
 	password, err := generateSecret(24)
 	if err != nil {
 		return fmt.Errorf("generating password: %w", err)
@@ -199,7 +221,11 @@ func runUsersCreate(cmd *cobra.Command, args []string) error {
 		return formatAPIError("creating user", resp.StatusCode, body)
 	}
 
-	if err := writeSecret(passwordOut, password); err != nil {
+	if passwordFile != nil {
+		if err := writeSecretFile(passwordFile, password); err != nil {
+			return fmt.Errorf("writing password: %w", err)
+		}
+	} else if err := writeSecret(passwordOut, password); err != nil {
 		return fmt.Errorf("writing password: %w", err)
 	}
 
@@ -211,7 +237,11 @@ func runUsersCreate(cmd *cobra.Command, args []string) error {
 			// The user exists; only the token failed. Report both clearly.
 			return fmt.Errorf("user %s created, but minting its API token failed: %w", username, err)
 		}
-		if err := writeSecret(tokenOut, token); err != nil {
+		if tokenFile != nil {
+			if err := writeSecretFile(tokenFile, token); err != nil {
+				return fmt.Errorf("user %s created, but writing its API token failed: %w", username, err)
+			}
+		} else if err := writeSecret(tokenOut, token); err != nil {
 			return fmt.Errorf("user %s created, but writing its API token failed: %w", username, err)
 		}
 		summary["token_written_to"] = secretDestination(tokenOut)
@@ -258,9 +288,12 @@ func newUsersDeleteCmd() *cobra.Command {
 		Use:   "delete <username>",
 		Short: "Delete a user, showing what they own first",
 		Long: "Delete a user. The command first fetches and shows what the " +
-			"user owns (sessions, schedules of their teams, API tokens, team " +
-			"memberships), refuses your own account and the last admin, and " +
-			"only deletes with --confirm.",
+			"user owns (sessions, schedules of their personal team and of " +
+			"their shared teams, API tokens, team memberships), refuses your " +
+			"own account and the last admin, and only deletes with --confirm. " +
+			"Deleting removes the memberships and the personal team with its " +
+			"schedules; shared teams and their schedules stay, and so does " +
+			"the session history.",
 		Args: cobra.ExactArgs(1),
 		RunE: runUsersDelete,
 	}
@@ -360,6 +393,15 @@ func runUsersResetPassword(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--password-out is required: the generated password must go somewhere, and it is never printed")
 	}
 
+	// Open the destination before the new password goes live.
+	passwordFile, err := openSecretFile(passwordOut)
+	if err != nil {
+		return fmt.Errorf("opening --password-out destination: %w", err)
+	}
+	if passwordFile != nil {
+		defer passwordFile.Close()
+	}
+
 	password, err := generateSecret(24)
 	if err != nil {
 		return fmt.Errorf("generating password: %w", err)
@@ -377,7 +419,11 @@ func runUsersResetPassword(cmd *cobra.Command, args []string) error {
 		return formatAPIError("resetting password", resp.StatusCode, body)
 	}
 
-	if err := writeSecret(passwordOut, password); err != nil {
+	if passwordFile != nil {
+		if err := writeSecretFile(passwordFile, password); err != nil {
+			return fmt.Errorf("writing password: %w", err)
+		}
+	} else if err := writeSecret(passwordOut, password); err != nil {
 		return fmt.Errorf("writing password: %w", err)
 	}
 
@@ -452,22 +498,41 @@ func secretDestination(path string) string {
 	return path
 }
 
-// writeSecret writes a generated secret to its destination without ever
-// printing it. "-" means stdout, allowed only when stdout is a pipe: a
-// terminal would mean printing the secret to a person.
-func writeSecret(path, secret string) error {
+// openSecretFile opens the destination for a generated secret before the API
+// call that makes the secret live, so a bad path cannot orphan a live
+// password or token. The file is created 0600 and only if it does not exist
+// yet (O_EXCL): on an existing file the 0600 would silently not apply. "-"
+// (stdout) opens nothing and returns a nil file.
+func openSecretFile(path string) (*os.File, error) {
 	if path == "-" {
 		if term.IsTerminal(int(os.Stdout.Fd())) {
-			return fmt.Errorf("refusing to write a secret to a terminal; pass a file path for --password-out/--token-out")
+			return nil, fmt.Errorf("refusing to write a secret to a terminal; pass a file path for --password-out/--token-out")
 		}
-		_, err := fmt.Fprintln(os.Stdout, secret)
-		return err
+		return nil, nil
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+// writeSecret writes a generated secret to its destination without ever
+// printing it. "-" means stdout, allowed only when stdout is a pipe: a
+// terminal would mean printing the secret to a person. A path is created
+// 0600 and only if it does not exist yet (O_EXCL).
+func writeSecret(path, secret string) error {
+	f, err := openSecretFile(path)
 	if err != nil {
 		return err
 	}
+	if f == nil {
+		_, err := fmt.Fprintln(os.Stdout, secret)
+		return err
+	}
 	defer f.Close()
+	return writeSecretFile(f, secret)
+}
+
+// writeSecretFile writes a generated secret to an already-opened destination
+// file without ever printing it.
+func writeSecretFile(f *os.File, secret string) error {
 	if _, err := fmt.Fprintln(f, secret); err != nil {
 		return err
 	}
@@ -516,7 +581,10 @@ func fetchUsers(cmd *cobra.Command) ([]userInfoEntry, error) {
 	return result.Users, nil
 }
 
-// fetchOverview returns what a user owns, for the delete guard.
+// fetchOverview returns what a user owns, for the delete guard. A bridge
+// that cannot report it (501) is an error, not an empty overview: without
+// the overview the command does not know what the user owns, and the delete
+// stops rather than claiming they own nothing.
 func fetchOverview(cmd *cobra.Command, username string) (*userOwnedOverview, error) {
 	resp, err := apiRequestRaw(cmd, http.MethodGet, fmt.Sprintf("/api/v1/users/%s/overview", username), nil, "")
 	if err != nil {
@@ -525,7 +593,7 @@ func fetchOverview(cmd *cobra.Command, username string) (*userOwnedOverview, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotImplemented {
-		return &userOwnedOverview{Username: username}, nil
+		return nil, fmt.Errorf("this bridge cannot report what %q owns (user overview not supported); refusing to delete without that knowledge", username)
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
@@ -551,10 +619,22 @@ func printOverview(w io.Writer, o *userOwnedOverview) {
 		}
 		fmt.Fprintf(w, "    %s (team %s, started %s)\n", s.ID, s.TeamID, s.StartedAt)
 	}
-	fmt.Fprintf(w, "  schedules of their teams: %d\n", len(o.Schedules))
-	for i, s := range o.Schedules {
+	personalSchedules, sharedSchedules := 0, 0
+	for _, s := range o.Schedules {
+		if s.TeamPersonal {
+			personalSchedules++
+		} else {
+			sharedSchedules++
+		}
+	}
+	fmt.Fprintf(w, "  schedules of their personal team (deleted with the user): %d\n", personalSchedules)
+	i := 0
+	for _, s := range o.Schedules {
+		if !s.TeamPersonal {
+			continue
+		}
 		if i >= 5 {
-			fmt.Fprintf(w, "    ... and %d more\n", len(o.Schedules)-5)
+			fmt.Fprintf(w, "    ... and %d more\n", personalSchedules-5)
 			break
 		}
 		enabled := "unknown"
@@ -562,6 +642,24 @@ func printOverview(w io.Writer, o *userOwnedOverview) {
 			enabled = map[bool]string{true: "enabled", false: "disabled"}[*s.Enabled]
 		}
 		fmt.Fprintf(w, "    %s (%s, cron %s, %s)\n", s.Name, s.Team, s.Cron, enabled)
+		i++
+	}
+	fmt.Fprintf(w, "  schedules of shared teams (kept; only the membership goes): %d\n", sharedSchedules)
+	i = 0
+	for _, s := range o.Schedules {
+		if s.TeamPersonal {
+			continue
+		}
+		if i >= 5 {
+			fmt.Fprintf(w, "    ... and %d more\n", sharedSchedules-5)
+			break
+		}
+		enabled := "unknown"
+		if s.Enabled != nil {
+			enabled = map[bool]string{true: "enabled", false: "disabled"}[*s.Enabled]
+		}
+		fmt.Fprintf(w, "    %s (%s, cron %s, %s)\n", s.Name, s.Team, s.Cron, enabled)
+		i++
 	}
 	fmt.Fprintf(w, "  API tokens: %d\n", len(o.Tokens))
 	for _, t := range o.Tokens {

@@ -88,14 +88,16 @@ func (s *UserOverviewStore) UserOwned(ctx context.Context, username string) (*au
 		return nil, fmt.Errorf("iterating sessions: %w", err)
 	}
 
-	// Schedules of the user's teams.
+	// Schedules of the user's teams. The personal team's schedules are
+	// marked: they go away with the user, while shared teams' schedules
+	// stay with those teams.
 	rows, err = s.db.Query(ctx, `
-		SELECT s.id, s.name, s.cron, s.team_id, t.name, s.enabled
+		SELECT s.id, s.name, s.cron, s.team_id, t.name, t.is_personal, s.enabled
 		FROM schedules s
 		JOIN team_members tm ON s.team_id = tm.team_id
 		JOIN teams t ON t.id = s.team_id
 		WHERE tm.username = $1
-		ORDER BY t.name ASC, s.name ASC
+		ORDER BY t.is_personal DESC, t.name ASC, s.name ASC
 	`, username)
 	if err != nil {
 		return nil, fmt.Errorf("querying schedules for %s: %w", username, err)
@@ -103,7 +105,7 @@ func (s *UserOverviewStore) UserOwned(ctx context.Context, username string) (*au
 	defer rows.Close()
 	for rows.Next() {
 		var sched auth.OwnedSchedule
-		if err := rows.Scan(&sched.ID, &sched.Name, &sched.Cron, &sched.TeamID, &sched.Team, &sched.Enabled); err != nil {
+		if err := rows.Scan(&sched.ID, &sched.Name, &sched.Cron, &sched.TeamID, &sched.Team, &sched.TeamPersonal, &sched.Enabled); err != nil {
 			return nil, fmt.Errorf("scanning schedule: %w", err)
 		}
 		overview.Schedules = append(overview.Schedules, sched)

@@ -31,11 +31,12 @@ import (
 // fakeBridge is a tiny Bridge stand-in for users command tests. It records
 // requests and answers with canned responses.
 type fakeBridge struct {
-	mu       chan struct{}
-	server   *httptest.Server
-	requests []string
-	bodies   map[string]string
-	meUser   string
+	mu                  chan struct{}
+	server              *httptest.Server
+	requests            []string
+	bodies              map[string]string
+	meUser              string
+	overviewUnsupported bool
 }
 
 func newFakeBridge(t *testing.T, meUser string) *fakeBridge {
@@ -63,6 +64,11 @@ func newFakeBridge(t *testing.T, meUser string) *fakeBridge {
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprint(w, `{"id":"tok-1","username":"bob","name":"bob","token":"apat_fake_token"}`)
 		case strings.HasSuffix(r.URL.Path, "/overview"):
+			if f.overviewUnsupported {
+				w.WriteHeader(http.StatusNotImplemented)
+				fmt.Fprint(w, `{"error":"user overview not supported by this auth backend"}`)
+				return
+			}
 			fmt.Fprint(w, `{"username":"bob","sessions":[{"id":"s1","team_id":"t1","started_at":"2026-01-02T00:00:00Z"}],"schedules":[],"tokens":[],"teams":[{"id":"t1","name":"team-one","is_personal":false}]}`)
 		case strings.HasSuffix(r.URL.Path, "/password"):
 			fmt.Fprint(w, `{"updated":true}`)
@@ -282,5 +288,117 @@ func TestUsersList(t *testing.T) {
 	}
 	if !f.seen("GET /api/v1/users") {
 		t.Error("list must call GET /api/v1/users")
+	}
+}
+
+func TestWriteSecretRefusesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret")
+	if err := writeSecret(path, "first"); err != nil {
+		t.Fatal(err)
+	}
+	// The 0600 mode only applies at creation, so an existing file is
+	// refused instead of silently reused.
+	if err := writeSecret(path, "second"); err == nil {
+		t.Error("writing to an existing secret file must fail")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "first" {
+		t.Errorf("existing file must be untouched, got %q", string(data))
+	}
+}
+
+func TestUsersCreateFailsBeforeRequestOnBadSecretDestination(t *testing.T) {
+	f := newFakeBridge(t, "admin-a")
+
+	// A path that cannot be opened (missing directory).
+	cmd := newUsersCreateCmd()
+	if err := cmd.Flags().Set("password-out", filepath.Join(t.TempDir(), "no-such-dir", "pw")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWithFakeBridge(t, f, cmd, "bob"); err == nil {
+		t.Fatal("create with a bad --password-out path must fail")
+	}
+	if f.seen("POST /api/v1/users") {
+		t.Error("the user must not be created when the destination cannot be opened")
+	}
+
+	// An existing file: the 0600 would not apply, so it is refused too.
+	existing := filepath.Join(t.TempDir(), "pw")
+	if err := os.WriteFile(existing, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd = newUsersCreateCmd()
+	if err := cmd.Flags().Set("password-out", existing); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWithFakeBridge(t, f, cmd, "bob"); err == nil {
+		t.Fatal("create onto an existing --password-out file must fail")
+	}
+	if f.seen("POST /api/v1/users") {
+		t.Error("the user must not be created when the destination file already exists")
+	}
+}
+
+func TestUsersResetPasswordFailsBeforeRequestOnBadDestination(t *testing.T) {
+	f := newFakeBridge(t, "admin-a")
+	cmd := newUsersResetPasswordCmd()
+	if err := cmd.Flags().Set("password-out", filepath.Join(t.TempDir(), "no-such-dir", "pw")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWithFakeBridge(t, f, cmd, "bob"); err == nil {
+		t.Fatal("reset-password with a bad --password-out path must fail")
+	}
+	if f.seen("/password") {
+		t.Error("the password must not be reset when the destination cannot be opened")
+	}
+}
+
+func TestUsersDeleteRefusesWhenOverviewUnsupported(t *testing.T) {
+	f := newFakeBridge(t, "admin-a")
+	f.overviewUnsupported = true
+	cmd := newUsersDeleteCmd()
+	if err := cmd.Flags().Set("confirm", "true"); err != nil {
+		t.Fatal(err)
+	}
+	err := runWithFakeBridge(t, f, cmd, "bob")
+	if err == nil {
+		t.Fatal("delete must fail when the bridge cannot report the overview")
+	}
+	if !strings.Contains(err.Error(), "refusing to delete") {
+		t.Errorf("error must say the delete is refused, got %q", err.Error())
+	}
+	if f.seen("DELETE /api/v1/users/bob") {
+		t.Error("a 501 overview must stop the delete")
+	}
+}
+
+func TestPrintOverviewSeparatesPersonalAndSharedSchedules(t *testing.T) {
+	enabled := true
+	o := &userOwnedOverview{
+		Username: "bob",
+		Schedules: []struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Cron         string `json:"cron"`
+			Team         string `json:"team"`
+			TeamPersonal bool   `json:"team_personal"`
+			Enabled      *bool  `json:"enabled"`
+		}{
+			{Name: "personal-cron", Team: "bob's workspace", TeamPersonal: true, Enabled: &enabled},
+			{Name: "shared-cron", Team: "team-one", Enabled: &enabled},
+		},
+	}
+	var buf strings.Builder
+	printOverview(&buf, o)
+	out := buf.String()
+	if !strings.Contains(out, "schedules of their personal team (deleted with the user): 1") {
+		t.Errorf("personal schedule count missing:\n%s", out)
+	}
+	if !strings.Contains(out, "schedules of shared teams (kept; only the membership goes): 1") {
+		t.Errorf("shared schedule count missing:\n%s", out)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -228,15 +230,78 @@ func (s *PgStore) CreateUser(ctx context.Context, username, password string, isA
 	return nil
 }
 
-// DeleteUser removes a user by username.
+// DeleteUser removes a user by username, together with everything that would
+// otherwise be left dangling: all team memberships and the personal team with
+// its schedules, credentials, agents, workflows, security profiles, and team
+// tools. Sessions and workflow runs the user submitted are history and stay
+// (detached from the deleted personal team); personal API tokens cascade.
+// All of it happens in one transaction: either the user is fully gone or not
+// at all.
 func (s *PgStore) DeleteUser(ctx context.Context, username string) error {
-	tag, err := s.db.Exec(ctx,
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// The personal team must be found before the memberships go: it is
+	// identified by the membership row.
+	var personalTeamID string
+	err = tx.QueryRow(ctx, `
+		SELECT t.id
+		FROM teams t
+		JOIN team_members tm ON tm.team_id = t.id
+		WHERE tm.username = $1 AND t.is_personal
+		LIMIT 1`, username).Scan(&personalTeamID)
+	hasPersonalTeam := true
+	if errors.Is(err, pgx.ErrNoRows) {
+		hasPersonalTeam = false
+	} else if err != nil {
+		return fmt.Errorf("finding personal team: %w", err)
+	}
+
+	// Remove the memberships (shared teams keep their other members).
+	if _, err := tx.Exec(ctx,
+		"DELETE FROM team_members WHERE username = $1", username); err != nil {
+		return fmt.Errorf("removing team memberships: %w", err)
+	}
+
+	if hasPersonalTeam {
+		teamID := personalTeamID
+		// Everything owned by the personal team goes with it. The resource
+		// tables have plain foreign keys to teams, so each is deleted
+		// explicitly; team_members, team_settings, and catalog toggles
+		// cascade; sessions and workflow_runs detach (ON DELETE SET NULL).
+		for _, table := range []string{
+			"schedules",
+			"provider_credentials",
+			"security_profiles",
+			"agent_definitions",
+			"workflows",
+			"mcp_tools",
+		} {
+			if _, err := tx.Exec(ctx,
+				"DELETE FROM "+table+" WHERE team_id = $1", teamID); err != nil {
+				return fmt.Errorf("removing %s of the personal team: %w", table, err)
+			}
+		}
+		if _, err := tx.Exec(ctx,
+			"DELETE FROM teams WHERE id = $1", teamID); err != nil {
+			return fmt.Errorf("deleting personal team: %w", err)
+		}
+	}
+
+	tag, err := tx.Exec(ctx,
 		"DELETE FROM auth_users WHERE username = $1", username)
 	if err != nil {
 		return fmt.Errorf("deleting user: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("user not found: %s", username)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing transaction: %w", err)
 	}
 	return nil
 }

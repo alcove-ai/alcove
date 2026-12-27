@@ -38,6 +38,9 @@ type OwnedSchedule struct {
 	Cron   string `json:"cron"`
 	TeamID string `json:"team_id"`
 	Team   string `json:"team"`
+	// TeamPersonal says the schedule hangs on the user's personal team, so
+	// deleting the user deletes it. Schedules of shared teams stay.
+	TeamPersonal bool `json:"team_personal"`
 	// Enabled is nil when unknown (the query cannot read the column).
 	Enabled *bool `json:"enabled,omitempty"`
 }
