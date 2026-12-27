@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -1135,4 +1138,64 @@ server: http://localhost:8080
 			t.Errorf("teamSuffix() = %q, expected empty string", got)
 		}
 	})
+}
+
+// TestDialMovesToTheNextAddressWhenOneBlackholes reproduces the live incident
+// of 2026-12-27: the Bridge host resolved to two router addresses and the
+// first was a TCP blackhole, so the CLI's dial sat on it until the whole 30 s
+// client timeout expired and the request never left the pod. The dial must
+// give up on a silent address within dialAddressTimeout and connect to the
+// next one. Without the per-address bound the first dial hangs far past the
+// test's budget and the test times out.
+func TestDialMovesToTheNextAddressWhenOneBlackholes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	goodHost, goodPort, _ := net.SplitHostPort(ln.Addr().String())
+
+	// 192.0.2.0/24 is TEST-NET-1 (RFC 5737): nothing routes there, so a TCP
+	// connect cannot complete and only a dial timeout ends the attempt.
+	oldLookup, oldTimeout := lookupHost, dialAddressTimeout
+	lookupHost = func(context.Context, string) ([]string, error) {
+		return []string{"192.0.2.1", goodHost}, nil
+	}
+	dialAddressTimeout = 300 * time.Millisecond
+	defer func() { lookupHost, dialAddressTimeout = oldLookup, oldTimeout }()
+
+	start := time.Now()
+	conn, err := dialAddresses(context.Background(), "tcp", "bridge.example.com:"+goodPort)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dialAddresses() failed: %v", err)
+	}
+	defer conn.Close()
+
+	if elapsed > 5*time.Second {
+		t.Fatalf("dial took %v; the blackholed address consumed the budget instead of timing out", elapsed)
+	}
+	select {
+	case c := <-accepted:
+		c.Close()
+	default:
+		t.Fatal("no connection arrived at the working address")
+	}
+}
+
+// TestDialAddressTimeoutIsBounded guards the default itself: an unbounded (or
+// removed) per-address timeout is what let one dead router IP eat the whole
+// request budget, so the default must stay far below the 30 s client timeout.
+func TestDialAddressTimeoutIsBounded(t *testing.T) {
+	if dialAddressTimeout <= 0 || dialAddressTimeout >= 30*time.Second {
+		t.Fatalf("dialAddressTimeout = %v; it must be positive and below the 30 s client timeout", dialAddressTimeout)
+	}
 }

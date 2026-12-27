@@ -18,6 +18,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -341,9 +342,55 @@ func shouldUseProxy(targetURL string, noProxy []string) bool {
 	return true
 }
 
+// dialAddressTimeout bounds one TCP connect attempt. The Bridge host can
+// resolve to more than one router address, and any one of them can be a TCP
+// blackhole while the rest answer (seen live 2026-12-27: the CLI hung for
+// its whole 30 s request budget on a dead router IP while curl, which
+// connects to addresses in parallel, kept working). The default dialer tries
+// addresses serially with no per-address limit, so one blackhole ate the
+// entire client timeout and the request never left the pod. Bounded, the
+// dial gives up on the dead address and moves to the next one.
+var dialAddressTimeout = 10 * time.Second
+
+// lookupHost is swapped out by tests that need to control the address list.
+var lookupHost = func(ctx context.Context, host string) ([]string, error) {
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// dialAddresses resolves the host and connects to the first address that
+// answers, each attempt bounded by dialAddressTimeout. It is the transport's
+// DialContext so every API request gets the bounded, fail-over dial.
+func dialAddresses(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := lookupHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := (&net.Dialer{Timeout: dialAddressTimeout}).DialContext(ctx, network, net.JoinHostPort(ip, port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if lastErr == nil {
+		return nil, fmt.Errorf("no addresses to dial for %s", addr)
+	}
+	return nil, lastErr
+}
+
 // newHTTPTransport creates an HTTP transport with proxy configuration.
 func newHTTPTransport(proxyConfig *ProxyConfig) *http.Transport {
-	transport := &http.Transport{}
+	transport := &http.Transport{
+		DialContext: dialAddresses,
+	}
 
 	if proxyConfig != nil && proxyConfig.ProxyURL != "" {
 		// Create proxy function that respects NO_PROXY
