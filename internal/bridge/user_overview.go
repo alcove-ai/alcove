@@ -67,7 +67,7 @@ func (s *UserOverviewStore) UserOwned(ctx context.Context, username string) (*au
 
 	// Sessions submitted by the user.
 	rows, err = s.db.Query(ctx, `
-		SELECT id, team_id, started_at, finished_at, exit_code, COALESCE(outcome, '')
+		SELECT id, COALESCE(team_id, ''), started_at, finished_at, exit_code, COALESCE(outcome, '')
 		FROM sessions
 		WHERE submitter = $1
 		ORDER BY started_at DESC

@@ -17,6 +17,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,8 +27,9 @@ import (
 
 // fakeUserManager is an in-memory UserManager for handler tests.
 type fakeUserManager struct {
-	users   map[string]bool // username -> is admin
-	deleted []string
+	users     map[string]bool // username -> is admin
+	deleted   []string
+	deleteErr error // returned by DeleteUser when set
 }
 
 func newFakeUserManager(users map[string]bool) *fakeUserManager {
@@ -43,6 +45,9 @@ func (f *fakeUserManager) CreateUser(_ context.Context, username, _ string, isAd
 }
 
 func (f *fakeUserManager) DeleteUser(_ context.Context, username string) error {
+	if f.deleteErr != nil {
+		return f.deleteErr
+	}
 	if _, ok := f.users[username]; !ok {
 		return errFakeMissing
 	}
@@ -178,6 +183,25 @@ func TestUserAPIDeleteGuards(t *testing.T) {
 	rec = doUserRequest(t, api2, http.MethodDelete, "/api/v1/users/admin-a", "", true, "admin-b")
 	if rec.Code != http.StatusConflict {
 		t.Errorf("delete last admin: want 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUserAPIDeleteRefusesRunningRun(t *testing.T) {
+	mgr := newFakeUserManager(map[string]bool{"admin-a": true, "alice": false})
+	mgr.deleteErr = fmt.Errorf("%w: session sess-42 is still running", ErrRunningRun)
+	api := NewUserAPIWithStores(mgr, fakeOverview{}, &fakeTokens{})
+
+	rec := doUserRequest(t, api, http.MethodDelete, "/api/v1/users/alice", "", true, "admin-a")
+	if rec.Code != http.StatusConflict {
+		t.Errorf("delete with running run: want 409, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "sess-42") {
+		t.Errorf("refusal does not name the run: %s", rec.Body.String())
+	}
+
+	// The user must still be there: the refusal did not delete anything.
+	if _, ok := mgr.users["alice"]; !ok {
+		t.Error("user was deleted despite the running-run refusal")
 	}
 }
 

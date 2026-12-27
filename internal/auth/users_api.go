@@ -16,6 +16,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -311,6 +312,12 @@ func (a *UserAPI) HandleUserByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := a.mgr.DeleteUser(r.Context(), username); err != nil {
+			if errors.Is(err, ErrRunningRun) {
+				// The error names the session or workflow run that is
+				// still going on the user's personal team.
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
 			return
 		}

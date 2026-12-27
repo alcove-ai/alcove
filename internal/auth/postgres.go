@@ -230,6 +230,11 @@ func (s *PgStore) CreateUser(ctx context.Context, username, password string, isA
 	return nil
 }
 
+// ErrRunningRun is returned by DeleteUser when the user's personal team
+// still has a running session or workflow run; the run is named in the
+// error text.
+var ErrRunningRun = errors.New("a run is still in progress")
+
 // DeleteUser removes a user by username, together with everything that would
 // otherwise be left dangling: all team memberships and the personal team with
 // its schedules, credentials, agents, workflows, security profiles, and team
@@ -237,6 +242,9 @@ func (s *PgStore) CreateUser(ctx context.Context, username, password string, isA
 // (detached from the deleted personal team); personal API tokens cascade.
 // All of it happens in one transaction: either the user is fully gone or not
 // at all.
+//
+// Deleting is refused while the personal team has a running session or
+// workflow run: a run in flight must not lose its team mid-flight.
 func (s *PgStore) DeleteUser(ctx context.Context, username string) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -258,6 +266,32 @@ func (s *PgStore) DeleteUser(ctx context.Context, username string) error {
 		hasPersonalTeam = false
 	} else if err != nil {
 		return fmt.Errorf("finding personal team: %w", err)
+	}
+
+	if hasPersonalTeam {
+		// Refuse while a run of the personal team is still going, and
+		// name it so the admin knows what to wait for or stop.
+		var runningID string
+		err := tx.QueryRow(ctx, `
+			SELECT id FROM sessions
+			WHERE team_id = $1 AND outcome = 'running'
+			LIMIT 1`, personalTeamID).Scan(&runningID)
+		if err == nil {
+			return fmt.Errorf("%w: session %s is still running; wait for it to finish or stop it before deleting %s", ErrRunningRun, runningID, username)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("checking running sessions: %w", err)
+		}
+		err = tx.QueryRow(ctx, `
+			SELECT id FROM workflow_runs
+			WHERE team_id = $1 AND status = 'running'
+			LIMIT 1`, personalTeamID).Scan(&runningID)
+		if err == nil {
+			return fmt.Errorf("%w: workflow run %s is still running; wait for it to finish or stop it before deleting %s", ErrRunningRun, runningID, username)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("checking running workflow runs: %w", err)
+		}
 	}
 
 	// Remove the memberships (shared teams keep their other members).

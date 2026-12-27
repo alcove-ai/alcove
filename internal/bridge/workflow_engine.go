@@ -1344,7 +1344,7 @@ func (we *WorkflowEngine) RecoverWorkflows(ctx context.Context) error {
 
 	// Query for running workflow runs
 	rows, err := we.db.Query(ctx, `
-		SELECT id, workflow_id, trigger_type, trigger_ref, current_step, step_outputs, team_id
+		SELECT id, workflow_id, trigger_type, trigger_ref, current_step, step_outputs, COALESCE(team_id, '')
 		FROM workflow_runs
 		WHERE status = 'running'
 	`)
