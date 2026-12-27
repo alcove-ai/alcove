@@ -1183,10 +1183,12 @@ func TestDialMovesToTheNextAddressWhenOneBlackholes(t *testing.T) {
 	if elapsed > 5*time.Second {
 		t.Fatalf("dial took %v; the blackholed address consumed the budget instead of timing out", elapsed)
 	}
+	// The dial returns as soon as the kernel completes the handshake, which
+	// can be before Accept picks the connection up, so wait for it.
 	select {
 	case c := <-accepted:
 		c.Close()
-	default:
+	case <-time.After(5 * time.Second):
 		t.Fatal("no connection arrived at the working address")
 	}
 }
