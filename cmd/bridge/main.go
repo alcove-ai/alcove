@@ -282,7 +282,15 @@ func main() {
 
 	// User management API (only available with backends that support it).
 	if mgr, ok := store.(auth.UserManager); ok {
-		userAPI := auth.NewUserAPI(mgr)
+		var overviewStore auth.UserOverviewStore
+		if _, ok := store.(*auth.PgStore); ok {
+			overviewStore = bridge.NewUserOverviewStore(dbpool)
+		}
+		var tokenStore auth.UserTokenStore
+		if ts, ok := store.(auth.UserTokenStore); ok {
+			tokenStore = ts
+		}
+		userAPI := auth.NewUserAPIWithStores(mgr, overviewStore, tokenStore)
 		mux.HandleFunc("/api/v1/users", userAPI.HandleUsers)
 		mux.HandleFunc("/api/v1/users/", userAPI.HandleUserByID)
 		mux.HandleFunc("/api/v1/auth/password", auth.ChangeOwnPasswordHandler(mgr))

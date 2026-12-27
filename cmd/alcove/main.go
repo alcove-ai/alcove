@@ -109,6 +109,7 @@ func main() {
 		newWorkflowsCmd(),
 		newVersionCmd(),
 		newWhoamiCmd(),
+		newUsersCmd(),
 	)
 
 	if err := root.Execute(); err != nil {
