@@ -122,10 +122,14 @@ func newTestUserAPI(users map[string]bool, tokens *fakeTokens) *UserAPI {
 	return NewUserAPIWithStores(newFakeUserManager(users), fakeOverview{}, tokens)
 }
 
-func doUserRequest(t *testing.T, api *UserAPI, method, path, body string, admin, selfUser string) *httptest.ResponseRecorder {
+func doUserRequest(t *testing.T, api *UserAPI, method, path, body string, admin bool, selfUser string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.Header.Set("X-Alcove-Admin", map[bool]string{true: "true", false: "false"}[admin])
+	if admin {
+		req.Header.Set("X-Alcove-Admin", "true")
+	} else {
+		req.Header.Set("X-Alcove-Admin", "false")
+	}
 	req.Header.Set("X-Alcove-User", selfUser)
 	rec := httptest.NewRecorder()
 	if strings.HasPrefix(path, "/api/v1/users/") {
