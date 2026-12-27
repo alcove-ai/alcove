@@ -107,6 +107,7 @@ func main() {
 		newCredentialsCmd(),
 		newAgentsCmd(),
 		newWorkflowsCmd(),
+		newSchedulesCmd(),
 		newVersionCmd(),
 		newWhoamiCmd(),
 		newUsersCmd(),
