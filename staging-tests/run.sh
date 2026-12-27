@@ -88,7 +88,7 @@ schedule_slack="${ALCOVE_SUITE_SCHEDULE_SLACK:-150}"
 # empty slot is a miss as soon as its count is final (start plus slack).
 schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-$(( fixture_timeout + schedule_slack ))}"
 # The survival walk judges only a bounded window that surely contains the
-# deploy: the newest fully closed slot back to one hour ago (or the last
+# deploy: the newest count-final slot back to one hour ago (or the last
 # verified slot, when that is more recent). Slots older than the window are
 # never judged — they are not this release's to answer for — and their runs
 # are pruned in bulk. Keeps a quiet week from turning into a walk over
@@ -950,7 +950,7 @@ else
       crossed_note=" run $crossed_id was in flight across the replacement and finished with its result;"
     fi
     if [ "$judge_from" -ge "$count_floor" ]; then
-      # Nothing this version answers for has fully closed yet (the deploy is
+      # Nothing this version answers for has a final count yet (the deploy is
       # recent, or the last run already verified everything): the forgiven
       # slots are pruned and the state advances past them.
       fixture_prune "$(( judge_from + fixture_slot ))"
