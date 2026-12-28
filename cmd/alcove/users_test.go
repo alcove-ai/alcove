@@ -385,11 +385,12 @@ func TestPrintOverviewSeparatesPersonalAndSharedSchedules(t *testing.T) {
 			Name         string `json:"name"`
 			Cron         string `json:"cron"`
 			Team         string `json:"team"`
+			TeamID       string `json:"team_id"`
 			TeamPersonal bool   `json:"team_personal"`
 			Enabled      *bool  `json:"enabled"`
 		}{
-			{Name: "personal-cron", Team: "bob's workspace", TeamPersonal: true, Enabled: &enabled},
-			{Name: "shared-cron", Team: "team-one", Enabled: &enabled},
+			{Name: "personal-cron", Team: "bob's workspace", TeamID: "11111111-1111-1111-1111-111111111111", TeamPersonal: true, Enabled: &enabled},
+			{Name: "shared-cron", Team: "team-one", TeamID: "22222222-2222-2222-2222-222222222222", Enabled: &enabled},
 		},
 	}
 	var buf strings.Builder
