@@ -813,6 +813,8 @@ func newListCmd() *cobra.Command {
 
 type listResponse struct {
 	Sessions []sessionSummary `json:"sessions"`
+	Page     int             `json:"page"`
+	Pages    int             `json:"pages"`
 }
 
 type sessionSummary struct {
@@ -824,7 +826,7 @@ type sessionSummary struct {
 	StartedAt            string `json:"started_at"`
 	Duration             string `json:"duration,omitempty"`
 	ExitCode             *int   `json:"exit_code,omitempty"`
-	Agent                string `json:"agent,omitempty"`
+	TaskName             string `json:"task_name,omitempty"`
 	TranscriptEventCount int    `json:"transcript_event_count"`
 }
 
@@ -842,30 +844,60 @@ func runList(cmd *cobra.Command, _ []string) error {
 	if a, _ := cmd.Flags().GetString("agent"); a != "" {
 		params = append(params, "agent="+a)
 	}
+	var sinceCutoff time.Time
 	if d, _ := cmd.Flags().GetDuration("since"); d > 0 {
-		since := time.Now().Add(-d).Format(time.RFC3339)
-		params = append(params, "since="+since)
+		sinceCutoff = time.Now().Add(-d)
+		params = append(params, "since="+sinceCutoff.Format(time.RFC3339))
 	}
 
-	path := "/api/v1/sessions"
-	if len(params) > 0 {
-		path += "?" + strings.Join(params, "&")
+	fetchPage := func(page int) (listResponse, error) {
+		pageParams := params
+		if page > 1 {
+			pageParams = append(append([]string{}, params...), fmt.Sprintf("page=%d", page))
+		}
+		path := "/api/v1/sessions"
+		if len(pageParams) > 0 {
+			path += "?" + strings.Join(pageParams, "&")
+		}
+		resp, err := apiRequest(cmd, http.MethodGet, path, nil)
+		if err != nil {
+			return listResponse{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return listResponse{}, formatAPIError("listing sessions", resp.StatusCode, body)
+		}
+		var result listResponse
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return listResponse{}, fmt.Errorf("decoding response: %w", err)
+		}
+		return result, nil
 	}
 
-	resp, err := apiRequest(cmd, http.MethodGet, path, nil)
+	result, err := fetchPage(1)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return formatAPIError("listing sessions", resp.StatusCode, body)
-	}
-
-	var result listResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("decoding response: %w", err)
+	// With --since, follow the pages: the API caps each page (50 by
+	// default) and the window can hold many more than one page. Sessions
+	// come back newest first, so paging stops at the first page whose
+	// oldest session is older than the cutoff.
+	if !sinceCutoff.IsZero() && result.Pages > 1 {
+		for page := 2; page <= result.Pages; page++ {
+			pageResult, err := fetchPage(page)
+			if err != nil {
+				return err
+			}
+			if len(pageResult.Sessions) == 0 {
+				break
+			}
+			result.Sessions = append(result.Sessions, pageResult.Sessions...)
+			if oldest, err := time.Parse(time.RFC3339, pageResult.Sessions[len(pageResult.Sessions)-1].StartedAt); err == nil && oldest.Before(sinceCutoff) {
+				break
+			}
+		}
 	}
 
 	if isJSONOutput(cmd) {
@@ -887,7 +919,7 @@ func runList(cmd *cobra.Command, _ []string) error {
 			prompt = prompt[:47] + "..."
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-			s.ID, s.Status, s.Repo, s.Provider, s.Agent, s.TranscriptEventCount, s.Duration, prompt)
+			s.ID, s.Status, s.Repo, s.Provider, s.TaskName, s.TranscriptEventCount, s.Duration, prompt)
 	}
 	return w.Flush()
 }

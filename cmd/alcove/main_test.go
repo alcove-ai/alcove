@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -664,21 +665,17 @@ func TestRunListBuildsAgentFilter(t *testing.T) {
 	}
 }
 
-func TestSessionSummaryHasAgentField(t *testing.T) {
-	// Test that sessionSummary struct includes Agent field
-	session := sessionSummary{
-		ID:        "test-id",
-		Prompt:    "test prompt",
-		Repo:      "test-repo",
-		Provider:  "test-provider",
-		Status:    "completed",
-		StartedAt: "2026-04-22T19:15:00Z",
-		Duration:  "5m30s",
-		Agent:     "test-agent",
+func TestSessionSummaryHasTaskNameField(t *testing.T) {
+	// Test that sessionSummary decodes the task_name the Bridge sends for
+	// a scheduled run (the API has no "agent" field).
+	raw := `{"id":"test-id","prompt":"test prompt","status":"completed",
+	         "started_at":"2026-04-22T19:15:00Z","task_name":"test-agent"}`
+	var session sessionSummary
+	if err := json.Unmarshal([]byte(raw), &session); err != nil {
+		t.Fatalf("decoding sessionSummary: %v", err)
 	}
-
-	if session.Agent != "test-agent" {
-		t.Errorf("sessionSummary.Agent = %q, expected %q", session.Agent, "test-agent")
+	if session.TaskName != "test-agent" {
+		t.Errorf("sessionSummary.TaskName = %q, expected %q", session.TaskName, "test-agent")
 	}
 }
 
