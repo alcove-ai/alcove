@@ -1,0 +1,22 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 8: a prompt agent with a dev container and a repo group). Test data
+# only. Needs a model provider credential at run time (provisioned
+# separately); the definition itself is inert until dispatched by the suite.
+name: alcove-suite-prompt-fixture
+description: >-
+  Staging-suite fixture: prompt agent in a public dev container image with
+  a fixture repo group checked out. Test data for the staging suite; not a
+  real agent.
+prompt: |
+  You are staging-suite test data. Do exactly this and nothing else:
+  1. Print the line ALCOVE-SUITE-PROMPT-FIXTURE start.
+  2. Print the output of: cat README.md | head -3 (the repo group's
+     repository is checked out in your working directory; this proves it
+     arrived).
+  3. Print the output of: python -c "print('ALCOVE-SUITE-PROMPT-FIXTURE dev-container=python')"
+     (the dev container image provides python; this proves you ran inside it).
+  4. Print ALCOVE-SUITE-PROMPT-FIXTURE done. Then stop.
+repo_group: alcove-suite-fixture-group
+dev_container:
+  image: docker.io/library/python:3.11-slim
+timeout: 600

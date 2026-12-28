@@ -1,0 +1,11 @@
+# Staging-suite fixture repo group (goal: staging tests cover real team
+# usage, line 8). Test data only: alcove-tests is the repo the project
+# already keeps for test fixtures, so the group checks out no team repo.
+name: alcove-suite-fixture-group
+description: >-
+  Staging-suite fixture repo group: the project's public test-fixture
+  repository, so the suite can prove a group's repository reaches the run.
+repos:
+  - name: fixture-repo
+    url: https://github.com/alcove-ai/alcove-tests.git
+    ref: main

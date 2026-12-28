@@ -1,0 +1,15 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 9: a failing run is recorded as failed with its exit code). Test data
+# only. Exits 7 immediately after printing its marker.
+name: alcove-suite-fail-fixture
+description: >-
+  Staging-suite fixture: exits non-zero (7) so the suite can assert the
+  session records the failed state and exit code. Test data for the staging
+  suite; not a real agent.
+executable:
+  url: /bin/sh
+  args:
+    - -c
+    - >-
+      echo "ALCOVE-SUITE-FAIL-FIXTURE host=$(cat /etc/hostname)"; exit 7
+timeout: 120

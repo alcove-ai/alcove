@@ -1,0 +1,17 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 9: a run that exceeds its timeout is recorded as a timeout). Test
+# data only. Sleeps 300 s against a 60 s timeout, so every dispatch exceeds
+# the timeout; the partial transcript still carries the start marker.
+name: alcove-suite-timeout-fixture
+description: >-
+  Staging-suite fixture: sleeps past its 60 s timeout so the suite can
+  assert the session records the timeout state. Test data for the staging
+  suite; not a real agent.
+executable:
+  url: /bin/sh
+  args:
+    - -c
+    - >-
+      echo "ALCOVE-SUITE-TIMEOUT-FIXTURE start host=$(cat /etc/hostname)";
+      sleep 300
+timeout: 60

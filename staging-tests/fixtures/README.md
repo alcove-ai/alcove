@@ -92,3 +92,44 @@ ALCOVE_SUITE_DEPLOYED_AT        epoch the runner deployed this version
 
 Without them the schedule checks are SKIPped (not failed), so releases keep
 flowing in the window before the fixture settings reach the promoter.
+
+## The full fixture set
+
+The schedule checks (lines 1 and 2) use `agents/staging-suite-schedule.yml`
+above. The remaining fixture files serve the suite's later checks; they carry
+no schedules, so nothing fires on its own until the suite dispatches it:
+
+- `agents/staging-suite-exec.yml` -- line 3 (downloaded executable, args and
+  environment). The executable is a raw file on this same fixture branch
+  (`executables/receiver.sh`), not a release asset: skiff-init downloads any
+  https URL with plain curl and no auth headers, so a raw file needs no
+  release machinery and no credential. The receiver echoes every arg and the
+  marker environment variable, and writes `/tmp/alcove-outputs.json` so a
+  later workflow's agent step can produce a real `summary` output (that
+  workflow arrives with the line 6 GitLab fixture, not here).
+- `agents/staging-suite-timeout.yml` -- line 9 (sleeps 300 s against a 60 s
+  timeout; the partial transcript still carries the start marker).
+- `agents/staging-suite-fail.yml` -- line 9 (exits 7).
+- `agents/staging-suite-outbound.yml` -- line 5 (direct_outbound fetch of a
+  public file, prints the HTTP status).
+- `agents/staging-suite-prompt.yml` -- line 8 (prompt agent in a public dev
+  container image with the fixture repo group checked out; needs a model
+  provider credential at run time).
+- `repo-groups/staging-suite-fixture-group.yml` -- line 8 (checks out
+  alcove-ai/alcove-tests, the project's public test-fixture repository; never
+  a team repository).
+
+The line 7 workflow is deliberately absent: its agent step pushes a branch
+to the throwaway GitLab project from line 6 and its bridge step opens the
+draft merge request from that branch, so it arrives together with the line 6
+fixture, tested against the fake Bridge, rather than targeting GitHub (where
+`create-merge-request` needs a branch that exists and the suite holds no
+write access anyway).
+
+Everything uses the `alcove-suite-` marker prefix (agent names) or
+`ALCOVE-SUITE-` transcript markers, so the suite -- and anyone reading the
+install -- can tell fixture data from real data at a glance.
+
+`internal/bridge/staging_fixture_test.go` parses every fixture with the same
+parsers the syncer uses and pins these properties, so a fixture that would
+fail to sync never reaches the branch.

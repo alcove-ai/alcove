@@ -1,0 +1,20 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 5: an executable run with direct_outbound reaches an external
+# endpoint directly). Test data only. Fetches a public file (nothing
+# internal) and prints the HTTP status code.
+name: alcove-suite-outbound-fixture
+description: >-
+  Staging-suite fixture: direct_outbound executable that fetches a public
+  endpoint and prints the HTTP status. Test data for the staging suite; not
+  a real agent.
+executable:
+  url: /bin/sh
+  args:
+    - -c
+    - >-
+      echo "ALCOVE-SUITE-OUTBOUND-FIXTURE start host=$(cat /etc/hostname)";
+      code=$(curl -sS -o /dev/null -w '%{http_code}'
+      https://raw.githubusercontent.com/alcove-ai/alcove/main/README.md);
+      echo "ALCOVE-SUITE-OUTBOUND-FIXTURE status=$code"
+direct_outbound: true
+timeout: 120
