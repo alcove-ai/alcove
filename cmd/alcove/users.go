@@ -71,9 +71,10 @@ type userOwnedOverview struct {
 		Enabled      *bool  `json:"enabled"`
 	} `json:"schedules"`
 	Tokens []struct {
-		ID        string `json:"id"`
-		Name      string `json:"name"`
-		CreatedAt string `json:"created_at"`
+		ID             string  `json:"id"`
+		Name           string  `json:"name"`
+		CreatedAt      string  `json:"created_at"`
+		LastAccessedAt *string `json:"last_accessed_at"`
 	} `json:"tokens"`
 	Teams []struct {
 		ID         string `json:"id"`
@@ -688,7 +689,11 @@ func printOverview(w io.Writer, o *userOwnedOverview) {
 	}
 	fmt.Fprintf(w, "  API tokens: %d\n", len(o.Tokens))
 	for _, t := range o.Tokens {
-		fmt.Fprintf(w, "    %s (%s, created %s)\n", t.Name, t.ID, t.CreatedAt)
+		lastUsed := "never used"
+		if t.LastAccessedAt != nil {
+			lastUsed = "last used " + *t.LastAccessedAt
+		}
+		fmt.Fprintf(w, "    %s (%s, created %s, %s)\n", t.Name, t.ID, t.CreatedAt, lastUsed)
 	}
 	fmt.Fprintf(w, "  team memberships: %d\n", len(o.Teams))
 	for _, t := range o.Teams {

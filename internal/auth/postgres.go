@@ -408,7 +408,6 @@ func (s *PgStore) SetAdmin(ctx context.Context, username string, isAdmin bool) e
 	return nil
 }
 
-// IsAdmin returns whether the given user has admin privileges.
 // UserExists reports whether a user account with the given username exists.
 func (s *PgStore) UserExists(ctx context.Context, username string) (bool, error) {
 	var one int
@@ -423,6 +422,7 @@ func (s *PgStore) UserExists(ctx context.Context, username string) (bool, error)
 	return true, nil
 }
 
+// IsAdmin returns whether the given user has admin privileges.
 func (s *PgStore) IsAdmin(ctx context.Context, username string) (bool, error) {
 	var isAdmin bool
 	err := s.db.QueryRow(ctx,

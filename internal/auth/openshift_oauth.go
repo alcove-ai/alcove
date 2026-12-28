@@ -201,7 +201,6 @@ func (s *OpenShiftOAuthStore) SetAdmin(ctx context.Context, username string, isA
 	return nil
 }
 
-// IsAdmin returns whether the given user has admin privileges.
 // UserExists reports whether a user account with the given username exists.
 func (s *OpenShiftOAuthStore) UserExists(ctx context.Context, username string) (bool, error) {
 	var one int
@@ -216,6 +215,7 @@ func (s *OpenShiftOAuthStore) UserExists(ctx context.Context, username string) (
 	return true, nil
 }
 
+// IsAdmin returns whether the given user has admin privileges.
 func (s *OpenShiftOAuthStore) IsAdmin(ctx context.Context, username string) (bool, error) {
 	var isAdmin bool
 	err := s.db.QueryRow(ctx,

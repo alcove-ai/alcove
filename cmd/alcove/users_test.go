@@ -69,7 +69,7 @@ func newFakeBridge(t *testing.T, meUser string) *fakeBridge {
 				fmt.Fprint(w, `{"error":"user overview not supported by this auth backend"}`)
 				return
 			}
-			fmt.Fprint(w, `{"username":"bob","sessions":[{"id":"s1","team_id":"t1","started_at":"2026-01-02T00:00:00Z"}],"schedules":[],"tokens":[],"teams":[{"id":"t1","name":"team-one","is_personal":false}]}`)
+			fmt.Fprint(w, `{"username":"bob","sessions":[{"id":"s1","team_id":"t1","started_at":"2026-01-02T00:00:00Z"}],"schedules":[],"tokens":[{"id":"tok-1","name":"used-token","created_at":"2026-01-01T00:00:00Z","last_accessed_at":"2026-12-20T13:14:15Z"},{"id":"tok-2","name":"fresh-token","created_at":"2026-01-03T00:00:00Z","last_accessed_at":null}],"teams":[{"id":"t1","name":"team-one","is_personal":false}]}`)
 		case strings.HasSuffix(r.URL.Path, "/password"):
 			fmt.Fprint(w, `{"updated":true}`)
 		case strings.HasSuffix(r.URL.Path, "/admin"):
@@ -401,5 +401,108 @@ func TestPrintOverviewSeparatesPersonalAndSharedSchedules(t *testing.T) {
 	}
 	if !strings.Contains(out, "schedules of shared teams (kept; only the membership goes): 1") {
 		t.Errorf("shared schedule count missing:\n%s", out)
+	}
+}
+
+func TestPrintOverviewTokenLastUsed(t *testing.T) {
+	used := "2026-12-20T13:14:15Z"
+	o := &userOwnedOverview{
+		Username: "bob",
+		Tokens: []struct {
+			ID             string  `json:"id"`
+			Name           string  `json:"name"`
+			CreatedAt      string  `json:"created_at"`
+			LastAccessedAt *string `json:"last_accessed_at"`
+		}{
+			{ID: "tok-1", Name: "used-token", CreatedAt: "2026-01-01T00:00:00Z", LastAccessedAt: &used},
+			{ID: "tok-2", Name: "fresh-token", CreatedAt: "2026-01-03T00:00:00Z"},
+		},
+	}
+	var buf strings.Builder
+	printOverview(&buf, o)
+	out := buf.String()
+	if want := "used-token (tok-1, created 2026-01-01T00:00:00Z, last used " + used + ")"; !strings.Contains(out, want) {
+		t.Errorf("used token line missing, want %q:\n%s", want, out)
+	}
+	if want := "fresh-token (tok-2, created 2026-01-03T00:00:00Z, never used)"; !strings.Contains(out, want) {
+		t.Errorf("never-used token line missing, want %q:\n%s", want, out)
+	}
+}
+
+func TestUsersInspectJSONIncludesTokenLastAccessed(t *testing.T) {
+	f := newFakeBridge(t, "admin-a")
+
+	// JSON output goes to stdout; capture it so the fields can be asserted.
+	old := os.Stdout
+	r, wpipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = wpipe
+	err = func() error {
+		defer func() { os.Stdout = old }()
+		cmd := newUsersInspectCmd()
+		err := runWithFakeBridge(t, f, cmd, "bob")
+		wpipe.Close()
+		return err
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captured strings.Builder
+	if _, err := io.Copy(&captured, r); err != nil {
+		t.Fatal(err)
+	}
+
+	var overview userOwnedOverview
+	if err := json.Unmarshal([]byte(captured.String()), &overview); err != nil {
+		t.Fatalf("decoding JSON output: %v\n%s", err, captured.String())
+	}
+	if len(overview.Tokens) != 2 {
+		t.Fatalf("want 2 tokens, got %d:\n%s", len(overview.Tokens), captured.String())
+	}
+	used := overview.Tokens[0]
+	if used.LastAccessedAt == nil || *used.LastAccessedAt != "2026-12-20T13:14:15Z" {
+		t.Errorf("used token must carry its last_accessed_at, got %+v", used.LastAccessedAt)
+	}
+	if overview.Tokens[1].LastAccessedAt != nil {
+		t.Errorf("never-used token must have null last_accessed_at, got %q", *overview.Tokens[1].LastAccessedAt)
+	}
+}
+
+func TestUsersDeleteWithoutConfirmShowsTokenLastUsed(t *testing.T) {
+	f := newFakeBridge(t, "admin-a")
+
+	// The overview (with the token last-used lines) goes to stderr.
+	old := os.Stderr
+	r, wpipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wpipe
+	err = func() error {
+		defer func() { os.Stderr = old }()
+		cmd := newUsersDeleteCmd()
+		err := runWithFakeBridge(t, f, cmd, "bob")
+		wpipe.Close()
+		return err
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var captured strings.Builder
+	if _, err := io.Copy(&captured, r); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captured.String()
+	if !strings.Contains(out, "last used 2026-12-20T13:14:15Z") {
+		t.Errorf("delete without --confirm must show the used token's last-used date:\n%s", out)
+	}
+	if !strings.Contains(out, "never used") {
+		t.Errorf("delete without --confirm must show the never-used token:\n%s", out)
+	}
+	if f.seen("DELETE /api/v1/users/bob") {
+		t.Error("delete without --confirm must not reach the Bridge")
 	}
 }
