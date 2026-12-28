@@ -455,7 +455,6 @@ func (s *RHIdentityStore) SetAdmin(ctx context.Context, username string, isAdmin
 	return nil
 }
 
-// IsAdmin returns whether the given user has admin privileges.
 // UserExists reports whether a user account with the given username exists.
 func (s *RHIdentityStore) UserExists(ctx context.Context, username string) (bool, error) {
 	var one int
@@ -470,6 +469,7 @@ func (s *RHIdentityStore) UserExists(ctx context.Context, username string) (bool
 	return true, nil
 }
 
+// IsAdmin returns whether the given user has admin privileges.
 func (s *RHIdentityStore) IsAdmin(ctx context.Context, username string) (bool, error) {
 	var isAdmin bool
 	err := s.db.QueryRow(ctx,
