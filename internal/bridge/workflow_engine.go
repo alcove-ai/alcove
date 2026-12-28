@@ -1344,7 +1344,7 @@ func (we *WorkflowEngine) RecoverWorkflows(ctx context.Context) error {
 
 	// Query for running workflow runs
 	rows, err := we.db.Query(ctx, `
-		SELECT id, workflow_id, trigger_type, trigger_ref, current_step, step_outputs, COALESCE(team_id, '')
+		SELECT id, workflow_id, trigger_type, trigger_ref, current_step, step_outputs, COALESCE(team_id::text, '')
 		FROM workflow_runs
 		WHERE status = 'running'
 	`)
@@ -1685,7 +1685,7 @@ func (we *WorkflowEngine) CancelWorkflowRun(ctx context.Context, runID string) e
 // GetWorkflowRun retrieves a workflow run by ID.
 func (we *WorkflowEngine) GetWorkflowRun(ctx context.Context, runID string) (*WorkflowRun, error) {
 	row := we.db.QueryRow(ctx, `
-		SELECT id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, started_at, finished_at, team_id, created_at
+		SELECT id, workflow_id, status, trigger_type, trigger_ref, current_step, step_outputs, started_at, finished_at, COALESCE(team_id::text, ''), created_at
 		FROM workflow_runs
 		WHERE id = $1
 	`, runID)
@@ -2158,7 +2158,7 @@ func (we *WorkflowEngine) getWorkflowRunStep(ctx context.Context, runID string, 
 func (we *WorkflowEngine) getStepAndRunBySessionID(ctx context.Context, sessionID string) (*WorkflowRunStep, *WorkflowRun, error) {
 	row := we.db.QueryRow(ctx, `
 		SELECT wrs.id, wrs.run_id, wrs.step_id, wrs.session_id, wrs.status, wrs.outputs, wrs.iteration, wrs.started_at, wrs.finished_at,
-		       wr.id, wr.workflow_id, wr.status, wr.trigger_type, wr.trigger_ref, wr.current_step, wr.step_outputs, wr.team_id
+		       wr.id, wr.workflow_id, wr.status, wr.trigger_type, wr.trigger_ref, wr.current_step, wr.step_outputs, COALESCE(wr.team_id::text, '')
 		FROM workflow_run_steps wrs
 		JOIN workflow_runs wr ON wrs.run_id = wr.id
 		WHERE wrs.session_id = $1

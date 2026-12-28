@@ -1608,7 +1608,7 @@ func (a *API) checkTeamAccess(ctx context.Context, sessionID string, r *http.Req
 		return fmt.Errorf("no team context")
 	}
 	var sessionTeamID string
-	err := a.db.QueryRow(ctx, `SELECT COALESCE(team_id, '') FROM sessions WHERE id = $1`, sessionID).Scan(&sessionTeamID)
+	err := a.db.QueryRow(ctx, `SELECT COALESCE(team_id::text, '') FROM sessions WHERE id = $1`, sessionID).Scan(&sessionTeamID)
 	if err != nil {
 		return fmt.Errorf("session not found")
 	}
