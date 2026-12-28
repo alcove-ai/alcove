@@ -146,9 +146,13 @@ fail_run_wait="${ALCOVE_SUITE_FAIL_RUN_WAIT:-120}"
 exec_run_wait="${ALCOVE_SUITE_EXEC_RUN_WAIT:-600}"
 # Checks that report but do not decide yet (see the header). A check
 # comes off this list in a one-line change once it has passed against
-# the real staging. ALCOVE_SUITE_REPORT_ONLY overrides the list (empty
-# empties it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-timeout-failure transcripts executable-run}"
+# the real staging. timeout-failure and transcripts came off after
+# v0.63.26 proved them on the real staging (the promoter's staging run
+# of that release: timeout run recorded "timeout" at 182 s end to end,
+# fail run "error" with exit code 7, both transcripts read after a fresh
+# sign-in). ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties
+# it) so the tests can prove the off-the-list behaviour.
+report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -697,31 +701,32 @@ finish() {
     # The line-3/9 fixture runs: cleaned by id, since their prompts carry
     # no suite marker. A still-running one (a cut-off timeout run) is
     # cancelled first, exactly like cleanup_sessions does for the marked
-    # ones.
-    local id st cleanup_extra_failed=0
-    for id in $owned_agent_ids; do
-      request GET "/api/v1/sessions/$id" || { cleanup_extra_failed=1; continue; }
+    # ones. Each entry carries its owning check, so a delete failure
+    # reports (and decides) per check: while a check is on the report-only
+    # list the cleanup of its own run is report only too — an unremoved
+    # run must not block a release through a check that decides nothing
+    # yet — and a failure of a deciding check's cleanup decides with no
+    # further change.
+    local entry id owner st cleanup_ro_failed=0 cleanup_dec_failed=0
+    for entry in $owned_agent_ids; do
+      id="${entry%%:*}"; owner="${entry##*:}"
+      request GET "/api/v1/sessions/$id" || { if is_report_only "$owner"; then cleanup_ro_failed=1; else cleanup_dec_failed=1; fi; continue; }
       st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
       if [ "$st" = "running" ]; then
         request DELETE "/api/v1/sessions/$id" || true
       fi
       request DELETE "/api/v1/sessions/$id?action=delete" || true
-      [ "$code" = "200" ] || cleanup_extra_failed=1
-    done
-    if [ "$cleanup_extra_failed" = "1" ]; then
-      # The fixture runs belong to the line-9/10 checks: while either is
-      # on the report-only list, a cleanup failure is report only too —
-      # an unremoved run must not block a release through a check that
-      # decides nothing yet. When both come off the list this failure
-      # decides again with no further change.
-      if is_report_only timeout-failure || is_report_only transcripts || \
-         is_report_only executable-run; then
-        report FAIL cleanup "a fixture run was not removed (report only, like the check that owns the run: see log above)"
-        report_only_fail 1
-      else
-        report FAIL cleanup "a fixture run was not removed (see log above)"
-        if [ "$mode" = decide ]; then rc=1; fi
+      if [ "$code" != "200" ]; then
+        if is_report_only "$owner"; then cleanup_ro_failed=1; else cleanup_dec_failed=1; fi
       fi
+    done
+    if [ "$cleanup_ro_failed" = "1" ]; then
+      report FAIL cleanup "a fixture run of a report-only check was not removed (report only, like the check that owns the run: see log above)"
+      report_only_fail 1
+    fi
+    if [ "$cleanup_dec_failed" = "1" ]; then
+      report FAIL cleanup "a fixture run was not removed (see log above)"
+      if [ "$mode" = decide ]; then rc=1; fi
     fi
     # The Bridge has no token-revocation endpoint; the token expires on its
     # own (8 hours). Sign out = discard it here, and it is masked out of all
@@ -1272,7 +1277,7 @@ else
   timeout_session=""
   timeout_note=""
   if timeout_session="$(agent_run timeout-failure "$timeout_agent")"; then
-    owned_agent_ids="$owned_agent_ids $timeout_session"
+    owned_agent_ids="$owned_agent_ids $timeout_session:timeout-failure"
     if agent_wait_terminal timeout-failure "$timeout_session" "$timeout_run_wait" && \
        verify_session_state timeout-failure "$timeout_session" timeout "$timeout_marker start"; then
       # The run's real duration and what the record shows of its
@@ -1305,7 +1310,7 @@ else
   fail_session=""
   if [ "$line9_ok" = 1 ]; then
     if fail_session="$(agent_run timeout-failure "$fail_agent")"; then
-      owned_agent_ids="$owned_agent_ids $fail_session"
+      owned_agent_ids="$owned_agent_ids $fail_session:timeout-failure"
       if ! agent_wait_terminal timeout-failure "$fail_session" "$fail_run_wait" || \
          ! verify_session_state timeout-failure "$fail_session" error "$fail_marker" 7; then
         report FAIL timeout-failure "the fail run was not recorded as a failure with its exit code: see above"
@@ -1406,8 +1411,8 @@ else
           line10_ok=0
           continue
         fi
-        owned_agent_ids="${owned_agent_ids// $id/}"
-        owned_agent_ids="${owned_agent_ids/$id/}"
+        owned_agent_ids="${owned_agent_ids// $id:timeout-failure/}"
+        owned_agent_ids="${owned_agent_ids/$id:timeout-failure/}"
       done
     fi
     if [ "$line10_ok" = 1 ]; then
@@ -1436,7 +1441,7 @@ else
   line3_ok=1
   exec_session=""
   if exec_session="$(agent_run executable-run "$exec_agent")"; then
-    owned_agent_ids="$owned_agent_ids $exec_session"
+    owned_agent_ids="$owned_agent_ids $exec_session:executable-run"
     if agent_wait_terminal executable-run "$exec_session" "$exec_run_wait" && \
        verify_session_state executable-run "$exec_session" completed "$exec_marker" 0; then
       # Args and env: the executable echoes every configured arg between
@@ -1478,8 +1483,8 @@ else
       report FAIL executable-run "delete of $exec_session returned $code: $body"
       line3_ok=0
     else
-      owned_agent_ids="${owned_agent_ids// $exec_session/}"
-      owned_agent_ids="${owned_agent_ids/$exec_session/}"
+      owned_agent_ids="${owned_agent_ids// $exec_session:executable-run/}"
+      owned_agent_ids="${owned_agent_ids/$exec_session:executable-run/}"
     fi
   fi
   if [ "$line3_ok" = 1 ]; then

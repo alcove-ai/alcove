@@ -45,6 +45,10 @@ func TestReleaseRelevant(t *testing.T) {
 		"internal/foo/bar.go",
 		"build/Containerfile.bridge",
 		"README.md.changed",
+		// the promoter runs the staging suite on every release, so a
+		// staging-tests change ships with one
+		"staging-tests/run.sh",
+		"staging-tests/test.sh",
 	}
 	irrelevant := []string{
 		"docs/design/architecture.md",
@@ -53,8 +57,6 @@ func TestReleaseRelevant(t *testing.T) {
 		"docs/sub/deep/file.txt", // docs/ is whole-tree irrelevant
 		"cmd/release-tag/main.go",
 		"internal/releasetag/releasetag.go",
-		"staging-tests/run.sh",
-		"staging-tests/test.sh",
 		"scripts/test-line-open-check.sh", // no scripts/ file ships in an image
 		"CODEOWNERS",
 	}
@@ -89,8 +91,18 @@ func TestDecideSkipsDocsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// staging-tests changes reach staging only through a release, so a
+	// staging-tests diff must cut one: the suite that runs on staging is
+	// the one the release carries.
+	if d.Skip || d.Next != "v0.63.6" {
+		t.Fatalf("staging-tests diff must release v0.63.6, got %+v", d)
+	}
+	d, err = Decide("v0.63.5", []string{"docs/a.md", "CODEOWNERS"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !d.Skip {
-		t.Fatalf("staging-tests/CODEOWNERS-only diff must skip, got %+v", d)
+		t.Fatalf("docs/CODEOWNERS-only diff must skip, got %+v", d)
 	}
 	d, err = Decide("v0.63.5", []string{"cmd/bridge/main.go"}, true)
 	if err != nil {
