@@ -79,6 +79,11 @@ func (f *fakeUserManager) IsAdmin(_ context.Context, username string) (bool, err
 	return ok && isAdmin, nil
 }
 
+func (f *fakeUserManager) UserExists(_ context.Context, username string) (bool, error) {
+	_, ok := f.users[username]
+	return ok, nil
+}
+
 func (f *fakeUserManager) VerifyUserPassword(_ context.Context, _ string, _ string) (bool, error) {
 	return true, nil
 }
@@ -249,6 +254,15 @@ func TestUserAPIOverview(t *testing.T) {
 	rec = doUserRequest(t, bare, http.MethodGet, "/api/v1/users/alice/overview", "", true, "admin-a")
 	if rec.Code != http.StatusNotImplemented {
 		t.Errorf("overview without store: want 501, got %d", rec.Code)
+	}
+
+	// A user that does not exist must 404, not report empty ownership.
+	rec = doUserRequest(t, api, http.MethodGet, "/api/v1/users/nobody/overview", "", true, "admin-a")
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("overview of missing user: want 404, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "user not found") {
+		t.Errorf("overview of missing user: body does not name the problem: %s", rec.Body.String())
 	}
 }
 

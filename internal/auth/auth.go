@@ -64,6 +64,7 @@ type UserManager interface {
 	ChangePassword(ctx context.Context, username, newPassword string) error
 	SetAdmin(ctx context.Context, username string, isAdmin bool) error
 	IsAdmin(ctx context.Context, username string) (bool, error)
+	UserExists(ctx context.Context, username string) (bool, error)
 	VerifyUserPassword(ctx context.Context, username, password string) (bool, error)
 }
 

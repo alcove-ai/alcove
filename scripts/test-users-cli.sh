@@ -17,10 +17,12 @@
 #   - Delete is refused for your own account (client-side refusal).
 #   - Delete is refused while the user's personal team has a running
 #     session, and the refusal names the session (server-side 409).
-#   - The last admin cannot be demoted (server-side 409 via set-admin) and
-#     the sole admin cannot delete their own account. The CLI's delete of
-#     the last admin is guarded client-side before any API call; a second
-#     throwaway admin is used to reach the one-admin state safely.
+#   - The sole admin cannot demote themselves (the server refuses changing
+#     your own admin status before the last-admin check is reached; the
+#     last-admin 409 itself is covered by the Go test) and cannot delete
+#     their own account. The CLI's delete of the last admin is guarded
+#     client-side before any API call; a second throwaway admin is used to
+#     reach the one-admin state safely.
 #   - The deleted user's personal team and its schedule are gone, but the
 #     session history stays and an admin can still read the sessions and
 #     the transcript with `alcove status` / `alcove logs`.
@@ -164,10 +166,17 @@ log "Test: users inspect on the fresh user"
 INSPECT_JSON="$(as_admin users inspect "$USER_A" --output json 2>/dev/null)" \
   && pass "users inspect works on $USER_A" \
   || fail "users inspect failed on $USER_A"
-if [ "$(printf '%s' "$INSPECT_JSON" | jq "['sessions']")" = "[]" ]; then
+# A fresh user owns nothing yet: the sessions field is null or an empty
+# list depending on how the JSON was built; both mean "no sessions".
+FRESH_SESSIONS="$(printf '%s' "$INSPECT_JSON" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sessions=d.get('sessions')
+print(len(sessions) if sessions else 0)")"
+if [ "$FRESH_SESSIONS" = "0" ]; then
   pass "users inspect shows no sessions yet"
 else
-  fail "users inspect shows sessions on a fresh user"
+  fail "users inspect shows $FRESH_SESSIONS sessions on a fresh user"
 fi
 
 # --- Test: the new user can use the CLI against their personal team ---
@@ -215,8 +224,8 @@ log "Setup: schedules and the shared team"
 
 # Schedules are YAML-only: no CLI or API command can create one, so this
 # helper inserts the row directly, like test-users-admin.sh does for sessions.
-SCHED_PERSONAL="$(psqlq "INSERT INTO schedules (id, name, cron, prompt, team_id, enabled)
-  VALUES (gen_random_uuid(), 'cli-personal-$USER_A', '0 3 * * *', 'cli users test', '$PTA_ID', true)
+SCHED_PERSONAL="$(psqlq "INSERT INTO schedules (id, name, cron, prompt, provider, scope_preset, team_id, enabled)
+  VALUES (gen_random_uuid(), 'cli-personal-$USER_A', '0 3 * * *', 'cli users test', '', '', '$PTA_ID', true)
   RETURNING id")"
 [ -n "$SCHED_PERSONAL" ] || { echo "FATAL: could not insert the personal-team schedule"; exit 1; }
 echo "  Personal-team schedule: $SCHED_PERSONAL"
@@ -234,24 +243,31 @@ as_admin teams add-member "$SHARED_ID" "$USER_B" >/dev/null 2>&1 \
   && pass "$USER_B added to the shared team" \
   || fail "could not add $USER_B to the shared team"
 
-SCHED_SHARED="$(psqlq "INSERT INTO schedules (id, name, cron, prompt, team_id, enabled)
-  VALUES (gen_random_uuid(), 'cli-shared-$USER_A', '30 4 * * *', 'cli users test', '$SHARED_ID', true)
+SCHED_SHARED="$(psqlq "INSERT INTO schedules (id, name, cron, prompt, provider, scope_preset, team_id, enabled)
+  VALUES (gen_random_uuid(), 'cli-shared-$USER_A', '30 4 * * *', 'cli users test', '', '', '$SHARED_ID', true)
   RETURNING id")"
 [ -n "$SCHED_SHARED" ] || { echo "FATAL: could not insert the shared-team schedule"; exit 1; }
 echo "  Shared-team schedule: $SCHED_SHARED"
 
 # The throwaway user sees both teams and the shared schedule through the CLI.
-A_TEAM_COUNT="$(run_as "$USER_A" "$A_PASS" teams list --output json 2>/dev/null | jq "['count']")"
+# The CLI's teams list has no count field, so the teams are counted here.
+A_TEAMS_COUNT_JSON="$(run_as "$USER_A" "$A_PASS" teams list --output json 2>/dev/null)" || true
+A_TEAM_COUNT="$(printf '%s' "$A_TEAMS_COUNT_JSON" | python3 -c "
+import json,sys
+try:
+    print(len(json.load(sys.stdin)['teams']))
+except Exception as e:
+    print('error: %s' % e)")"
 if [ "$A_TEAM_COUNT" = "2" ]; then
   pass "$USER_A sees 2 teams (personal + shared)"
 else
   fail "$USER_A sees $A_TEAM_COUNT teams (expected 2)"
 fi
-A_SCHEDS="$(run_as "$USER_A" "$A_PASS" schedules list --team "$SHARED_ID" --output json 2>/dev/null)" || true
+A_SCHEDS="$(run_as "$USER_A" "$A_PASS" schedules list --team "$SHARED_ID" --output json 2>"$SECDIR/a-scheds.err")" || true
 if printf '%s' "$A_SCHEDS" | grep -q "$SCHED_SHARED"; then
   pass "$USER_A sees the shared team's schedule via the CLI"
 else
-  fail "$USER_A cannot see the shared team's schedule"
+  fail "$USER_A cannot see the shared team's schedule: $(cat "$SECDIR/a-scheds.err")"
 fi
 
 # --- Setup: sessions on the personal team ---
@@ -409,10 +425,13 @@ else
 fi
 OUT="$(run_as "$USER_B" "$B_PASS" users set-admin "$USER_B" false 2>&1)" \
   && fail "demoting the last admin exited 0" || true
-if echo "$OUT" | grep -q "last admin"; then
-  pass "Demoting the last admin is refused"
+# The server refuses changing your own admin status before the last-admin
+# check is reached, so through the CLI this is the refusal the sole admin
+# gets. The last-admin 409 itself is covered by the Go test.
+if echo "$OUT" | grep -q "cannot change your own admin status"; then
+  pass "The sole admin cannot demote themselves"
 else
-  fail "Last-admin demotion message is wrong: $OUT"
+  fail "Sole-admin self-demotion message is wrong: $OUT"
 fi
 OUT="$(run_as "$USER_B" "$B_PASS" users delete "$USER_B" --confirm 2>&1)" \
   && fail "sole-admin self-delete exited 0" || true
@@ -439,12 +458,12 @@ d=json.load(sys.stdin)
 scheds=sorted((s['id'], s['name'], s['cron'], s['enabled']) for s in d.get('schedules',[]))
 print(scheds)"
 }
-SHARED_BEFORE="$(as_admin schedules list --team "$SHARED_ID" --output json 2>/dev/null)" || true
+SHARED_BEFORE="$(as_admin schedules list --team "$SHARED_ID" --output json 2>"$SECDIR/shared-before.err")" || true
 SHARED_BEFORE_FP="$(printf '%s' "$SHARED_BEFORE" | shared_fingerprint)"
 if printf '%s' "$SHARED_BEFORE" | grep -q "$SCHED_SHARED"; then
   pass "Admin sees the shared team's schedule before the delete"
 else
-  fail "Shared schedule not visible before the delete"
+  fail "Shared schedule not visible before the delete: $(cat "$SECDIR/shared-before.err")"
 fi
 
 # End the running session so the delete can go through.
@@ -512,6 +531,12 @@ if [ "$PERSONAL_SCHED_LEFT" = "0" ]; then
 else
   fail "The personal team's schedule still exists"
 fi
+PERSONAL_CRED_LEFT="$(psqlq "SELECT COUNT(*) FROM provider_credentials WHERE team_id='$PTA_ID'")"
+if [ "$PERSONAL_CRED_LEFT" = "0" ]; then
+  pass "The personal team's credential is gone"
+else
+  fail "$PERSONAL_CRED_LEFT credentials of the personal team still exist"
+fi
 SESSIONS_LEFT="$(psqlq "SELECT COUNT(*) FROM sessions WHERE id IN ('$SESS_DONE','$SESS_RUN') AND team_id IS NULL")"
 if [ "$SESSIONS_LEFT" = "2" ]; then
   pass "Both sessions stayed and detached from the deleted team"
@@ -519,7 +544,7 @@ else
   fail "Expected 2 detached sessions, found $SESSIONS_LEFT"
 fi
 
-SHARED_AFTER="$(as_admin schedules list --team "$SHARED_ID" --output json 2>/dev/null)" || true
+SHARED_AFTER="$(as_admin schedules list --team "$SHARED_ID" --output json 2>"$SECDIR/shared-after.err")" || true
 SHARED_AFTER_FP="$(printf '%s' "$SHARED_AFTER" | shared_fingerprint)"
 if [ "$SHARED_BEFORE_FP" = "$SHARED_AFTER_FP" ]; then
   pass "The shared team's schedule is identical before and after the delete"
@@ -529,7 +554,7 @@ fi
 if printf '%s' "$SHARED_AFTER" | grep -q "$SCHED_SHARED"; then
   pass "The shared team's schedule is still there"
 else
-  fail "The shared team's schedule disappeared"
+  fail "The shared team's schedule disappeared: $(cat "$SECDIR/shared-after.err")"
 fi
 
 # The other member still sees the shared team and its schedule.
@@ -539,11 +564,11 @@ if printf '%s' "$B_TEAMS_AFTER" | grep -q "\"$SHARED_ID\""; then
 else
   fail "$USER_B no longer sees the shared team"
 fi
-B_SCHEDS_AFTER="$(run_as "$USER_B" "$B_PASS" schedules list --team "$SHARED_ID" --output json 2>/dev/null)" || true
+B_SCHEDS_AFTER="$(run_as "$USER_B" "$B_PASS" schedules list --team "$SHARED_ID" --output json 2>"$SECDIR/b-scheds-after.err")" || true
 if printf '%s' "$B_SCHEDS_AFTER" | grep -q "$SCHED_SHARED"; then
   pass "$USER_B still sees the shared team's schedule"
 else
-  fail "$USER_B cannot see the shared team's schedule anymore"
+  fail "$USER_B cannot see the shared team's schedule anymore: $(cat "$SECDIR/b-scheds-after.err")"
 fi
 
 # --- Cleanup: remove what is left, best effort ---

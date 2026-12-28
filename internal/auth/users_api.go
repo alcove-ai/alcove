@@ -255,6 +255,19 @@ func (a *UserAPI) HandleUserByID(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "user overview not supported by this auth backend"})
 			return
 		}
+		// A missing user must not look like a user who owns nothing:
+		// without this check a mistyped name reports an empty ownership
+		// picture instead of an error.
+		exists, err := a.mgr.UserExists(r.Context(), username)
+		if err != nil {
+			log.Printf("error: checking user %s exists: %v", username, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check user"})
+			return
+		}
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "user not found"})
+			return
+		}
 		overview, err := a.overview.UserOwned(r.Context(), username)
 		if err != nil {
 			log.Printf("error: building overview for %s: %v", username, err)
