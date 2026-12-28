@@ -312,7 +312,7 @@ steps=[s for wf in wfs for s in wf.get('workflow',[])]
 failed=[s['id'] for s in steps if '.Failed' in s.get('depends','')]
 either=[s['id'] for s in steps if '||' in s.get('depends','')]
 both=[s['id'] for s in steps if '&&' in s.get('depends','')]
-maxit=[s['id'] for s in steps if s.get('max_iterations',0) >= 1]
+maxit=[s['id'] for s in steps if s.get('max_iterations',0) > 1]
 missing=[]
 if not failed: missing.append('.Failed')
 if not either: missing.append('||')
