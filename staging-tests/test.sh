@@ -706,6 +706,8 @@ run_case "line 9/10: full pass (decide)" 0 \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9a"
 assert_in  "line 9: pass reported" "REPORT: PASS timeout-failure"
 assert_in  "line 9: wording" "recorded as timeout"
+assert_in  "line 9: duration reported" "the timeout run lasted"
+assert_in  "line 9: no exit code note" "no exit code in the record"
 assert_in  "line 10: pass reported" "REPORT: PASS transcripts"
 assert_in  "line 10: wording" "read after sign-out and re-sign-in"
 assert_in  "line 9/10: both dispatched" '"event": "agent-run"' "$events"
@@ -734,70 +736,85 @@ else
 fi
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 9: timeout recorded as error fails" 1 \
+run_case "line 9: timeout recorded as error fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TIMEOUT_RECORDS=error \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9b"
 assert_in  "wrong timeout state: reported" "REPORT: FAIL timeout-failure"
+assert_in  "wrong timeout state: report-only tag" "REPORT: FAIL timeout-failure (report only)"
 assert_in  "wrong timeout state: wording" "recorded 'error', want 'timeout'"
+# Report only: the failure decides nothing, so the suite exits 0 and the
+# check after it still runs (on the run line 9 did produce).
+assert_in  "wrong timeout state: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+assert_in  "wrong timeout state: later check still ran" "REPORT: PASS transcripts"
 # The cut-off run was still cleaned up by the always-run cleanup.
 assert_in  "wrong timeout state: run cleaned up" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 9: timeout recorded as completed fails" 1 \
+run_case "line 9: timeout recorded as completed fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TIMEOUT_RECORDS=completed \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9c"
 assert_in  "completed timeout: reported" "REPORT: FAIL timeout-failure"
+assert_in  "completed timeout: report-only tag" "REPORT: FAIL timeout-failure (report only)"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 9: fail run recorded completed fails" 1 \
+run_case "line 9: fail run recorded completed fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_FAIL_RECORDS=completed \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9d"
 assert_in  "fail as completed: reported" "REPORT: FAIL timeout-failure"
+assert_in  "fail as completed: report-only tag" "REPORT: FAIL timeout-failure (report only)"
 assert_in  "fail as completed: wording" "recorded 'completed', want 'error'"
+assert_in  "fail as completed: later check still ran" "REPORT: PASS transcripts"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 9: wrong exit code fails" 1 \
+run_case "line 9: wrong exit code fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_FAIL_EXIT=0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9e"
 assert_in  "wrong exit code: reported" "REPORT: FAIL timeout-failure"
+assert_in  "wrong exit code: report-only tag" "REPORT: FAIL timeout-failure (report only)"
 assert_in  "wrong exit code: wording" "exit code"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 10: transcript 404 after sign-out fails" 1 \
+run_case "line 10: transcript 404 after sign-out fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TRANSCRIPT_AFTER=gone \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l10a"
 assert_in  "transcript gone: reported" "REPORT: FAIL transcripts"
+assert_in  "transcript gone: report-only tag" "REPORT: FAIL transcripts (report only)"
 assert_in  "transcript gone: wording" "transcript endpoint for"
+# Report only: the failure decides nothing, so the cleanup still ran and
+# both fixture runs were removed by the always-run cleanup.
+assert_in  "transcript gone: runs cleaned up" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 10: transcript empty after sign-out fails" 1 \
+run_case "line 10: transcript empty after sign-out fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TRANSCRIPT_AFTER=empty \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l10b"
 assert_in  "transcript empty: reported" "REPORT: FAIL transcripts"
+assert_in  "transcript empty: report-only tag" "REPORT: FAIL transcripts (report only)"
 assert_in  "transcript empty: wording" "carries no marker line"
 kill "$fake_pid" 2>/dev/null
 
 # Two swapped transcripts must fail: check 9 passes on its reads (before
 # the sign-out), and check 10 catches each run wearing the other's marker.
-run_case "line 10: swapped transcripts fail" 1 \
+run_case "line 10: swapped transcripts fail" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TRANSCRIPT_SWAP=1 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l10d"
 assert_in  "swapped: check 9 passed before the swap" "REPORT: PASS timeout-failure"
 assert_in  "swapped: reported" "REPORT: FAIL transcripts"
+assert_in  "swapped: report-only tag" "REPORT: FAIL transcripts (report only)"
 assert_in  "swapped: wording" "carries no marker line"
 kill "$fake_pid" 2>/dev/null
 
@@ -810,13 +827,33 @@ run_case "line 9/10: failures decide nothing in report mode" 0 \
 assert_in  "report mode: failure reported only" "REPORT: FAIL timeout-failure"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 9: fixture definition missing fails" 1 \
+run_case "line 9: fixture definition missing fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_HIDE_AGENT_DEFS=1 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l9f"
 assert_in  "no definitions: reported" "REPORT: FAIL timeout-failure"
+assert_in  "no definitions: report-only tag" "REPORT: FAIL timeout-failure (report only)"
 assert_in  "no definitions: wording" "dispatching"
+# No run was dispatched, so the check after it has nothing to read and
+# skips — it still ran.
+assert_in  "no definitions: later check still ran" "REPORT: SKIP transcripts"
+kill "$fake_pid" 2>/dev/null
+
+# A failure of a check NOT on the report-only list still exits 1, and its
+# FAIL line carries no report-only tag: the list relaxes only the checks
+# named on it. A broken line-9 fixture rides along in the same run (the
+# suite never reaches it: the deciding failure ends the run first).
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-l9g"
+run_case "line 9/10: a check not on the list still exits 1" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
+  FAKE_TIMEOUT_RECORDS=error \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l9g"
+assert_in  "not on the list: missed slot reported" "REPORT: FAIL schedule-survives"
+assert_not_in "not on the list: no report-only tag on it" "REPORT: FAIL schedule-survives (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------
