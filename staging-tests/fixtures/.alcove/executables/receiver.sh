@@ -13,6 +13,13 @@ for arg in "$@"; do
 done
 echo "ALCOVE-SUITE-EXEC-FIXTURE args-end"
 echo "ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_FIXTURE_ENV=${ALCOVE_SUITE_FIXTURE_ENV:-<unset>}"
+# Credential lines (goal line 4): the cred fixture maps a stored Bridge
+# credential into ALCOVE_SUITE_STORED_CRED and the k8s fixture a
+# k8s-secret: reference into ALCOVE_SUITE_K8S_CRED; each echoes what it
+# received so the suite can assert the value reached the run. The values
+# are suite-created dummy markers, never real secrets.
+echo "ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_STORED_CRED=${ALCOVE_SUITE_STORED_CRED:-<unset>}"
+echo "ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_K8S_CRED=${ALCOVE_SUITE_K8S_CRED:-<unset>}"
 echo "ALCOVE-SUITE-EXEC-FIXTURE host=$(cat /etc/hostname)"
 # Workflow step outputs: skiff-init reads /tmp/alcove-outputs.json after the
 # executable exits and forwards the fields as the step's outputs, so the

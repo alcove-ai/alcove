@@ -95,6 +95,31 @@ by environment variables, so the tests can cover pass and every failure path:
                         catch the swap by matching each run to its own
                         marker.
 
+  The credential endpoints (/api/v1/credentials) store the suite's own
+  test credential, and the cred fixture run's transcript echoes its
+  value — the store-to-run path the line-4 check guards. Knobs:
+
+  FAKE_CRED_CREATE_FAIL HTTP status to refuse the credential create
+                        with, so the check's create step can fail
+  FAKE_CRED_LEFTOVER    non-empty to pre-seed a credential under the
+                        suite's fixed name, the leftover a failed pass
+                        would have left behind: the check must delete it
+                        before creating its own
+  FAKE_CRED_RECORDS     status the cred run records instead of
+                        "completed"
+  FAKE_CRED_EXIT        exit code the cred run records (default 0)
+  FAKE_CRED_TRANSCRIPT  "no-cred" (the transcript carries no credential
+                        line: the value never reached the run) or "unset"
+                        (the line says <unset>: the env var arrived
+                        empty)
+  FAKE_K8S_CRED_RECORDS status the k8s-cred run records instead of
+                        "completed"
+  FAKE_K8S_CRED_EXIT    exit code the k8s-cred run records (default 0)
+  FAKE_K8S_CRED_TRANSCRIPT "wrong" to echo a value other than the
+                        expected ALCOVE_SUITE_K8S_CRED_VALUE, a secret
+                        key holding something else than the runner was
+                        told
+
 The session list pages like the real Bridge: per_page capped at 100, a
 "pages" count to follow, newest first. DELETE /api/v1/sessions is the bulk
 endpoint: a JSON body with an ids list, terminal sessions only.
@@ -120,14 +145,21 @@ FAIL_AGENT = "alcove-suite-fail-fixture"
 EXEC_AGENT = "alcove-suite-exec-fixture"
 EXEC_MARKER = "ALCOVE-SUITE-EXEC-FIXTURE"
 EXEC_ENV_MARKER = "alcove-suite-exec-env-marker"
+CRED_AGENT = "alcove-suite-cred-fixture"
+K8S_AGENT = "alcove-suite-k8scred-fixture"
+CRED_NAME = "alcove-suite-cred-fixture"
 
 
-def agent_run_transcript(kind, task_id):
+def agent_run_transcript(kind, task_id, cred_value=None):
     """The transcript lines the real fixture prints. The timeout fixture
     echoes its start marker first and then sleeps past its timeout, so
     the partial transcript carries exactly that line; the fail fixture
     prints its marker and exits; the exec fixture echoes every configured
-    arg and the configured env, which is what the exec check asserts."""
+    arg and the configured env, which is what the exec check asserts.
+    The cred and k8scred fixtures add the credential lines receiver.sh
+    prints: the stored credential's value (the one the suite POSTed
+    before dispatching, carried through the run's environment) and the
+    k8s-secret test key's expected value."""
     if kind == "timeout":
         return "ALCOVE-SUITE-TIMEOUT-FIXTURE start host=alcove-task-%s-abcde" % task_id
     if kind == "fail":
@@ -136,6 +168,33 @@ def agent_run_transcript(kind, task_id):
     args = "".join("\n%s arg: %s" % (EXEC_MARKER, a)
                    for a in ("--marker", EXEC_MARKER, "arg-one"))
     env_line = "%s env: ALCOVE_SUITE_FIXTURE_ENV=%s" % (EXEC_MARKER, EXEC_ENV_MARKER)
+    if kind == "cred":
+        # FAKE_CRED_TRANSCRIPT breaks what the check guards: "no-cred"
+        # drops the credential line (the value never reached the run),
+        # "unset" makes receiver.sh's <unset> fallback appear (the env
+        # var arrived empty).
+        mode = env("FAKE_CRED_TRANSCRIPT")
+        cred_line = "%s env: ALCOVE_SUITE_STORED_CRED=%s" % (
+            EXEC_MARKER, cred_value if cred_value is not None else "<unset>")
+        if mode == "no-cred":
+            cred_line = None
+        elif mode == "unset":
+            cred_line = "%s env: ALCOVE_SUITE_STORED_CRED=<unset>" % EXEC_MARKER
+        lines = [cred_line] if cred_line else []
+        return "\n".join([
+            "%s args-begin" % EXEC_MARKER, args.strip(), "%s args-end" % EXEC_MARKER,
+            *lines, env_line, host, "%s done" % EXEC_MARKER])
+    if kind == "k8scred":
+        # The expected value arrives with the suite's own settings (the
+        # runner passes it to both sides); FAKE_K8S_CRED_TRANSCRIPT="wrong"
+        # serves a different value, a secret whose key holds something
+        # else than the runner was told.
+        value = env("ALCOVE_SUITE_K8S_CRED_VALUE")
+        if env("FAKE_K8S_CRED_TRANSCRIPT") == "wrong":
+            value = "wrong-value"
+        k8s_line = "%s env: ALCOVE_SUITE_K8S_CRED=%s" % (EXEC_MARKER, value)
+        return "%s args-begin\n%s\n%s args-end\n%s\n%s\n%s done" % (
+            EXEC_MARKER, args.strip(), EXEC_MARKER, k8s_line, env_line, host)
     mode = env("FAKE_EXEC_TRANSCRIPT")
     if mode == "no-args":
         return env_line + "\n" + host
@@ -162,6 +221,12 @@ def materialize_agent_run(sess):
     elif out["kind"] == "exec":
         out["status"] = env("FAKE_EXEC_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_EXEC_EXIT", "0") or 0)
+    elif out["kind"] == "cred":
+        out["status"] = env("FAKE_CRED_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_CRED_EXIT", "0") or 0)
+    elif out["kind"] == "k8scred":
+        out["status"] = env("FAKE_K8S_CRED_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_K8S_CRED_EXIT", "0") or 0)
     else:
         out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
@@ -187,7 +252,8 @@ def agent_run_transcripts(server, sess):
     if env("FAKE_TRANSCRIPT_SWAP") and server.logins >= 2:
         kind = "fail" if kind == "timeout" else "timeout"
     return [{"type": "text",
-             "content": agent_run_transcript(kind, sess["task_id"]),
+             "content": agent_run_transcript(kind, sess["task_id"],
+                                             server.cred_value),
              "timestamp": sess["started_at"], "source": "executable"}]
 
 
@@ -504,6 +570,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/v1/user/settings/agent-repos"):
             self._json(200, {"repos": self.server.repos})
             return
+        if self.path == "/api/v1/credentials":
+            creds = list(self.server.creds.values())
+            self._json(200, {"credentials": creds, "count": len(creds)})
+            return
+        if self.path.startswith("/api/v1/credentials/"):
+            cid = self.path.split("/")[4].split("?")[0]
+            cred = self.server.creds.get(cid)
+            if cred is None:
+                self._json(404, {"error": "credential not found"})
+                return
+            self._json(200, cred)
+            return
         self._json(404, {"error": "not found: " + self.path})
 
     def agent_run(self, sid):
@@ -639,11 +717,30 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/v1/agent-definitions/sync":
             self._json(200, {"synced": True})
             return
+        if self.path == "/api/v1/credentials":
+            # The suite's own test credential: stored (never encrypted,
+            # it is a dummy marker), served back, deleted by the check.
+            req = json.loads(body)
+            fail = env("FAKE_CRED_CREATE_FAIL")
+            if fail:
+                self._raw(int(fail), '{"error":"create refused"}')
+                return
+            cid = str(uuid.uuid4())
+            cred = {"id": cid, "name": req.get("name", ""),
+                    "provider": req.get("provider", ""),
+                    "auth_type": req.get("auth_type", "")}
+            self.server.creds[cid] = cred
+            if cred["name"] == CRED_NAME:
+                self.server.cred_value = req.get("credential", "")
+            state_line({"event": "cred-create", "name": cred["name"], "id": cid})
+            self._json(201, cred)
+            return
         if self.path.startswith("/api/v1/agent-definitions/") and \
                 self.path.endswith("/run"):
             name = self.path.split("/")[4]
             kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
-                    EXEC_AGENT: "exec"}.get(name)
+                    EXEC_AGENT: "exec", CRED_AGENT: "cred",
+                    K8S_AGENT: "k8scred"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None
             if kind is None:
@@ -687,6 +784,15 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
+        if self.path.startswith("/api/v1/credentials/"):
+            cid = self.path.split("/")[4].split("?")[0]
+            if cid not in self.server.creds:
+                self._json(404, {"error": "credential not found"})
+                return
+            del self.server.creds[cid]
+            state_line({"event": "cred-delete", "id": cid})
+            self._json(200, {"deleted": True})
+            return
         if self.path.split("?")[0] == "/api/v1/sessions":
             # The bulk endpoint: an ids list, terminal sessions only, like
             # the real Bridge.
@@ -737,6 +843,16 @@ class Handler(BaseHTTPRequestHandler):
 server = HTTPServer(("127.0.0.1", int(env("FAKE_PORT", "0"))), Handler)
 server.sessions = {}
 server.agent_runs = {}
+# The team's stored credentials and the value the suite's own test
+# credential carries (set when the suite POSTs it, read when the cred
+# fixture run's transcript is served). FAKE_CRED_LEFTOVER pre-seeds one
+# under the suite's fixed name, the leftover a failed pass left behind.
+server.creds = {}
+server.cred_value = None
+if env("FAKE_CRED_LEFTOVER"):
+    server.creds["66666666-6666-6666-6666-666666666666"] = {
+        "id": "66666666-6666-6666-6666-666666666666", "name": CRED_NAME,
+        "provider": "generic", "auth_type": "secret"}
 server.logins = 0
 server.deleted = set()
 server.repos = []
