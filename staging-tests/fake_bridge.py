@@ -73,6 +73,16 @@ by environment variables, so the tests can cover pass and every failure path:
                         first (default 1), like FAKE_COMPLETION_POLLS
   FAKE_HIDE_AGENT_DEFS non-empty to answer 404 to every fixture dispatch,
                         as if the fixture repository had never synced
+  FAKE_EXEC_RECORDS    status the exec run records instead of
+                        "completed"
+  FAKE_EXEC_TRANSCRIPT "no-args" (the transcript carries the env line but
+                        none of the arg lines) or "no-env" (args but no
+                        env line) — to break what the exec check guards
+  FAKE_EXEC_EXIT       exit code the exec run records (default 0), so the
+                        check's exit-code assertion can be proven red
+  FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
+                        once its terminal state has been served once) —
+                        the run finished, then its detail is unreadable
   FAKE_TRANSCRIPT_AFTER "gone" (transcript endpoint 404s and the detail
                         carries no transcript) or "empty" (transcript
                         endpoint answers an empty list) — but only once a
@@ -107,16 +117,32 @@ FIXTURE_AGENT = "alcove-suite-schedule-fixture"
 FIXTURE_MARKER = "ALCOVE-SUITE-SCHEDULE-FIXTURE"
 TIMEOUT_AGENT = "alcove-suite-timeout-fixture"
 FAIL_AGENT = "alcove-suite-fail-fixture"
+EXEC_AGENT = "alcove-suite-exec-fixture"
+EXEC_MARKER = "ALCOVE-SUITE-EXEC-FIXTURE"
+EXEC_ENV_MARKER = "alcove-suite-exec-env-marker"
 
 
 def agent_run_transcript(kind, task_id):
-    """The transcript line the real fixture prints. The timeout fixture
+    """The transcript lines the real fixture prints. The timeout fixture
     echoes its start marker first and then sleeps past its timeout, so
     the partial transcript carries exactly that line; the fail fixture
-    prints its marker and exits."""
+    prints its marker and exits; the exec fixture echoes every configured
+    arg and the configured env, which is what the exec check asserts."""
     if kind == "timeout":
         return "ALCOVE-SUITE-TIMEOUT-FIXTURE start host=alcove-task-%s-abcde" % task_id
-    return "ALCOVE-SUITE-FAIL-FIXTURE host=alcove-task-%s-abcde" % task_id
+    if kind == "fail":
+        return "ALCOVE-SUITE-FAIL-FIXTURE host=alcove-task-%s-abcde" % task_id
+    host = "%s host=alcove-task-%s-abcde" % (EXEC_MARKER, task_id)
+    args = "".join("\n%s arg: %s" % (EXEC_MARKER, a)
+                   for a in ("--marker", EXEC_MARKER, "arg-one"))
+    env_line = "%s env: ALCOVE_SUITE_FIXTURE_ENV=%s" % (EXEC_MARKER, EXEC_ENV_MARKER)
+    mode = env("FAKE_EXEC_TRANSCRIPT")
+    if mode == "no-args":
+        return env_line + "\n" + host
+    if mode == "no-env":
+        return "%s args-begin\n%s\n%s args-end\n%s" % (EXEC_MARKER, args.strip(), EXEC_MARKER, host)
+    return "%s args-begin\n%s\n%s args-end\n%s\n%s done" % (
+        EXEC_MARKER, args.strip(), EXEC_MARKER, env_line, host)
 
 
 def materialize_agent_run(sess):
@@ -124,7 +150,7 @@ def materialize_agent_run(sess):
     for the first FAKE_AGENT_RUN_POLLS detail reads, then terminal with
     the state the tests chose (defaults: the real behavior — "timeout"
     with no exit code for the timeout fixture, "error" with exit code 7
-    for the fail one)."""
+    for the fail one, "completed" with exit code 0 for the exec one)."""
     out = dict(sess)
     if out["polls"] <= int(env("FAKE_AGENT_RUN_POLLS", "1")):
         out["status"] = "running"
@@ -133,6 +159,9 @@ def materialize_agent_run(sess):
         return out
     if out["kind"] == "timeout":
         out["status"] = env("FAKE_TIMEOUT_RECORDS", "timeout") or "timeout"
+    elif out["kind"] == "exec":
+        out["status"] = env("FAKE_EXEC_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_EXEC_EXIT", "0") or 0)
     else:
         out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
@@ -451,7 +480,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
-            self._json(200, self.session_detail(sid))
+            detail = self.session_detail(sid)
+            if detail is None:
+                self._json(404, {"error": "session not found"})
+                return
+            self._json(200, detail)
             return
         if self.path.startswith("/api/v1/user/settings/agent-repos"):
             self._json(200, {"repos": self.server.repos})
@@ -491,6 +524,14 @@ class Handler(BaseHTTPRequestHandler):
         # test hid it), its polls counted so it turns terminal in its own
         # time.
         if sid in self.server.agent_runs:
+            sess = self.server.agent_runs[sid]
+            # FAKE_EXEC_DETAIL="gone": the exec run's terminal state is
+            # served once (agent_wait_terminal sees it finish), and every
+            # detail read after that 404s — a run that finished whose
+            # detail became unreadable.
+            if sess.get("kind") == "exec" and env("FAKE_EXEC_DETAIL") == "gone" \
+               and sess.get("polls", 0) > int(env("FAKE_AGENT_RUN_POLLS", "1")) + 1:
+                return None
             return self.agent_run(sid)
         # Fixture runs served with their transcript.
         if sid in self.server.fixture_sessions:
@@ -586,7 +627,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/v1/agent-definitions/") and \
                 self.path.endswith("/run"):
             name = self.path.split("/")[4]
-            kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail"}.get(name)
+            kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
+                    EXEC_AGENT: "exec"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None
             if kind is None:

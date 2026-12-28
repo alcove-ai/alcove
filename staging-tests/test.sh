@@ -92,7 +92,8 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 4 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 5 skipped"
+assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
 assert_in  "pass: line 9 skipped" "REPORT: SKIP timeout-failure"
 assert_in  "pass: line 10 skipped" "REPORT: SKIP transcripts"
 assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
@@ -265,7 +266,7 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 10 passed, 0 failed, 0 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 11 passed, 0 failed, 0 skipped"
 assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
 assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
 if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
@@ -627,7 +628,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 9 passed, 0 failed, 1 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 10 passed, 0 failed, 1 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -710,6 +711,7 @@ assert_in  "line 9: duration reported" "the timeout run lasted"
 assert_in  "line 9: no exit code note" "no exit code in the record"
 assert_in  "line 10: pass reported" "REPORT: PASS transcripts"
 assert_in  "line 10: wording" "read after sign-out and re-sign-in"
+assert_in  "line 3: pass reported" "REPORT: PASS executable-run"
 assert_in  "line 9/10: both dispatched" '"event": "agent-run"' "$events"
 assert_in  "line 9/10: re-signed-in" '"event": "login-ok"' "$events"
 # The second login must have happened before the transcript reads: at
@@ -720,8 +722,8 @@ if [ "$logins_total" -ge 2 ]; then
 else
   bad "line 10: transcripts read after a fresh sign-in: $logins_total logins in $events"
 fi
-# Both line-9 sessions were deleted by the check itself (not left for the
-# final cleanup): exactly two agent-run sessions, both deleted with
+# The line-3/9 sessions were deleted by the check that owned them (not
+# left for the final cleanup): every agent-run session is deleted with
 # action=delete.
 agent_run_ids="$(grep -o '"event": "agent-run", "agent": "[^"]*", "id": "[^"]*"' "$events" | grep -o '[0-9a-f-]\{36\}"$' | tr -d '"')"
 deleted_ids="$(grep '"event": "delete"' "$events" | grep -o '[0-9a-f-]\{36\}' | sort -u)"
@@ -838,6 +840,8 @@ assert_in  "no definitions: wording" "dispatching"
 # No run was dispatched, so the check after it has nothing to read and
 # skips — it still ran.
 assert_in  "no definitions: later check still ran" "REPORT: SKIP transcripts"
+assert_in  "no definitions: exec check reported" "REPORT: FAIL executable-run"
+assert_in  "no definitions: exec check tag" "REPORT: FAIL executable-run (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # A failure of a check NOT on the report-only list still exits 1, and its
@@ -886,11 +890,92 @@ assert_in  "delete fail: check 10 reported" "REPORT: FAIL transcripts"
 assert_in  "delete fail: check 10 tag" "REPORT: FAIL transcripts (report only)"
 assert_in  "delete fail: cleanup reported" "REPORT: FAIL cleanup"
 assert_in  "delete fail: cleanup says report only" "a fixture run was not removed (report only, like the check that owns the run"
-assert_in  "delete fail: report-only summary" "report-only checks: 2 failed"
+assert_in  "delete fail: report-only summary" "report-only checks: 3 failed"
 # The deletes of the fixture runs were refused, so check 10 reported the
 # 500 itself.
 assert_in  "delete fail: check 10 saw the 500" "delete of"
+assert_in  "delete fail: exec check reported" "REPORT: FAIL executable-run"
+assert_in  "delete fail: exec check tag" "REPORT: FAIL executable-run (report only)"
 kill "$fake_pid" 2>/dev/null
+
+# --- line 3: a run from a downloaded executable, with args and env ---------
+#
+# The exec fixture dispatch goes through the same endpoint; the knobs
+# break what the check guards: a wrong recorded state, an executable
+# that never saw its args, one that never saw its env, and the check
+# coming off the list.
+
+run_case "line 3: exec run recorded as error fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_RECORDS=error \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3a"
+assert_in  "exec wrong state: reported" "REPORT: FAIL executable-run"
+assert_in  "exec wrong state: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "exec wrong state: wording" "recorded 'error', want 'completed'"
+assert_in  "exec wrong state: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
+run_case "line 3: transcript without the args fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-args \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3b"
+assert_in  "no args: reported" "REPORT: FAIL executable-run"
+assert_in  "no args: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "no args: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE arg: --marker'"
+kill "$fake_pid" 2>/dev/null
+
+run_case "line 3: transcript without the env fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-env \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3c"
+assert_in  "no env: reported" "REPORT: FAIL executable-run"
+assert_in  "no env: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "no env: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_FIXTURE_ENV=alcove-suite-exec-env-marker'"
+kill "$fake_pid" 2>/dev/null
+
+# A completed run that records a non-zero exit code fails the check the
+# same report-only way: the fake serves "completed" with exit code 9.
+run_case "line 3: exec run completed with exit code 9 fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_EXIT=9 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3e"
+assert_in  "exec exit code: reported" "REPORT: FAIL executable-run"
+assert_in  "exec exit code: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "exec exit code: wording" "exit code \"exit_code\":9, want 0"
+assert_in  "exec exit code: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
+# A detail that 404s after the run finished: the wait saw the terminal
+# state once, then the verify read is refused, and the check fails.
+run_case "line 3: detail gone after the run finished fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_DETAIL=gone \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3f"
+assert_in  "exec detail gone: reported" "REPORT: FAIL executable-run"
+assert_in  "exec detail gone: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "exec detail gone: helper wording" "detail of"
+assert_in  "exec detail gone: helper wording 2" "returned 404: {\"error\":\"session not found\"}"
+assert_in  "exec detail gone: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
+# Off the list the same wrong state decides: exit 1, no report-only tag
+# on the exec FAIL lines, and the always-run cleanup still removed the
+# run (the suite never deleted it in the check).
+run_case "line 3 off the list: a wrong exec state decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_RECORDS=error \
+  ALCOVE_SUITE_REPORT_ONLY="timeout-failure transcripts" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3d"
+assert_in  "exec off the list: reported" "REPORT: FAIL executable-run"
+assert_not_in "exec off the list: no tag on the check" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec off the list: no tag on the helper" "report only): session"
+assert_in  "exec off the list: run still cleaned up" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------
