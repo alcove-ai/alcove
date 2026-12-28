@@ -92,7 +92,8 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 0 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 2 skipped"
+assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
 assert_in  "pass: leftover cancelled then deleted (cancel)" '"event": "cancel", "id": "11111111-1111-1111-1111-111111111111"' "$events"
 assert_in  "pass: leftover deleted" '"event": "delete", "id": "11111111-1111-1111-1111-111111111111"' "$events"
 assert_in  "pass: completed leftover deleted" '"event": "delete", "id": "22222222-2222-2222-2222-222222222222"' "$events"
@@ -129,7 +130,7 @@ kill "$fake_pid" 2>/dev/null
 run_case "report mode: login failure decides nothing" 0 \
   FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=report
 assert_in "login fail (report): reported" "REPORT: FAIL sign-in"
-assert_in "login fail (report): summary" "REPORT: staging-work checks: 5 passed, 1 failed, 0 skipped"
+assert_in "login fail (report): summary" "REPORT: staging-work checks: 0 passed, 1 failed, 0 skipped"
 kill "$fake_pid" 2>/dev/null
 
 run_case "default mode is report: login failure exits 0" 0 \
@@ -222,6 +223,471 @@ run_case "decide mode: no login fails the suite" 1 \
   FAKE_LOGIN_FAIL=401 ALCOVE_SUITE_MODE=decide \
   ALCOVE_STAGING_TEST_USERNAME= ALCOVE_STAGING_TEST_PASSWORD=
 assert_in "no login (decide): fail line" "FAIL: decide mode requires the test login"
+kill "$fake_pid" 2>/dev/null
+
+# --- the schedule checks (fixture repository attached) ----------------------
+#
+# Shrunk timings: a 4-second slot, 1 second of slack, an 8-second
+# stuck-after, and small sync/fire timeouts, so each case runs in seconds.
+# The fixture repo URL is never fetched: the fake Bridge plays the syncer.
+# The fake fires each slot at a random phase of up to 1 s — like the real
+# scheduler's tick landing within the suite's dispatch slack, which it must:
+# a slot's count is final once its start plus the slack has passed, so a
+# fire has to land inside that window. The deploy time
+# (ALCOVE_SUITE_DEPLOYED_AT, required by check 8) is set per case: an
+# old deploy when the whole window's history is this version's to answer
+# for, a fresh one for the release-crossing and deploy-floor cases.
+
+SCHED_ENV=(
+  ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo"
+  ALCOVE_SUITE_FIXTURE_SLOT=4 ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=8
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=30 ALCOVE_SUITE_SCHEDULE_SLACK=1
+  ALCOVE_SUITE_STUCK_AFTER=8 FAKE_FIXTURE_SLOT=4 FAKE_SCHEDULE_DELAY=1
+  FAKE_SCHEDULE_PHASE_MAX=1
+  ALCOVE_SUITE_MODE=decide
+)
+
+sdir="$(mktemp -d)"
+dep_now="$(( $(date -u +%s) ))"
+dep_old="$(( $(date -u +%s) - 3600 ))"
+
+# The early cases share SCHED_ENV (which pins the fake's firing phase to
+# the suite's slack — the count-final rule requires a fire to land inside
+# it); only what differs is spelled out.
+run_case "schedule: first run fires and records (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-a"
+assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
+assert_in  "schedule: fires exactly once" "fired once, on time"
+assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
+assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 8 passed, 0 failed, 0 skipped"
+assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
+assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
+if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
+  ok "schedule: state file recorded"
+else
+  bad "schedule: state file recorded: $(cat "$sdir/state-a" 2>/dev/null)"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# A pre-existing state file 40 seconds back, same version, with the fake
+# firing for every slot (60 seconds before attach included): the survival
+# check verifies the window's history and prunes what it verified in bulk.
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 40) / 4 * 4 ))" > "$sdir/state-b"
+run_case "schedule: survival verifies the window's history" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_old" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-b"
+assert_in  "survival: passes" "REPORT: PASS schedule-survives"
+assert_in  "survival: slots verified" "slot(s) verified"
+assert_in  "survival: bulk pruning reported" "run(s) pruned in bulk"
+if grep -q '"event": "bulk-delete"' "$events"; then
+  ok "survival: pruned runs bulk-deleted"
+else
+  bad "survival: pruned runs bulk-deleted: no bulk-delete event in $events"
+fi
+kill "$fake_pid" 2>/dev/null
+
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-c"
+run_case "schedule: a missed slot fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-c"
+assert_in "missed slot: reported" "REPORT: FAIL schedule-survives"
+assert_in "missed slot: wording" "no run (missed)"
+kill "$fake_pid" 2>/dev/null
+
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-d"
+run_case "schedule: a doubled slot fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_DOUBLE_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-d"
+assert_in "doubled slot: reported" "REPORT: FAIL schedule-survives"
+assert_in "doubled slot: wording" "want exactly 1 (doubled)"
+kill "$fake_pid" 2>/dev/null
+
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-e"
+run_case "schedule: a run stuck across a release fails it (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_STUCK_AT="$(( ($(date -u +%s) - 8) / 4 * 4 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-e"
+assert_in "stuck run: reported" "REPORT: FAIL schedule-survives"
+assert_in "stuck run: wording" "still running"
+kill "$fake_pid" 2>/dev/null
+
+run_case "schedule: no slot firing fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 \
+  FAKE_SCHEDULE_MODE=never \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-f"
+assert_in "never fires: reported" "REPORT: FAIL schedule-fires"
+assert_in "never fires: wording" "no slot fired"
+kill "$fake_pid" 2>/dev/null
+
+run_case "schedule: a doubled fresh slot fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=double \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-g"
+assert_in "fresh doubled: reported" "REPORT: FAIL schedule-fires"
+assert_in "fresh doubled: wording" "has 2 runs, want exactly 1"
+kill "$fake_pid" 2>/dev/null
+
+run_case "schedule: schedule not appearing fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT=3 \
+  FAKE_SCHEDULE_MODE=once FAKE_HIDE_SCHEDULE=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-h"
+assert_in "no schedule: reported" "REPORT: FAIL schedule-fires"
+assert_in "no schedule: wording" "fixture schedule did not appear"
+kill "$fake_pid" 2>/dev/null
+
+run_case "schedule: a firing failure decides nothing in report mode" 0 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT=6 \
+  FAKE_SCHEDULE_MODE=never ALCOVE_SUITE_MODE=report \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-i"
+assert_in "report mode: failure reported only" "REPORT: FAIL schedule-fires"
+kill "$fake_pid" 2>/dev/null
+
+
+# --- the six review fixes, one test each -----------------------------------
+#
+# Each problem found in the review of the schedule checks gets its own
+# test; each one fails against the reviewed head and passes against the
+# fixed run.sh. The fake Bridge keeps fired runs "running" for a while
+# (FAKE_FIXTURE_RUN_HOLD) and pages the session list at 100 like the real
+# one, so the suite's waiting and paging are exercised for real.
+
+
+# bulk_total [EVENTS] -> how many sessions the suite deleted in bulk.
+bulk_total() {
+  grep -o '"event": "bulk-delete", "count": [0-9]*' "${1:-$events}" \
+    | grep -o '[0-9]*$' | awk '{ s += $1 } END { print s + 0 }'
+}
+
+# seeds_for LAST SLOT COUNT -> a JSON list of fixture runs, one per slot,
+# ending at the LAST slot boundary. Used to give the install a history
+# longer than one page of the session list.
+schedule_seeds() {
+  python3 -c '
+import json, sys, time
+last, slot, n = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+runs = []
+for k in range(n):
+    st = last - slot * (n - 1 - k)
+    runs.append({
+        "id": "bbbbbbbb-0000-4000-8000-%012d" % k,
+        "task_id": "cccccccc-0000-4000-8000-%012d" % k,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st)),
+    })
+print(json.dumps(runs))' "$1" "$2" "$3"
+}
+
+# 1. Check 7 must wait for the fired run to finish before verifying it:
+# the run is still starting when it first appears in the list.
+run_case "fix 1: a fired run still starting is waited for" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_FIXTURE_RUN_HOLD=3 FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix1"
+assert_in "fix 1: fires and verifies" "fired once, on time, completed on a real pod"
+assert_in "fix 1: survival first observation" "REPORT: PASS schedule-survives"
+kill "$fake_pid" 2>/dev/null
+
+# 2. Check 8 must follow the session list across pages: the fake covers
+# 150 slots before attach (more than one page of 100), every slot in the
+# window is judged, and the whole history is pruned in bulk. An old deploy
+# makes the whole history this version's to answer for.
+fix2_first="$(( ($(date -u +%s) - 580) / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.9.9\n' "$fix2_first" > "$sdir/state-fix2"
+run_case "fix 2: history longer than one page is fully judged" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every FAKE_EVERY_SPAN=600 \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 3600 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix2"
+assert_in "fix 2: passes" "REPORT: PASS schedule-survives"
+if [ "$(bulk_total)" -ge 145 ]; then
+  ok "fix 2: the whole history pruned in bulk ($(bulk_total))"
+else
+  bad "fix 2: history pruned: $(bulk_total) of ~150 in $events"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# 3. History older than the judged window is never walked: it is pruned
+# in bulk instead, so a quiet week costs a handful of requests, and a
+# missed slot from before the window cannot block this release.
+fix3_first="$(( ($(date -u +%s) - 580) / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.9.9\n' "$fix3_first" > "$sdir/state-fix3"
+run_case "fix 3: a quiet week is judged in a bounded window" 0 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_JUDGE_WINDOW=20 FAKE_SCHEDULE_MODE=every FAKE_EVERY_SPAN=600 \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 3600 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix3"
+assert_in "fix 3: passes" "REPORT: PASS schedule-survives"
+if [ "$(bulk_total)" -ge 95 ]; then
+  ok "fix 3: pre-window history pruned in bulk ($(bulk_total))"
+else
+  bad "fix 3: pre-window history pruned: $(bulk_total) of ~150 in $events"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# 4. A missed slot from before the window does not block the release:
+# only slots inside the window are this version's to answer for. The
+# release crossing (the state carries another version) must still verify
+# the run that was in flight across the replacement.
+fix4_hole="$(( ($(date -u +%s) - 24) / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.8.8\n' "$(( ($(date -u +%s) - 40) / 4 * 4 ))" > "$sdir/state-fix4a"
+run_case "fix 4: a missed slot before the window does not block the release" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every FAKE_FIXTURE_RUN_HOLD=5 \
+  FAKE_SCHEDULE_HOLE_AT="$fix4_hole" ALCOVE_SUITE_JUDGE_WINDOW=16 \
+  ALCOVE_SUITE_DEPLOYED_AT="$(date -u +%s)" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix4a"
+assert_in "fix 4: release crossing noted" "release crossed 9.8.8 -> 9.9.9"
+assert_in "fix 4: run in flight verified" "in flight across the replacement"
+assert_in "fix 4: passes" "REPORT: PASS schedule-survives"
+kill "$fake_pid" 2>/dev/null
+
+# 4b. A failure must keep failing on a rerun of the same version: the
+# state advances only through the last slot the walk verified, so the
+# missed slot is judged again while it stays inside the window.
+fix4b_hole="$(( ($(date -u +%s) - 8) / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( fix4b_hole - 20 ))" > "$sdir/state-fix4b"
+run_case "fix 4b: a missed slot fails this version" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$fix4b_hole" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix4b"
+assert_in "fix 4b: missed slot reported" "no run (missed)"
+if grep -q "^checked_until=$(( fix4b_hole - 4 ))$" "$sdir/state-fix4b"; then
+  ok "fix 4b: state advanced through the last verified slot"
+else
+  bad "fix 4b: state advanced: $(cat "$sdir/state-fix4b" 2>/dev/null)"
+fi
+kill "$fake_pid" 2>/dev/null
+
+run_case "fix 4b: rerunning the same version does not wave it through" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$fix4b_hole" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 60 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix4b"
+assert_in "fix 4b rerun: still failing" "no run (missed)"
+kill "$fake_pid" 2>/dev/null
+
+# 5. A release crossing must name the run that was in flight across the
+# Bridge replacement and prove it finished with its result. The hold
+# keeps every run in flight well past half its slot, like the fixture.
+printf 'checked_until=%s\nversion=9.8.8\n' "$(( ($(date -u +%s) - 20) / 4 * 4 ))" > "$sdir/state-fix5a"
+run_case "fix 5: the release crossing verifies the run in flight" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every FAKE_FIXTURE_RUN_HOLD=12 ALCOVE_SUITE_STUCK_AFTER=30 \
+  ALCOVE_SUITE_DEPLOYED_AT="$(date -u +%s)" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix5a"
+assert_in "fix 5: crossing named" "release crossed 9.8.8 -> 9.9.9"
+assert_in "fix 5: in-flight run verified" "was in flight across the replacement and finished with its result"
+assert_in "fix 5: passes" "REPORT: PASS schedule-survives"
+kill "$fake_pid" 2>/dev/null
+
+# 5b. With nothing in flight across the replacement the crossing fails:
+# the fixture is built so a run always is.
+printf 'checked_until=%s\nversion=9.8.8\n' "$(( ($(date -u +%s) - 20) / 4 * 4 ))" > "$sdir/state-fix5b"
+run_case "fix 5b: a crossing with no run in flight fails" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  ALCOVE_SUITE_DEPLOYED_AT="$(date -u +%s)" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix5b"
+assert_in "fix 5b: no in-flight run reported" "no fixture run was in flight across the replacement"
+kill "$fake_pid" 2>/dev/null
+
+# 6. A slot is judged as soon as its count is final — its start plus the
+# slack — even while the slot is still open, so a double whose second run
+# lands inside the slack (a late-arriving record, like a second
+# dispatch's) is caught by this very run, not the next one. The suite run
+# below starts a slot early; check 7's wait for the fired run's slot to
+# end puts the walk past the count-final point, and the rerun must not
+# wave the double through.
+fix6_b1=$(( ( $(date -u +%s) + 27 ) / 8 * 8 ))
+fix6_wait=$(( fix6_b1 - 16 - $(date -u +%s) ))
+[ "$fix6_wait" -gt 0 ] && sleep "$fix6_wait"
+fix6_iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+fix6_seeds="[$(schedule_seeds "$(( fix6_b1 - 16 ))" 8 1 | tr -d '[]'),"
+fix6_seeds+=$(printf '{"id":"dddddddd-0000-4000-8000-000000000002","task_id":"eeeeeeee-0000-4000-8000-000000000002","started_at":"%s"},' "$(fix6_iso "$fix6_b1")")
+fix6_seeds+=$(printf '{"id":"dddddddd-0000-4000-8000-000000000003","task_id":"eeeeeeee-0000-4000-8000-000000000003","started_at":"%s","appears_at":%s}' "$(fix6_iso "$(( fix6_b1 + 1 ))")" "$(( fix6_b1 + 1 ))")
+fix6_seeds+="]"
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( fix6_b1 - 24 ))" > "$sdir/state-fix6"
+run_case "fix 6: a late double inside the slack is caught in the same run" 1 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_FIXTURE_SLOT=8 ALCOVE_SUITE_SCHEDULE_SLACK=2 \
+  ALCOVE_SUITE_STUCK_AFTER=16 \
+  FAKE_FIXTURE_SLOT=8 FAKE_SCHEDULE_DELAY=2 FAKE_SCHEDULE_PHASE_MAX=2 \
+  FAKE_SCHEDULE_MODE=once FAKE_SEEDED_SCHEDULE_SESSIONS="$fix6_seeds" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 300 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix6"
+assert_in "fix 6: doubled slot reported" "slot $fix6_b1 has 2 runs, want exactly 1 (doubled)"
+if grep -q "^checked_until=$(( fix6_b1 - 8 ))$" "$sdir/state-fix6"; then
+  ok "fix 6: state advanced through the last verified slot"
+else
+  bad "fix 6: state: $(cat "$sdir/state-fix6" 2>/dev/null)"
+fi
+kill "$fake_pid" 2>/dev/null
+
+run_case "fix 6: the rerun does not wave the double through" 1 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_FIXTURE_SLOT=8 ALCOVE_SUITE_SCHEDULE_SLACK=2 \
+  ALCOVE_SUITE_STUCK_AFTER=16 \
+  FAKE_FIXTURE_SLOT=8 FAKE_SCHEDULE_DELAY=2 FAKE_SCHEDULE_PHASE_MAX=2 \
+  FAKE_SCHEDULE_MODE=once FAKE_SEEDED_SCHEDULE_SESSIONS="$fix6_seeds" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 300 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-fix6"
+assert_in "fix 6 rerun: still failing" "want exactly 1 (doubled)"
+kill "$fake_pid" 2>/dev/null
+
+# --- the second review round ----------------------------------------------
+#
+# The follow-up review of the schedule checks: the fixture's cadence moves
+# to */5 (one minute cannot work with the Bridge's 60 s tick — the fake now
+# fires each slot at a random phase instead of on the boundary), a failed
+# release crossing keeps the old version in the state so the rerun judges
+# it again, and the survival check judges only slots from the one before
+# this version's own deploy — so it requires the deploy time and skips
+# without it.
+
+# A failed crossing keeps the old version: the rerun of the same version
+# must fail the same way instead of skipping the crossing check (the old
+# head recorded the new version on the failed crossing, so the rerun saw
+# old equal to new and waved it through).
+printf 'checked_until=%s\nversion=9.8.8\n' "$(( ($(date -u +%s) - 20) / 4 * 4 ))" > "$sdir/state-x1"
+run_case "crossing: no run in flight fails the release (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  ALCOVE_SUITE_DEPLOYED_AT="$(date -u +%s)" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-x1"
+assert_in "crossing: no in-flight run reported" "no fixture run was in flight across the replacement"
+if grep -q '^version=9.8.8$' "$sdir/state-x1"; then
+  ok "crossing: state keeps the old version"
+else
+  bad "crossing: state keeps the old version: $(cat "$sdir/state-x1" 2>/dev/null)"
+fi
+kill "$fake_pid" 2>/dev/null
+
+run_case "crossing: the rerun fails the same way (decide)" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  ALCOVE_SUITE_DEPLOYED_AT="$(date -u +%s)" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-x1"
+assert_in "crossing rerun: still failing" "no fixture run was in flight across the replacement"
+if grep -q '^version=9.8.8$' "$sdir/state-x1"; then
+  ok "crossing rerun: the old version is still in the state"
+else
+  bad "crossing rerun: the old version is still in the state: $(cat "$sdir/state-x1" 2>/dev/null)"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# A missed slot from before this version's own deploy does not block the
+# release: the walk judges only slots from the one before the deploy
+# onward, so a fix released inside the judged window is not held to the
+# very slot it fixes.
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-x2"
+run_case "deploy floor: a missed slot before the deploy is forgiven" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$(( ($(date -u +%s) - 16) / 4 * 4 ))" \
+  ALCOVE_SUITE_DEPLOYED_AT="$(( $(date -u +%s) - 2 ))" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-x2"
+assert_in "deploy floor: passes" "REPORT: PASS schedule-survives"
+assert_not_in "deploy floor: the pre-deploy hole is not judged" "no run (missed)"
+kill "$fake_pid" 2>/dev/null
+
+# Without the deploy time the survival check is SKIPped, not judged: slots
+# cannot be attributed to a version without it. The runner change that
+# turns the checks on must pass ALCOVE_SUITE_DEPLOYED_AT in the same
+# change.
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( ($(date -u +%s) - 60) / 4 * 4 ))" > "$sdir/state-x3"
+run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
+assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
+assert_in "no deploy time: wording" "no deploy time recorded"
+assert_in "no deploy time: summary" "staging-work checks: 7 passed, 0 failed, 1 skipped"
+kill "$fake_pid" 2>/dev/null
+
+# --- the third review round -----------------------------------------------
+#
+# A slot's count is final once its start plus the dispatch slack has
+# passed, not its whole length, and the survival check waits for the
+# deploy's own slot and the one after it to reach that point before
+# judging. The suite starts about a minute after a real deploy; here the
+# deploy is "now" and the suite runs at once, so the check's own wait
+# plays the part of that minute. Those two slots are exactly the ones a
+# release can miss or double, so they must fail this release's own run
+# instead of being forgiven by the next release. A run still in flight
+# in a judged slot is fine: it counts as the slot's one run.
+
+# (a) A missed slot at the deploy: the deploy's own slot never fires.
+dep_fresh="$(date -u +%s)"
+dep_slot="$(( dep_fresh / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( dep_fresh - 64 ))" > "$sdir/state-dm"
+run_case "deploy: a missed slot at the deploy fails the release" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_SCHEDULE_HOLE_AT="$dep_slot" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_fresh" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-dm"
+assert_in "deploy: missed slot reported" "no run (missed)"
+if grep -qF "slot $dep_slot has no run" "$out"; then
+  ok "deploy: the missed slot is the deploy's own"
+else
+  bad "deploy: the missed slot is the deploy's own: no fail line for slot $dep_slot in $out"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# (b) A doubled slot at the deploy: the deploy's own slot fires twice.
+dep_fresh="$(date -u +%s)"
+dep_slot="$(( dep_fresh / 4 * 4 ))"
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( dep_fresh - 64 ))" > "$sdir/state-dd"
+run_case "deploy: a doubled slot at the deploy fails the release" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=every \
+  FAKE_DOUBLE_AT="$dep_slot" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_fresh" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-dd"
+assert_in "deploy: doubled slot reported" "want exactly 1 (doubled)"
+if grep -qF "slot $dep_slot has 2 runs" "$out"; then
+  ok "deploy: the doubled slot is the deploy's own"
+else
+  bad "deploy: the doubled slot is the deploy's own: no fail line for slot $dep_slot in $out"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# A run still in flight in the deploy's own slot is not a failure: the
+# slot's count is final and its one run is counted, whatever its state —
+# the stuck-after rule, not the release, judges it later.
+dep_fresh="$(date -u +%s)"
+printf 'checked_until=%s\nversion=9.9.9\n' "$(( dep_fresh - 64 ))" > "$sdir/state-dr"
+run_case "deploy: a run still going in the deploy's slot passes" 0 \
+  "${SCHED_ENV[@]}" \
+  ALCOVE_SUITE_STUCK_AFTER=30 \
+  FAKE_SCHEDULE_MODE=every FAKE_FIXTURE_RUN_HOLD=9 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_fresh" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-dr"
+assert_in "deploy: run in flight passes" "REPORT: PASS schedule-survives"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------

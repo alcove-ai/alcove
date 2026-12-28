@@ -66,6 +66,48 @@ task_timeout="${ALCOVE_SUITE_TASK_TIMEOUT:-120}"     # passed to the task itself
 wait_timeout="${ALCOVE_SUITE_WAIT_TIMEOUT:-300}"    # our deadline to see it finish
 poll_interval="${ALCOVE_SUITE_POLL_INTERVAL:-5}"
 
+# Schedule-check settings. The fixture agent (staging-tests/fixtures/) fires
+# on a short cron from a fixture agent repository; with the fixture settings
+# unset the schedule checks are SKIPped so releases keep flowing in the
+# window before the promoter learns to pass them.
+fixture_repo_url="${ALCOVE_SUITE_FIXTURE_REPO_URL:-}"
+fixture_repo_ref="${ALCOVE_SUITE_FIXTURE_REPO_REF:-staging-suite-fixture}"
+fixture_slot="${ALCOVE_SUITE_FIXTURE_SLOT:-300}"     # the fixture cron's slot, seconds
+fixture_timeout="${ALCOVE_SUITE_FIXTURE_TIMEOUT:-480}" # the fixture run's own timeout, seconds
+schedule_sync_timeout="${ALCOVE_SUITE_SCHEDULE_SYNC_TIMEOUT:-300}"
+schedule_fire_timeout="${ALCOVE_SUITE_SCHEDULE_FIRE_TIMEOUT:-480}"
+# Dispatch may land this late in a slot: the Bridge's scheduler ticks every
+# 60 s from whenever the Bridge started (a restart moves the phase), so a due
+# slot fires up to a tick late, and a replacement adds its own start-up gap.
+# One tick plus a restart, about 150 s.
+schedule_slack="${ALCOVE_SUITE_SCHEDULE_SLACK:-150}"
+# A run still "running" this long after its slot started is stuck, not
+# slow: a healthy run is dispatched within the slack and bounded by the
+# fixture's own timeout, so slack plus timeout is the longest a healthy
+# run can outlive its slot start. "Missed" never depends on this: an
+# empty slot is a miss as soon as its count is final (start plus slack).
+schedule_stuck_after="${ALCOVE_SUITE_STUCK_AFTER:-$(( fixture_timeout + schedule_slack ))}"
+# The survival walk judges only a bounded window that surely contains the
+# deploy: the newest count-final slot back to one hour ago (or the last
+# verified slot, when that is more recent). Slots older than the window are
+# never judged — they are not this release's to answer for — and their runs
+# are pruned in bulk. Keeps a quiet week from turning into a walk over
+# thousands of slots.
+judge_window="${ALCOVE_SUITE_JUDGE_WINDOW:-3600}"
+# The epoch this version was deployed, supplied by the runner. The survival
+# check needs it: the release-crossing check judges the run in flight at that
+# instant, and the walk judges only slots from the one before it — a fix
+# released within the judged window must not answer for the slot it fixes.
+# Required: without it the survival check is SKIPped, so the runner change
+# that turns the checks on must pass it too.
+deployed_at="${ALCOVE_SUITE_DEPLOYED_AT:-}"
+state_file="${ALCOVE_SUITE_STATE_FILE:-}"
+# Fixed markers shared with the fixture agent definition. Never change one
+# without changing the other.
+fixture_agent="alcove-suite-schedule-fixture"    # the fixture agent's name (session task_name)
+fixture_entry_name="alcove-suite-fixture"       # the agent-repos entry's name
+fixture_marker="ALCOVE-SUITE-SCHEDULE-FIXTURE"  # the fixture executable prints this
+
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
 # escaped forms can both end up in anything we capture, and a server that
@@ -197,23 +239,34 @@ request() {
 # marker prefix — except the one named in $1 (keep, may be empty). The test
 # user's team may hold real sessions that are not ours: anything that does
 # not match both conditions is left alone. It runs on failure as well: a
-# failed run must leave staging as it found it.
+# failed run must leave staging as it found it. The list is followed across
+# every page: the API caps per_page at 100 and the team's history can be
+# longer than one page.
 cleanup_sessions() {
-  local keep="${1:-}" i id sstatus failed=0
-  request GET "/api/v1/sessions?per_page=100" || return 1
-  [ "$code" = "200" ] || return 1
-  # Every session object carries id, submitter and prompt (Go's encoder
-  # keeps them in that order, omitempty on none of the three), so the three
-  # lists line up index by index. If they ever do not, delete nothing: a
-  # mismatched list means the shape changed and this parser cannot be
-  # trusted to pick the right sessions.
-  mapfile -t ids < <(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4)
-  mapfile -t subs < <(printf '%s' "$body" | grep -o '"submitter":"[^"]*"' | cut -d'"' -f4)
-  mapfile -t prompts < <(printf '%s' "$body" | grep -o '"prompt":"[^"]*"' | cut -d'"' -f4)
-  if [ "${#ids[@]}" -ne "${#subs[@]}" ] || [ "${#ids[@]}" -ne "${#prompts[@]}" ]; then
-    echo "REPORT: FAIL cleanup: session list shape unexpected (ids ${#ids[@]}, submitters ${#subs[@]}, prompts ${#prompts[@]}); nothing deleted" >&2
-    return 1
-  fi
+  local keep="${1:-}" i id sstatus failed=0 page pages
+  local -a ids=() subs=() prompts=()
+  local -a pg_ids pg_subs pg_prompts
+  page=1; pages=1
+  while [ "$page" -le "$pages" ]; do
+    request GET "/api/v1/sessions?per_page=100&page=$page" || return 1
+    [ "$code" = "200" ] || return 1
+    pages="$(printf '%s' "$body" | grep -o '"pages":[0-9]*' | head -1 | cut -d: -f2-)"
+    [ -n "$pages" ] || pages=1
+    # Every session object carries id, submitter and prompt (Go's encoder
+    # keeps them in that order, omitempty on none of the three), so the three
+    # lists line up index by index. If they ever do not, delete nothing: a
+    # mismatched list means the shape changed and this parser cannot be
+    # trusted to pick the right sessions.
+    mapfile -t pg_ids < <(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4)
+    mapfile -t pg_subs < <(printf '%s' "$body" | grep -o '"submitter":"[^"]*"' | cut -d'"' -f4)
+    mapfile -t pg_prompts < <(printf '%s' "$body" | grep -o '"prompt":"[^"]*"' | cut -d'"' -f4)
+    if [ "${#pg_ids[@]}" -ne "${#pg_subs[@]}" ] || [ "${#pg_ids[@]}" -ne "${#pg_prompts[@]}" ]; then
+      echo "REPORT: FAIL cleanup: session list shape unexpected on page $page (ids ${#pg_ids[@]}, submitters ${#pg_subs[@]}, prompts ${#pg_prompts[@]}); nothing deleted" >&2
+      return 1
+    fi
+    ids+=("${pg_ids[@]}") subs+=("${pg_subs[@]}") prompts+=("${pg_prompts[@]}")
+    page=$(( page + 1 ))
+  done
   for i in "${!ids[@]}"; do
     id="${ids[$i]}"
     [ "$id" != "$keep" ] || continue
@@ -232,6 +285,210 @@ cleanup_sessions() {
     [ "$code" = "200" ] || failed=1
   done
   return "$failed"
+}
+
+# --- schedule-check helpers -------------------------------------------------
+#
+# The fixture schedule's runs are dispatched by the Bridge's scheduler, not
+# by the test user, so cleanup_sessions (which matches the submitter) never
+# touches them: the schedule checks own their sessions, identified by the
+# fixture agent's task_name through the agent= filter. The fixture agent,
+# its repository and the markers live in staging-tests/fixtures/.
+
+# fixture_list SINCE_EPOCH -> arrays fs_ids, fs_starts, fs_statuss: every
+# fixture session started at or after SINCE_EPOCH. The agent= filter makes
+# every listed session a fixture one, so the parallel id/started_at/status
+# lists line up index by index (all three are always present, never
+# omitted); if they ever do not, the shape changed and nothing may be
+# trusted. The API caps per_page at 100 and reports "pages", and a busy
+# fixture schedule can leave more than one page of history between runs, so
+# every page is fetched and the arrays aggregate them all.
+fixture_list() {
+  local since_iso i e page pages pg_ids pg_starts_raw pg_statuss ts
+  since_iso="$(date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ)" \
+    || { echo "FAIL: cannot format epoch $1 as a date" >&2; return 1; }
+  fs_ids=(); fs_starts=(); fs_statuss=()
+  page=1; pages=1
+  while [ "$page" -le "$pages" ]; do
+    request GET "/api/v1/sessions?agent=$fixture_agent&since=$since_iso&per_page=100&page=$page" || return 1
+    [ "$code" = "200" ] || { echo "REPORT: FAIL schedule: session list returned $code: $body" >&2; return 1; }
+    pages="$(printf '%s' "$body" | grep -o '"pages":[0-9]*' | head -1 | cut -d: -f2-)"
+    [ -n "$pages" ] || pages=1
+    mapfile -t pg_ids < <(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | cut -d'"' -f4)
+    mapfile -t pg_starts_raw < <(printf '%s' "$body" | grep -o '"started_at":"[^"]*"' | cut -d'"' -f4)
+    mapfile -t pg_statuss < <(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | cut -d'"' -f4)
+    if [ "${#pg_ids[@]}" -ne "${#pg_starts_raw[@]}" ] ||
+       [ "${#pg_ids[@]}" -ne "${#pg_statuss[@]}" ]; then
+      echo "REPORT: FAIL schedule: session list shape unexpected on page $page (ids ${#pg_ids[@]}, starts ${#pg_starts_raw[@]}, statuses ${#pg_statuss[@]}); nothing counted" >&2
+      return 1
+    fi
+    for i in "${!pg_ids[@]}"; do
+      # RFC3339 from the Bridge ("...T..:..:..Z", maybe with fractions), in
+      # a form both GNU and busybox date accept: strip the Z and any
+      # fractional seconds, turn the T into a space.
+      ts="${pg_starts_raw[$i]%Z}"
+      ts="${ts%.*}"
+      ts="${ts/T/ }"
+      e="$(date -u -d "$ts" +%s)" \
+        || { echo "FAIL: cannot parse started_at ${pg_starts_raw[$i]}" >&2; return 1; }
+      fs_ids+=("${pg_ids[$i]}")
+      fs_starts+=("$e")
+      fs_statuss+=("${pg_statuss[$i]}")
+    done
+    page=$(( page + 1 ))
+  done
+  return 0
+}
+
+# fixture_count_in_slot START END -> prints how many sessions from the last
+# fixture_list started in [START, END).
+fixture_count_in_slot() {
+  local start="$1" end="$2" i n=0
+  for i in "${!fs_ids[@]}"; do
+    if [ "${fs_starts[$i]}" -ge "$start" ] && [ "${fs_starts[$i]}" -lt "$end" ]; then
+      n=$(( n + 1 ))
+    fi
+  done
+  echo "$n"
+}
+
+# fixture_index_in_slot START END -> prints the index into the fs_* arrays of
+# the session in that slot (the caller has already established there is
+# exactly one).
+fixture_index_in_slot() {
+  local start="$1" end="$2" i
+  for i in "${!fs_ids[@]}"; do
+    if [ "${fs_starts[$i]}" -ge "$start" ] && [ "${fs_starts[$i]}" -lt "$end" ]; then
+      echo "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# fixture_verify_run ID -> checks the run completed with exit code 0, the
+# fixture marker in its transcript and the pod-hostname proof (a run whose
+# result was lost or forged cannot pass all three).
+fixture_verify_run() {
+  local id="$1" stask shost shostline
+  request GET "/api/v1/sessions/$id" || return 1
+  [ "$code" = "200" ] || { echo "REPORT: FAIL schedule: session $id detail returned $code: $body" >&2; return 1; }
+  printf '%s' "$body" | grep -q '"status":"completed"' \
+    || { echo "REPORT: FAIL schedule: session $id did not complete: $(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1)" >&2; return 1; }
+  printf '%s' "$body" | grep -q '"exit_code":0' \
+    || { echo "REPORT: FAIL schedule: session $id completed without exit code 0" >&2; return 1; }
+  stask="$(printf '%s' "$body" | grep -o '"task_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
+  shostline="$(printf '%s' "$body" | grep -o "$fixture_marker host=[^\"\\\\]*" | head -1)"
+  shost="${shostline##*host=}"
+  if [ -z "$shost" ]; then
+    echo "REPORT: FAIL schedule: session $id transcript has no marker line ($fixture_marker host=...)" >&2
+    return 1
+  fi
+  if [ "${shost#alcove-task-$stask}" = "$shost" ]; then
+    echo "REPORT: FAIL schedule: session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
+    return 1
+  fi
+  return 0
+}
+
+# fixture_wait_run ID TIMEOUT -> polls the run until it leaves "running" (a
+# real pod is still starting when the session first appears in the list;
+# verifying at that point would read a run in flight and fail) or the
+# deadline passes.
+fixture_wait_run() {
+  local id="$1" tmo="$2" deadline st
+  deadline=$(( SECONDS + tmo ))
+  while :; do
+    request GET "/api/v1/sessions/$id" || return 1
+    [ "$code" = "200" ] || { echo "REPORT: FAIL schedule: session $id detail returned $code: $body" >&2; return 1; }
+    st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+    if [ "$st" != "running" ]; then
+      return 0
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "REPORT: FAIL schedule: session $id still running after ${tmo}s" >&2
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
+}
+
+# fixture_bulk_delete IDS_FILE -> deletes the fixture sessions named in the
+# file (one id per line) through the bulk endpoint (DELETE /api/v1/sessions
+# with an ids list), 100 ids per call: pruning a quiet week's history one
+# delete at a time is a thousand requests; in bulk it is a handful. The
+# endpoint deletes terminal sessions only — anything still running is left
+# for the walk's pending logic or a later run. Sets bulk_deleted to the
+# count the Bridge reports; a refused chunk is reported, not fatal, because
+# pruning is housekeeping and must never mask the verdict of the walk.
+fixture_bulk_delete() {
+  bulk_deleted=0
+  local ids_file="$1" chunk_file id n=0
+  chunk_file="$(mktemp)"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    printf '%s\n' "$id" >> "$chunk_file"
+    n=$(( n + 1 ))
+    if [ "$(( n % 100 ))" = "0" ]; then
+      fixture_bulk_chunk "$chunk_file"
+      : > "$chunk_file"
+    fi
+  done < "$ids_file"
+  [ -s "$chunk_file" ] && fixture_bulk_chunk "$chunk_file"
+  rm -f "$chunk_file"
+}
+
+fixture_bulk_chunk() { # FILE with one id per line -> adds to bulk_deleted
+  local json id first=1 dc
+  json='{"ids":['
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    if [ "$first" = "1" ]; then first=0; else json+=","; fi
+    json+="\"$id\""
+  done < "$1"
+  json+=']}'
+  request DELETE /api/v1/sessions "$json"
+  if [ "$code" = "200" ]; then
+    dc="$(printf '%s' "$body" | grep -o '"deleted_count":[0-9]*' | head -1 | cut -d: -f2-)"
+    [ -n "$dc" ] && bulk_deleted=$(( bulk_deleted + dc ))
+  else
+    echo "REPORT: FAIL schedule: bulk delete returned $code: $body" >&2
+  fi
+}
+
+# fixture_prune BEFORE_EPOCH -> deletes every listed fixture run that
+# started before BEFORE_EPOCH: terminal ones in bulk through the bulk
+# endpoint, the rare still-running old one cancelled and deleted on its own
+# (the bulk endpoint takes terminal sessions only). Sets pruned to the
+# count gone. Nothing of the team's is touched: the agent= filter means
+# only fixture sessions were ever listed.
+fixture_prune() {
+  pruned=0
+  local before="$1" i ids_file
+  ids_file="$(mktemp)"
+  for i in "${!fs_ids[@]}"; do
+    [ "${fs_starts[$i]}" -lt "$before" ] || continue
+    if [ "${fs_statuss[$i]}" = "running" ]; then
+      request DELETE "/api/v1/sessions/${fs_ids[$i]}" || true
+      request DELETE "/api/v1/sessions/${fs_ids[$i]}?action=delete" || true
+      [ "$code" = "200" ] && pruned=$(( pruned + 1 ))
+    else
+      printf '%s\n' "${fs_ids[$i]}" >> "$ids_file"
+    fi
+  done
+  fixture_bulk_delete "$ids_file"
+  rm -f "$ids_file"
+  pruned=$(( pruned + bulk_deleted ))
+}
+
+# write_state CHECKED_UNTIL VERSION -> atomically replaces the state file.
+# It carries the schedule-survival check between runs: the newest slot this
+# run verified or forgave, and the version the install ran while doing so.
+# The state is written on failure too — through the last verified slot — so
+# a failing slot is re-judged, not stuck in front of every later release.
+write_state() {
+  local tmp="${state_file}.tmp"
+  printf 'checked_until=%s\nversion=%s\n' "$1" "$2" > "$tmp" && mv "$tmp" "$state_file"
 }
 
 # The final cleanup always runs, pass or fail, after any step.
@@ -265,10 +522,14 @@ if [ -z "$user" ] || [ -z "$pass" ]; then
   exit 0
 fi
 
-work_total=6
+# work_total counts checks as they start (skips included), so the summary
+# reports what this run actually did instead of a fixed total it may never
+# have reached.
+work_total=0
 
 # 1. Sign in (with its own deadline: a wedged login must not eat the
 # request budget of the steps after it).
+work_total=$(( work_total + 1 ))
 request POST /api/v1/auth/login \
   "$(printf '{"username":"%s","password":"%s"}' "$(json_escape "$user")" "$(json_escape "$pass")")" \
   "$login_timeout"
@@ -290,6 +551,7 @@ fi
 # 2. Leftovers of an earlier cut-off run: the cleanup in finish() also covers
 # this, but cleaning before we start proves the install takes a delete and
 # keeps the suite the only thing on the install with its marker in a prompt.
+work_total=$(( work_total + 1 ))
 if cleanup_sessions ""; then
   report PASS leftovers "cleared before the run"
 else
@@ -302,6 +564,7 @@ fi
 # hostname (the task image has no hostname binary; task-command.sh reads
 # /etc/hostname, which the runtime fills with the task pod's name). No
 # repository, no model — the only moving part is the dispatch path itself.
+work_total=$(( work_total + 1 ))
 marker="ALCOVE-SUITE-MARKER-$(tr -dc 'a-f0-9' </dev/urandom | head -c 16)"
 cmd="$(bash "$(dirname "$0")/task-command.sh" "$marker")"
 # The prompt carries the marker: it is what tells this suite's sessions
@@ -323,6 +586,7 @@ fi
 report PASS dispatch "session $current_session accepted (task $task_id)"
 
 # 4. See it finish, with exactly the marker.
+work_total=$(( work_total + 1 ))
 deadline=$(( SECONDS + wait_timeout ))
 outcome=""
 while :; do
@@ -376,6 +640,7 @@ fi
 
 # 5. Delete the session (finish() would too; doing it here proves the delete
 # path on the pass route as its own check).
+work_total=$(( work_total + 1 ))
 request DELETE "/api/v1/sessions/$current_session?action=delete"
 if [ "$code" = "200" ]; then
   report PASS delete "session deleted"
@@ -387,7 +652,380 @@ else
 fi
 
 # 6. Sign out (the token is discarded in finish(); nothing else to revoke).
+work_total=$(( work_total + 1 ))
 report PASS sign-out "token discarded (the Bridge has no revocation endpoint; it expires on its own)"
+
+# 7. A schedule fires by itself, on time, once per slot. The fixture agent
+# (staging-tests/fixtures/) carries a */5 cron; the suite attaches its
+# repository, waits for the syncer to create the schedule, and then proves a
+# slot fires with no dispatch from anyone: exactly one run for the slot,
+# completing on a real pod. The attachment is permanent by design: the
+# schedule must live across releases for check 8 to have anything to count.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP schedule-fires "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+else
+  request GET /api/v1/user/settings/agent-repos
+  if [ "$code" != "200" ]; then
+    report FAIL schedule-fires "agent repos list returned $code: $body"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+  if printf '%s' "$body" | grep -q "\"name\":\"$fixture_entry_name\""; then
+    : # Already attached by an earlier run; the schedule is live already.
+  else
+    fixture_entry="$(printf '{"url":"%s","ref":"%s","name":"%s"}' \
+      "$fixture_repo_url" "$fixture_repo_ref" "$fixture_entry_name")"
+    repos_json="$body"
+    if printf '%s' "$repos_json" | grep -q '"repos":null'; then
+      new_json="$(printf '{"repos":[%s]}' "$fixture_entry")"
+    else
+      head_json="${repos_json%??}" # strip the closing ]} the Go encoder writes
+      case "$head_json" in
+        *\[) new_json="$head_json$fixture_entry]}" ;;
+        *)   new_json="$head_json,$fixture_entry]}" ;;
+      esac
+    fi
+    request PUT /api/v1/user/settings/agent-repos "$new_json"
+    if [ "$code" != "200" ]; then
+      report FAIL schedule-fires "agent repos update returned $code: $body"
+      note_work_result 1 schedule-fires
+      work_exit
+    fi
+    # The PUT triggers an async sync; this forces a synchronous one so the
+    # schedule exists by the time the call returns.
+    request POST /api/v1/agent-definitions/sync
+    if [ "$code" != "200" ]; then
+      report FAIL schedule-fires "agent sync returned $code: $body"
+      note_work_result 1 schedule-fires
+      work_exit
+    fi
+  fi
+
+  # The synced schedule must exist and be enabled.
+  sched_seen=0
+  deadline=$(( SECONDS + schedule_sync_timeout ))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    request GET /api/v1/schedules || true
+    if [ "$code" = "200" ] && \
+       sched_obj="$(printf '%s' "$body" | grep -o "\"name\":\"$fixture_agent\"[^}]*")" && \
+       [ -n "$sched_obj" ]; then
+      sched_seen=1
+      break
+    fi
+    sleep "$poll_interval"
+  done
+  if [ "$sched_seen" != "1" ]; then
+    report FAIL schedule-fires "fixture schedule did not appear within ${schedule_sync_timeout}s"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+  if ! printf '%s' "$sched_obj" | grep -q '"enabled":true'; then
+    report FAIL schedule-fires "fixture schedule exists but is not enabled: $sched_obj"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+
+  # Wait for a slot to fire on its own: a session with the fixture agent's
+  # task_name that did not exist when we started looking.
+  fixture_list 0 || { report FAIL schedule-fires "could not list fixture sessions"; note_work_result 1 schedule-fires; work_exit; }
+  pre_ids=" ${fs_ids[*]-} "
+  wait_start="$(date -u +%s)"
+  new_id="" new_start=""
+  deadline=$(( SECONDS + schedule_fire_timeout ))
+  while [ -z "$new_id" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    fixture_list "$wait_start" || true
+    for i in "${!fs_ids[@]}"; do
+      case "$pre_ids" in *" ${fs_ids[$i]} "*) ;; *)
+        new_id="${fs_ids[$i]}"
+        new_start="${fs_starts[$i]}"
+        break ;;
+      esac
+    done
+    [ -n "$new_id" ] || sleep "$poll_interval"
+  done
+  if [ -z "$new_id" ]; then
+    report FAIL schedule-fires "no slot fired within ${schedule_fire_timeout}s"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+  slot_start=$(( new_start / fixture_slot * fixture_slot ))
+  if [ $(( new_start - slot_start )) -gt "$schedule_slack" ]; then
+    report FAIL schedule-fires "slot fired late: $(( new_start - slot_start ))s into its slot (slack ${schedule_slack}s)"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+
+  # The run must finish cleanly with the pod-hostname proof. It is still
+  # starting when it first appears in the list, so wait for it to leave
+  # "running" before verifying.
+  if ! fixture_wait_run "$new_id" "$schedule_fire_timeout"; then
+    report FAIL schedule-fires "the fired run (slot $slot_start) never finished: see above"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+  if ! fixture_verify_run "$new_id"; then
+    report FAIL schedule-fires "the fired run (slot $slot_start) did not verify: see above"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+
+  # Exactly once per slot: only when the whole slot has passed can the
+  # count be final, so wait for the slot to end and re-count.
+  slot_end=$(( slot_start + fixture_slot ))
+  while [ "$(date -u +%s)" -lt "$(( slot_end + 5 ))" ]; do
+    sleep "$poll_interval"
+  done
+  fixture_list "$slot_start" || { report FAIL schedule-fires "could not re-list fixture sessions"; note_work_result 1 schedule-fires; work_exit; }
+  n_in_slot="$(fixture_count_in_slot "$slot_start" "$slot_end")"
+  if [ "$n_in_slot" != "1" ]; then
+    report FAIL schedule-fires "slot $slot_start has $n_in_slot runs, want exactly 1"
+    note_work_result 1 schedule-fires
+    work_exit
+  fi
+  report PASS schedule-fires "slot $slot_start fired once, on time, completed on a real pod"
+fi
+
+# 8. A schedule survives a release. Every expected slot inside the judged
+# window produced exactly one run — none missed, none doubled — and every
+# run finished with its result. A slot's count is final once its start
+# plus the dispatch slack has passed: dispatch lands inside that window,
+# so no run can join the slot after it and a no-show is a miss — the
+# slot does not have to be fully closed first, and "missed" never waits
+# for the stuck-after rule. A run still in flight in a judged slot is
+# fine: it is counted, and judged pending or stuck by the stuck-after
+# rule. The window is bounded: from the last verified slot, or one hour
+# ago when that is older, through the newest slot whose count is final.
+# The deploy's own slot and the one after it are waited for and judged by
+# this very run — the suite starts a minute or so after the deploy, and
+# those are the slots a release can miss or double, so they must not be
+# left to be forgiven by the next release. Slots
+# older than the window, and slots from before this version's own deploy,
+# are never judged: they are not this release's to answer for, so one
+# missed slot cannot block every later release including its own fix; the
+# deploy time (ALCOVE_SUITE_DEPLOYED_AT, required) draws that line. Their
+# runs are pruned in bulk, not one request at a time. The state is written
+# even when the walk fails — through the last slot it verified — so the
+# failing slot is re-judged while it stays inside the window and forgiven
+# once it leaves it: a rerun of the same version never waves a failure
+# through. On a release crossing (the state carries a different version)
+# the run in flight across the Bridge replacement must exist and must have
+# finished with its result; until it has, the state keeps the old version,
+# so a failed crossing fails the rerun too.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP schedule-survives "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$state_file" ]; then
+  report SKIP schedule-survives "no state file configured (ALCOVE_SUITE_STATE_FILE unset); nothing recorded"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$deployed_at" ]; then
+  report SKIP schedule-survives "no deploy time recorded (ALCOVE_SUITE_DEPLOYED_AT unset); a version cannot be held to slots from before its own deploy"
+  work_skips=$(( work_skips + 1 ))
+else
+  now="$(date -u +%s)"
+  # The newest settled slot, for the first observation's baseline only:
+  # its whole length plus the dispatch slack must be in the past.
+  verify_floor=$(( (now - schedule_slack - fixture_slot) / fixture_slot * fixture_slot ))
+  # The earliest slot this version answers for: the one before its own deploy.
+  # Everything older was served by a previous version — a fix released inside
+  # the judged window must not be blocked by the very slot it fixes — so it is
+  # forgiven exactly like the pre-window slots, never judged and pruned.
+  deploy_floor=$(( deployed_at / fixture_slot * fixture_slot - fixture_slot ))
+  [ "$deploy_floor" -ge 0 ] || deploy_floor=0
+  if [ ! -f "$state_file" ]; then
+    # First observation: nothing to compare against yet. Everything that has
+    # already closed is baseline, pruned in bulk; counting starts here.
+    if ! fixture_list 0; then
+      report FAIL schedule-survives "could not list fixture sessions"
+      note_work_result 1 schedule-survives
+      work_exit
+    fi
+    fixture_prune "$verify_floor"
+    write_state "$verify_floor" "$ALCOVE_EXPECTED_VERSION" \
+      || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
+    report PASS schedule-survives "first observation: counting from slot $verify_floor ($pruned old run(s) pruned in bulk)"
+  else
+    checked_until="$(sed -n 's/^checked_until=//p' "$state_file" | head -1)"
+    old_version="$(sed -n 's/^version=//p' "$state_file" | head -1)"
+    case "${checked_until:-}" in ''|*[!0-9]*)
+      report FAIL schedule-survives "state file $state_file carries no readable checked_until"
+      note_work_result 1 schedule-survives
+      work_exit ;;
+    esac
+    # The deploy's own slot and the one after it are this release's to
+    # answer for — exactly the slots a release can miss or double — and a
+    # slot's count is final once its start plus the dispatch slack has
+    # passed, not its whole length. The suite starts a minute or so after
+    # the deploy, so wait (one slot plus the slack at most) until both
+    # reach that point before listing: those two slots are always judged
+    # by the release's own suite run, never forgiven by the next release.
+    # A run still going there is fine: it is counted, and the stuck-after
+    # rule below judges it. A deploy time in the future would never
+    # settle, so the wait is capped and fails instead of hanging.
+    count_final_at=$(( deploy_floor + 2 * fixture_slot + schedule_slack ))
+    # A past deploy needs at most one slot plus the slack to settle; the
+    # cap adds a small margin (poll_interval may be fractional).
+    wait_cap=$(( now + schedule_slack + 2 * fixture_slot + 2 ))
+    while [ "$now" -lt "$count_final_at" ]; do
+      if [ "$now" -ge "$wait_cap" ]; then
+        report FAIL schedule-survives "the deploy time ($deployed_at) is not in the past: its own slots can never be judged"
+        note_work_result 1 schedule-survives
+        work_exit
+      fi
+      sleep "$poll_interval"
+      now="$(date -u +%s)"
+    done
+    # The newest slot whose count is final: its start plus the dispatch
+    # slack is in the past.
+    count_floor=$(( (now - schedule_slack) / fixture_slot * fixture_slot ))
+    # The walk's lower bound: a bounded window that surely contains the
+    # deploy. Slots before it are never judged; their runs are pruned in bulk.
+    window_start=$(( now - judge_window ))
+    [ "$window_start" -gt 0 ] || window_start=0
+    window_start=$(( window_start / fixture_slot * fixture_slot ))
+    if ! fixture_list 0; then
+      report FAIL schedule-survives "could not list fixture sessions"
+      note_work_result 1 schedule-survives
+      work_exit
+    fi
+    # What this run judges: the window, or the last verified slot when that
+    # is more recent — and never anything from before this version's own
+    # deploy. Everything older is forgiven, never re-judged.
+    judge_from="$checked_until"
+    [ "$judge_from" -ge "$window_start" ] || judge_from="$window_start"
+    [ "$judge_from" -ge "$deploy_floor" ] || judge_from="$deploy_floor"
+    crossed=""
+    crossed_note=""
+    if [ "$old_version" != "$ALCOVE_EXPECTED_VERSION" ]; then
+      crossed=" release crossed $old_version -> $ALCOVE_EXPECTED_VERSION;"
+      # A release crossing must show the run that was in flight across the
+      # replacement: the fixture sleeps well past half its slot (a run is
+      # always in flight), so exactly one recent run should have been live
+      # when the new Bridge took over. Only runs that started within one
+      # fixture timeout before the deploy can have been in flight across it,
+      # so the search never fetches the whole window's history one by one.
+      d_at="$deployed_at"
+      crossed_id=""
+      crossed_start=""
+      for i in "${!fs_ids[@]}"; do
+        [ "${fs_starts[$i]}" -le "$d_at" ] || continue
+        [ "${fs_starts[$i]}" -ge "$(( d_at - fixture_timeout ))" ] || continue
+        if [ "${fs_statuss[$i]}" = "running" ]; then
+          crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
+        fi
+        request GET "/api/v1/sessions/${fs_ids[$i]}" || continue
+        [ "$code" = "200" ] || continue
+        fin="$(printf '%s' "$body" | grep -o '"finished_at":"[^"]*"' | head -1 | cut -d'"' -f4)"
+        [ -n "$fin" ] || continue
+        fts="${fin%Z}"; fts="${fts%.*}"; fts="${fts/T/ }"
+        fe="$(date -u -d "$fts" +%s)" || continue
+        if [ "$fe" -gt "$d_at" ]; then
+          crossed_id="${fs_ids[$i]}"; crossed_start="${fs_starts[$i]}"; break
+        fi
+      done
+      if [ -z "$crossed_id" ]; then
+        fixture_prune "$window_start"
+        # Keep the old version in the state until the crossing has passed:
+        # with the new version recorded, a rerun would see old equal to new
+        # and skip the crossing check, waving the failure through.
+        write_state "$checked_until" "$old_version" || true
+        report FAIL schedule-survives "no fixture run was in flight across the replacement (deploy at $(date -u -d "@$d_at" +%Y-%m-%dT%H:%M:%SZ));$crossed $pruned pre-window run(s) pruned in bulk"
+        note_work_result 1 schedule-survives
+        work_exit
+      fi
+      # The crossed run must still finish, with its result: it was
+      # dispatched by the old Bridge and has to complete on the new one.
+      if ! fixture_wait_run "$crossed_id" "$schedule_fire_timeout" || \
+         ! fixture_verify_run "$crossed_id"; then
+        fixture_prune "$window_start"
+        # Same as above: the crossing has not passed, so the state keeps the
+        # old version and the rerun judges the crossing again.
+        write_state "$checked_until" "$old_version" || true
+        report FAIL schedule-survives "the run in flight across the replacement ($crossed_id, slot $crossed_start) did not finish with its result: see above;$crossed $pruned pre-window run(s) pruned in bulk"
+        note_work_result 1 schedule-survives
+        work_exit
+      fi
+      crossed_note=" run $crossed_id was in flight across the replacement and finished with its result;"
+    fi
+    if [ "$judge_from" -ge "$count_floor" ]; then
+      # Nothing this version answers for has a final count yet (the deploy is
+      # recent, or the last run already verified everything): the forgiven
+      # slots are pruned and the state advances past them.
+      fixture_prune "$(( judge_from + fixture_slot ))"
+      write_state "$judge_from" "$ALCOVE_EXPECTED_VERSION" \
+        || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
+      report PASS schedule-survives "no slots to judge yet for this version (forgiven through slot $judge_from;$crossed$crossed_note)"
+    else
+      fail_detail=""
+      pending=0
+      slots_verified=0
+      verified_until="$judge_from"
+      for (( b = judge_from + fixture_slot; b <= count_floor; b += fixture_slot )); do
+        n_in_slot="$(fixture_count_in_slot "$b" "$(( b + fixture_slot ))")"
+        if [ "$n_in_slot" = "0" ]; then
+          # Every judged slot's count is final (its start plus the slack
+          # has passed), so an empty slot is a miss right now: "missed"
+          # never waits for the stuck-after rule.
+          fail_detail="slot $b has no run (missed)"
+          break
+        fi
+        if [ "$n_in_slot" != "1" ]; then
+          fail_detail="slot $b has $n_in_slot runs, want exactly 1 (doubled)"
+          break
+        fi
+        slot_idx="$(fixture_index_in_slot "$b" "$(( b + fixture_slot ))")"
+        if [ -z "$slot_idx" ]; then
+          fail_detail="slot $b: the counted session vanished from the list"
+          break
+        fi
+        slot_id="${fs_ids[$slot_idx]}"
+        slot_status="${fs_statuss[$slot_idx]}"
+        if [ "$slot_status" = "running" ]; then
+          # Still in flight: young runs are pending, old ones are stuck —
+          # a run that was in progress across a Bridge replacement and
+          # never came back ends up here, as does its slot never appearing.
+          if [ $(( now - b )) -gt "$schedule_stuck_after" ]; then
+            fail_detail="slot $b is still running ${schedule_stuck_after}s+ after its slot (stuck)"
+          else
+            pending=1
+          fi
+          break
+        fi
+        if ! fixture_verify_run "$slot_id"; then
+          fail_detail="slot $b did not verify (see above)"
+          break
+        fi
+        verified_until="$b"
+        slots_verified=$(( slots_verified + 1 ))
+      done
+      if [ -n "$fail_detail" ]; then
+        # The state still advances through the last verified slot: the
+        # failing slot is re-judged on the next run while it stays inside
+        # the window, and forgiven once it is older than the window.
+        fixture_prune "$(( verified_until + fixture_slot ))"
+        write_state "$verified_until" "$ALCOVE_EXPECTED_VERSION" \
+          || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
+        report FAIL schedule-survives "$fail_detail;$crossed verified through slot $verified_until, $pruned run(s) pruned in bulk"
+        note_work_result 1 schedule-survives
+        work_exit
+      fi
+      # Prune what the walk verified (and everything older, already
+      # forgiven); pending slots' runs stay for the next run. Nothing of
+      # the team's is touched: the agent= filter means only fixture
+      # sessions were ever listed.
+      fixture_prune "$(( verified_until + fixture_slot ))"
+      write_state "$verified_until" "$ALCOVE_EXPECTED_VERSION" \
+        || { report FAIL schedule-survives "cannot write state file $state_file"; note_work_result 1 schedule-survives; work_exit; }
+      if [ "$pending" = "1" ]; then
+        report PASS schedule-survives "$slots_verified slot(s) verified, $pruned run(s) pruned in bulk; newer slots pending (verified through slot $verified_until;$crossed$crossed_note)"
+      else
+        report PASS schedule-survives "$slots_verified slot(s) verified, $pruned run(s) pruned in bulk (verified through slot $verified_until;$crossed$crossed_note)"
+      fi
+    fi
+  fi
+fi
 
 [ "$work_failures" = 0 ] || [ "$mode" = report ] || exit 1
 exit 0

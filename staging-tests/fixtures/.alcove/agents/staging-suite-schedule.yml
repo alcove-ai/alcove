@@ -1,0 +1,33 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage).
+# Test data only. It belongs to a throwaway fixture branch of the public
+# alcove repository and exists so the staging suite can prove that schedules
+# fire on their own, once per slot, and survive a release.
+#
+# The name is the fixed marker the suite matches scheduled sessions by:
+# never change it without updating staging-tests/run.sh to match.
+name: alcove-suite-schedule-fixture
+description: >-
+  Staging-suite fixture: fires every five minutes, prints a marker plus the
+  task pod's hostname, then sleeps. Test data for the staging suite; not a
+  real agent.
+executable:
+  url: /bin/sh
+  args:
+    - -c
+    - >-
+      echo "ALCOVE-SUITE-SCHEDULE-FIXTURE host=$(cat /etc/hostname)"; sleep 330
+# Every five minutes, and each run sleeps past its slot (330 s of a 300 s
+# slot), so consecutive runs overlap and one is always in flight: every
+# Bridge replacement crosses a live run and the suite can require it (the
+# release-crossing check fails when no run was in flight), and there is
+# never a gap with nothing running that a good release could land in.
+# One minute cannot work with this scheduler: it ticks every 60 s from
+# whenever the Bridge started, so a run lands up to a tick into its slot and
+# a restart moves the phase. Five minutes gives the suite's slack (one tick
+# plus a restart) room to cover it. Keep the cron, the sleep and
+# ALCOVE_SUITE_FIXTURE_SLOT (run.sh) in sync; the timeout must exceed the
+# sleep plus the dispatch slack.
+schedule:
+  cron: "*/5 * * * *"
+  enabled: true
+timeout: 480
