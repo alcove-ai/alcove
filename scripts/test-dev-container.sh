@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test-dev-container.sh — API-level tests for dev container support.
-# Requires a running Bridge instance with credentials and alcove-testing configured.
+# Requires a running Bridge instance with credentials and alcove-tests configured.
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"

@@ -159,7 +159,7 @@ fi
 # =====================================================================
 log "Test 2: Workflow definition with bridge steps"
 
-# Configure alcove-testing repo (which should contain v2 workflow definitions)
+# Configure alcove-tests repo (which should contain v2 workflow definitions)
 # and sync to get workflow definitions with bridge steps.
 # We use the agent-repos validate endpoint to check if the repo can be parsed.
 
@@ -200,12 +200,12 @@ else
 fi
 
 # Sync a repo with v2 workflow definitions to test bridge step parsing.
-# Configure the alcove-testing repo which contains workflow YAML files.
+# Configure the alcove-tests repo which contains workflow YAML files.
 curl -s -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Alcove-Team: $ALICE_TEAM_ID" \
-  -d '{"repos":[{"url":"https://github.com/alcove-ai/alcove-testing.git","name":"alcove-testing"}]}' > /dev/null
+  -d '{"repos":[{"url":"https://github.com/alcove-ai/alcove-tests.git","name":"alcove-tests"}]}' > /dev/null
 
 curl -s -X POST "$BRIDGE_URL/api/v1/agent-definitions/sync" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
@@ -277,7 +277,7 @@ print('no_bridge_steps')
   log "  Bridge step type check: $HAS_TYPE_FIELD"
   # This is informational -- bridge steps may or may not be in the test repo
 else
-  log "  No workflows synced from repo (workflow YAML may not be in alcove-testing)"
+  log "  No workflows synced from repo (workflow YAML may not be in alcove-tests)"
 fi
 
 # =====================================================================
@@ -312,7 +312,7 @@ log "  Workflows with conditions: $VALID_CONDITION_WFS"
 VALIDATE_VALID=$(curl -s -w "\n%{http_code}" -X POST "$BRIDGE_URL/api/v1/agent-repos/validate" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://github.com/alcove-ai/alcove-testing.git"}')
+  -d '{"url":"https://github.com/alcove-ai/alcove-tests.git"}')
 VALIDATE_CODE=$(echo "$VALIDATE_VALID" | tail -1)
 VALIDATE_BODY=$(echo "$VALIDATE_VALID" | sed '$d')
 
@@ -324,9 +324,9 @@ fi
 
 VALIDATE_IS_VALID=$(echo "$VALIDATE_BODY" | python3 -c "import json,sys; print(json.load(sys.stdin).get('valid',False))")
 if [ "$VALIDATE_IS_VALID" = "True" ]; then
-  pass "alcove-testing repo validates successfully (conditions accepted)"
+  pass "alcove-tests repo validates successfully (conditions accepted)"
 else
-  fail "alcove-testing repo validation failed"
+  fail "alcove-tests repo validation failed"
 fi
 
 # Verify workflow-runs endpoint accepts valid status filters
@@ -408,7 +408,7 @@ fi
 log "Test 5: Backward compatibility (old needs syntax)"
 
 # Verify that workflows using the old needs list syntax still work.
-# The alcove-testing repo should contain workflows with needs dependencies.
+# The alcove-tests repo should contain workflows with needs dependencies.
 
 WF_WITH_NEEDS=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
@@ -427,7 +427,7 @@ print('no')
 if [ "$WF_WITH_NEEDS" = "yes" ]; then
   pass "Workflows with needs dependencies exist and are accepted"
 else
-  log "  No workflows with needs found (may need v2 test data in alcove-testing)"
+  log "  No workflows with needs found (may need v2 test data in alcove-tests)"
 fi
 
 # Verify that the workflow list endpoint is backward compatible (returns all workflows)

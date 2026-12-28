@@ -36,7 +36,7 @@ ADMIN_TOKEN=$(curl -s -X POST "$BRIDGE_URL/api/v1/auth/login" \
   -H "Content-Type: application/json" \
   -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PASSWORD}\"}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('token',''))")
 
-ALCOVE_TESTING_URL="https://github.com/alcove-ai/alcove-testing.git"
+ALCOVE_TESTS_URL="https://github.com/alcove-ai/alcove-tests.git"
 
 # Clear any existing repos first to start clean
 curl -s -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
@@ -52,14 +52,14 @@ sleep 3
 # =====================================================================
 log "=== Group 1: Add repo and sync ==="
 
-# Test 1.1: Add alcove-testing repo
-log "Test 1.1: Add alcove-testing repo"
+# Test 1.1: Add alcove-tests repo
+log "Test 1.1: Add alcove-tests repo"
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTING_URL\",\"name\":\"alcove-testing\"}]}")
+  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTS_URL\",\"name\":\"alcove-tests\"}]}")
 if [ "$HTTP_CODE" = "200" ]; then
-  pass "Added alcove-testing repo (200)"
+  pass "Added alcove-tests repo (200)"
 else
   fail "Failed to add repo: $HTTP_CODE (expected 200)"
 fi
@@ -163,7 +163,7 @@ fi
 log "=== Group 3: Task definitions have no sync_error ==="
 
 # Test 3.1: Verify synced agent definitions do not have sync_error
-log "Test 3.1: Task definitions from alcove-testing have no sync_error"
+log "Test 3.1: Task definitions from alcove-tests have no sync_error"
 DEFS_JSON=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$BRIDGE_URL/api/v1/agent-definitions")
 SYNC_ERRORS=$(echo "$DEFS_JSON" | python3 -c "
 import json, sys
