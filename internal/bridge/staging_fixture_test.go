@@ -164,10 +164,14 @@ func TestStagingFixtureRepoGroup(t *testing.T) {
 		t.Errorf("prompt fixture references repo group %q that no fixture defines", prompt.RepoGroup)
 	}
 
-	// The group must never check out the team's repositories.
+	// The group must never check out the team's repositories: every repo
+	// must be the fixture repository's exact clone URL.
+	if len(group.Repos) == 0 {
+		t.Errorf("fixture repo group checks out no repository")
+	}
 	for _, repo := range group.Repos {
-		if strings.Contains(repo.URL, "alcove-ai/alcove") && !strings.Contains(repo.URL, "alcove-tests") {
-			t.Errorf("repo group checks out the team repository %s", repo.URL)
+		if repo.URL != "https://github.com/alcove-ai/alcove-tests.git" {
+			t.Errorf("repo group checks out a non-fixture repository %s", repo.URL)
 		}
 	}
 }
