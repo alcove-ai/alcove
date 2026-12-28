@@ -1198,3 +1198,23 @@ func TestDialAddressTimeoutIsBounded(t *testing.T) {
 		t.Fatalf("dialAddressTimeout = %v; it must be positive and below the 30 s client timeout", dialAddressTimeout)
 	}
 }
+
+func TestIsTeamID(t *testing.T) {
+	for _, s := range []string{
+		"01234567-89ab-cdef-0123-456789abcdef",
+		"01234567-89AB-CDEF-0123-456789ABCDEF",
+	} {
+		if !isTeamID(s) {
+			t.Errorf("isTeamID(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{
+		"", "Alcove Development", "01234567-89ab-cdef-0123-456789abcde",
+		"01234567-89ab-cdef-0123-456789abcdefg", "0123456789ab-cdef-0123-456789abcdef",
+		"0123456_89ab-cdef-0123-456789abcdef", "g1234567-89ab-cdef-0123-456789abcdef",
+	} {
+		if isTeamID(s) {
+			t.Errorf("isTeamID(%q) = true, want false", s)
+		}
+	}
+}

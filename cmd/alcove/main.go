@@ -90,7 +90,7 @@ func main() {
 	root.PersistentFlags().String("proxy-url", "", "HTTP/HTTPS proxy URL (overrides environment)")
 	root.PersistentFlags().String("no-proxy", "", "Comma-separated list of hosts to exclude from proxy (overrides NO_PROXY env var)")
 	root.PersistentFlags().String("profile", "", "Use a named profile from config (overrides active_profile)")
-	root.PersistentFlags().String("team", "", "Team name to use for this invocation (overrides active_team in profile)")
+	root.PersistentFlags().String("team", "", "Team name or team ID to use for this invocation (overrides active_team in profile)")
 
 	root.AddCommand(
 		newRunCmd(),
@@ -543,6 +543,13 @@ func printTeamContext(cmd *cobra.Command) {
 // resolveTeamID resolves a team name to its ID by calling the teams API.
 // It uses apiRequestRaw to avoid infinite recursion (apiRequest calls resolveTeamID).
 func resolveTeamID(cmd *cobra.Command, teamName string) (string, error) {
+	// A team ID goes through as it is: the server accepts any team ID from
+	// an admin, even a team the caller is not a member of, while the name
+	// lookup below only sees the caller's own teams. The IDs come from the
+	// schedules the users overview returns.
+	if isTeamID(teamName) {
+		return teamName, nil
+	}
 	resp, err := apiRequestRaw(cmd, http.MethodGet, "/api/v1/teams", nil, "")
 	if err != nil {
 		return "", fmt.Errorf("fetching teams: %w", err)
@@ -565,6 +572,25 @@ func resolveTeamID(cmd *cobra.Command, teamName string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("team %q not found", teamName)
+}
+
+// isTeamID reports whether s looks like a team ID: a UUID in the canonical
+// 8-4-4-4-12 form. A team named like a UUID is vanishingly unlikely, and
+// passing an ID through verbatim is exactly the point.
+func isTeamID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // apiRequestRaw performs an authenticated HTTP request with an explicit team ID header.
