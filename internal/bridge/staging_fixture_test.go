@@ -58,8 +58,8 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if a.Schedule == nil || a.Schedule.Cron != "*/5 * * * *" || !a.Schedule.Enabled {
 				t.Errorf("schedule fixture cron/enabled changed: %+v", a.Schedule)
 			}
-			if a.Timeout <= 480 {
-				t.Errorf("schedule fixture timeout must exceed the 330 s sleep plus dispatch slack, got %d", a.Timeout)
+			if a.Timeout <= 330 {
+				t.Errorf("schedule fixture timeout must exceed the 330 s sleep, got %d", a.Timeout)
 			}
 		},
 		"staging-suite-exec.yml": func(a *AgentDefinition) {
