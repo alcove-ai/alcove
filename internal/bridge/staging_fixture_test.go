@@ -86,11 +86,20 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 		},
 		"staging-suite-timeout.yml": func(a *AgentDefinition) {
-			if a.Timeout >= 300 {
-				t.Errorf("timeout fixture must exceed its 300 s sleep, got %d", a.Timeout)
+			// The timeout must leave room for a slow pod start: both
+			// enforcement paths count from the session's start, and a
+			// start slower than the timeout would stop the run before
+			// the marker is printed, making the suite red on a slow
+			// start instead of on a real break. At least 120 s of
+			// start slack; the sleep must exceed the timeout.
+			if a.Timeout < 120 {
+				t.Errorf("timeout fixture timeout must leave room for a slow pod start (at least 120 s), got %d", a.Timeout)
+			}
+			if a.Timeout >= 600 {
+				t.Errorf("timeout fixture must exceed its 600 s sleep, got %d", a.Timeout)
 			}
 			joined := strings.Join(a.Executable.Args, " ")
-			if !strings.Contains(joined, "sleep 300") {
+			if !strings.Contains(joined, "sleep 600") {
 				t.Errorf("timeout fixture must sleep past its timeout")
 			}
 		},

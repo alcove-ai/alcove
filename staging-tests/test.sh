@@ -789,6 +789,18 @@ assert_in  "transcript empty: reported" "REPORT: FAIL transcripts"
 assert_in  "transcript empty: wording" "carries no marker line"
 kill "$fake_pid" 2>/dev/null
 
+# Two swapped transcripts must fail: check 9 passes on its reads (before
+# the sign-out), and check 10 catches each run wearing the other's marker.
+run_case "line 10: swapped transcripts fail" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_TRANSCRIPT_SWAP=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l10d"
+assert_in  "swapped: check 9 passed before the swap" "REPORT: PASS timeout-failure"
+assert_in  "swapped: reported" "REPORT: FAIL transcripts"
+assert_in  "swapped: wording" "carries no marker line"
+kill "$fake_pid" 2>/dev/null
+
 run_case "line 9/10: failures decide nothing in report mode" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_TIMEOUT_RECORDS=error \

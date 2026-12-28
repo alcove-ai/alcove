@@ -75,6 +75,12 @@ by environment variables, so the tests can cover pass and every failure path:
                         endpoint answers an empty list) — but only once a
                         second login has happened, which is the moment
                         the suite's transcript check reads them.
+  FAKE_TRANSCRIPT_SWAP  non-empty to serve each run the other one's
+                        transcript line, again only once a second login
+                        has happened: check 9 passes on the unswapped
+                        reads before the sign-out, and check 10 must
+                        catch the swap by matching each run to its own
+                        marker.
 
 The session list pages like the real Bridge: per_page capped at 100, a
 "pages" count to follow, newest first. DELETE /api/v1/sessions is the bulk
@@ -146,6 +152,8 @@ def agent_run_transcripts(server, sess):
         if env("FAKE_TRANSCRIPT_AFTER") == "gone":
             return None
         return []
+    if env("FAKE_TRANSCRIPT_SWAP") and server.logins >= 2:
+        kind = "fail" if kind == "timeout" else "timeout"
     return [{"type": "text",
              "content": agent_run_transcript(kind, sess["task_id"]),
              "timestamp": sess["started_at"], "source": "executable"}]

@@ -110,15 +110,18 @@ fixture_marker="ALCOVE-SUITE-SCHEDULE-FIXTURE"  # the fixture executable prints 
 
 # Line-9/-10 settings. The two fixture agents (timeout and fail) come from
 # the same fixture repository, so the checks are gated on the same settings
-# and SKIP when they are unset. The timeout fixture carries its own 60 s
-# timeout and sleeps 300 s, so the wait for its state to settle must cover
-# the pod's start-up plus the fixture timeout; the fail fixture exits at
+# and SKIP when they are unset. The timeout fixture carries a 180 s timeout
+# (room for a slow pod start: both enforcement paths count from the
+# session's start, and a start slower than the timeout would stop the run
+# before the marker is printed) and sleeps 600 s, so the wait for its state
+# to settle must cover the pod's start-up plus the 180 s timeout plus one
+# pass of the dispatcher's 30 s reconcile loop; the fail fixture exits at
 # once.
 timeout_agent="alcove-suite-timeout-fixture"    # dispatches a run that exceeds its timeout
 fail_agent="alcove-suite-fail-fixture"          # dispatches a run that exits 7
 timeout_marker="ALCOVE-SUITE-TIMEOUT-FIXTURE"   # the timeout fixture prints this first
 fail_marker="ALCOVE-SUITE-FAIL-FIXTURE"         # the fail fixture prints this before exiting
-timeout_run_wait="${ALCOVE_SUITE_TIMEOUT_RUN_WAIT:-420}"
+timeout_run_wait="${ALCOVE_SUITE_TIMEOUT_RUN_WAIT:-600}"
 fail_run_wait="${ALCOVE_SUITE_FAIL_RUN_WAIT:-120}"
 
 # --- masking ---------------------------------------------------------------
@@ -1246,17 +1249,20 @@ else
     readable=0
   fi
   # The session detail carries the transcript too: the dashboard reads
-  # that route, so it is asserted beside the static endpoint.
-  for id in $timeout_session $fail_session; do
+  # that route, so it is asserted beside the static endpoint. Each run is
+  # checked against its own marker, so two swapped transcripts fail here
+  # as well as in transcript_readable above.
+  for pair in "$timeout_session:$timeout_marker start" "$fail_session:$fail_marker"; do
+    id="${pair%%:*}"
+    marker="${pair#*:}"
     request GET "/api/v1/sessions/$id" || { report FAIL transcripts "detail for $id returned $code: $body"; note_work_result 1 transcripts; work_exit; }
     if [ "$code" != "200" ]; then
       report FAIL transcripts "detail for $id returned $code: $body"
       note_work_result 1 transcripts
       work_exit
     fi
-    if ! printf '%s' "$body" | grep -q "$timeout_marker start" && \
-       ! printf '%s' "$body" | grep -q "$fail_marker"; then
-      report FAIL transcripts "detail of $id carries no marker line in its transcript"
+    if ! printf '%s' "$body" | grep -q "$marker"; then
+      report FAIL transcripts "detail of $id carries no marker line ($marker) in its transcript"
       note_work_result 1 transcripts
       work_exit
     fi
