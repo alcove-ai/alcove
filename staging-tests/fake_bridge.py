@@ -478,6 +478,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(404, {"error": "session or transcript not found"})
             return
+        if self.path.startswith("/api/v1/sessions/") and \
+                self.path.split("?")[0].endswith("/proxy-log"):
+            sid = self.path.split("/")[4].split("?")[0]
+            # No materialize/poll count here: fail_detail reads the proxy
+            # log after the run already finished failing, and its read must
+            # not disturb the poll-counting the checks around it rely on.
+            sess = self.server.agent_runs.get(sid)
+            if sess is not None:
+                self._json(200, {"session_id": sid, "proxy_log": [
+                    {"ts": "2026-12-28T19:49:00Z", "line":
+                     f"proxy saw one request from {sess['task_id']}"}
+                ]})
+                return
+            self._json(404, {"error": "session or proxy log not found"})
+            return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
             detail = self.session_detail(sid)

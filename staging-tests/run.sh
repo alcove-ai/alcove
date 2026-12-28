@@ -492,6 +492,35 @@ transcript_readable() {
 # fixture agent's task_name through the agent= filter. The fixture agent,
 # its repository and the markers live in staging-tests/fixtures/.
 
+# fail_detail ID OWNER -> prints what a failed run recorded, masked, so the
+# promoter log alone answers why a run went wrong: the session's state and
+# exit code, and the tail of the run's transcript and proxy log. Called
+# before finish() deletes a failed run — once it is gone, nothing answers
+# these reads. Reads that fail print what happened instead of hiding it;
+# every line carries the owning check so the output says whose run it was.
+fail_detail() {
+  local id="$1" owner="$2" detail
+  request GET "/api/v1/sessions/$id" || true
+  if [ "$code" = "200" ]; then
+    detail="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"\|"exit_code":\(-\)\{0,1\}[0-9]*\|"error":"[^"]*"' | tr '\n' ' ')"
+    echo "FAIL-DETAIL $owner: session $id recorded: $(mask "$detail")"
+  else
+    echo "FAIL-DETAIL $owner: detail of session $id returned $code: $(mask "$body")"
+  fi
+  request GET "/api/v1/sessions/$id/transcript" || true
+  if [ "$code" = "200" ]; then
+    echo "FAIL-DETAIL $owner: transcript tail of $id: $(mask "$(printf '%s' "$body" | tail -c 1200)")"
+  else
+    echo "FAIL-DETAIL $owner: transcript of session $id returned $code: $(mask "$body")"
+  fi
+  request GET "/api/v1/sessions/$id/proxy-log" || true
+  if [ "$code" = "200" ]; then
+    echo "FAIL-DETAIL $owner: proxy-log tail of $id: $(mask "$(printf '%s' "$body" | tail -c 800)")"
+  else
+    echo "FAIL-DETAIL $owner: proxy-log of session $id returned $code: $(mask "$body")"
+  fi
+}
+
 # fixture_list SINCE_EPOCH -> arrays fs_ids, fs_starts, fs_statuss: every
 # fixture session started at or after SINCE_EPOCH. The agent= filter makes
 # every listed session a fixture one, so the parallel id/started_at/status
@@ -712,6 +741,12 @@ finish() {
       id="${entry%%:*}"; owner="${entry##*:}"
       request GET "/api/v1/sessions/$id" || { if is_report_only "$owner"; then cleanup_ro_failed=1; else cleanup_dec_failed=1; fi; continue; }
       st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+      # Why a failed run failed belongs in the suite output, not only in a
+      # Bridge someone has to log into: dump the recorded state and the
+      # transcript and proxy-log tails before the delete makes them unreadable.
+      if [ -n "$st" ] && [ "$st" != "completed" ]; then
+        fail_detail "$id" "$owner"
+      fi
       if [ "$st" = "running" ]; then
         request DELETE "/api/v1/sessions/$id" || true
       fi

@@ -18,13 +18,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alcove-ai/alcove/internal/ledger"
 )
 
 // TestReadOutputArtifact tests the mixed-type output parsing functionality.
@@ -935,4 +941,34 @@ func TestValidateMCPServerURL(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestEmitExecDiag proves a diagnostic line reaches the session transcript:
+// the pre-output failure paths (download, chmod, start) have no other place
+// their error lands that the Bridge can serve.
+func TestEmitExecDiag(t *testing.T) {
+	var gotPath, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotPath = r.URL.Path
+		gotBody = string(body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	lc := ledger.NewClient(srv.URL, "test-token")
+	emitExecDiag(lc, "11111111-2222-3333-4444-555555555555", "error downloading executable: exit status 22: curl: (22) The requested URL returned error: 404")
+
+	wantPath := "/api/v1/sessions/11111111-2222-3333-4444-555555555555/transcript"
+	if gotPath != wantPath {
+		t.Fatalf("transcript path = %q, want %q", gotPath, wantPath)
+	}
+	if !strings.Contains(gotBody, "skiff-init: error downloading executable") {
+		t.Errorf("transcript event lacks the diagnostic text: %s", gotBody)
+	}
+	if !strings.Contains(gotBody, `"stream":"stderr"`) {
+		t.Errorf("transcript event lacks the stderr stream marker: %s", gotBody)
+	}
+	// A nil client must not panic (the pre-Ledger paths call this too).
+	emitExecDiag(nil, "x", "no ledger, no panic")
 }

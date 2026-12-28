@@ -395,6 +395,32 @@ func determineOutcome(ctxErr error, currentOutcome string, sawSuccessResult bool
 	return "completed"
 }
 
+// emitExecDiag appends one diagnostic line to the session transcript as a
+// stderr event, in the same shape the output scanner writes. The download,
+// chmod and start failures of an executable run happen before any output
+// exists, and the pod is destroyed right after, so oc logs are the only
+// other place the error lands — and they are not always readable. The
+// transcript is: the Bridge serves it and the staging suite prints its
+// tail on failure.
+func emitExecDiag(lc *ledger.Client, sessionID, text string) {
+	if lc == nil {
+		return
+	}
+	event, err := json.Marshal(map[string]any{
+		"type":      "text",
+		"content":   "skiff-init: " + text,
+		"timestamp": time.Now().UTC().Format(time.RFC3339),
+		"source":    "executable",
+		"stream":    "stderr",
+	})
+	if err != nil {
+		return
+	}
+	if err := lc.AppendTranscript(sessionID, []json.RawMessage{event}); err != nil {
+		log.Printf("warning: could not append executable diagnostic line to transcript: %v", err)
+	}
+}
+
 // runExecutable downloads and executes a pre-compiled executable agent. It returns the exit code,
 // outcome string, artifacts, and any outputs.
 func runExecutable(
@@ -411,6 +437,7 @@ func runExecutable(
 	var execSpec internal.ExecutableSpec
 	if err := json.Unmarshal([]byte(execConfigJSON), &execSpec); err != nil {
 		log.Printf("error parsing ALCOVE_EXECUTABLE: %v", err)
+		emitExecDiag(lc, sessionID, fmt.Sprintf("error parsing executable configuration: %v", err))
 		return 1, "error", nil, nil
 	}
 
@@ -419,22 +446,33 @@ func runExecutable(
 	if strings.HasPrefix(execSpec.URL, "file://") {
 		agentPath = strings.TrimPrefix(execSpec.URL, "file://")
 		log.Printf("using local executable at %s", agentPath)
+		emitExecDiag(lc, sessionID, "using local executable at "+agentPath)
 	} else if strings.HasPrefix(execSpec.URL, "/") {
 		agentPath = execSpec.URL
 		log.Printf("using local executable at %s", agentPath)
+		emitExecDiag(lc, sessionID, "using local executable at "+agentPath)
 	} else {
 		log.Printf("downloading executable from %s", execSpec.URL)
+		emitExecDiag(lc, sessionID, "downloading executable from "+execSpec.URL)
 
-		// Download the executable
-		downloadCmd := exec.CommandContext(ctx, "curl", "-sL", execSpec.URL, "-o", agentPath)
-		if err := downloadCmd.Run(); err != nil {
-			log.Printf("error downloading executable: %v", err)
+		// Download the executable. -f makes an HTTP error a curl error
+		// instead of a saved error page that then fails to exec with a
+		// message about the wrong file format, and the combined output
+		// (curl writes its error there) lands in the transcript through
+		// the diagnostic below.
+		downloadCmd := exec.CommandContext(ctx, "curl", "-fsSL", execSpec.URL, "-o", agentPath)
+		if out, err := downloadCmd.CombinedOutput(); err != nil {
+			msg := fmt.Sprintf("error downloading executable: %v: %s", err, strings.TrimSpace(string(out)))
+			log.Printf("%s", msg)
+			emitExecDiag(lc, sessionID, msg)
 			return 1, "error", nil, nil
 		}
 
 		// Make it executable (only needed for downloaded files)
 		if err := os.Chmod(agentPath, 0755); err != nil {
-			log.Printf("error making executable: %v", err)
+			msg := fmt.Sprintf("error making downloaded executable executable: %v", err)
+			log.Printf("%s", msg)
+			emitExecDiag(lc, sessionID, msg)
 			return 1, "error", nil, nil
 		}
 	}
@@ -464,7 +502,9 @@ func runExecutable(
 	}
 
 	if err := cmd.Start(); err != nil {
-		log.Printf("error starting executable: %v", err)
+		msg := fmt.Sprintf("error starting executable %s: %v", agentPath, err)
+		log.Printf("%s", msg)
+		emitExecDiag(lc, sessionID, msg)
 		return 1, "error", nil, nil
 	}
 
