@@ -856,6 +856,43 @@ assert_in  "not on the list: missed slot reported" "REPORT: FAIL schedule-surviv
 assert_not_in "not on the list: no report-only tag on it" "REPORT: FAIL schedule-survives (report only)"
 kill "$fake_pid" 2>/dev/null
 
+# Emptying the list turns the same wrong timeout state into a deciding
+# failure: exit 1 in decide mode, the FAIL lines carry no report-only
+# tag, and the check after it never runs.
+run_case "line 9 off the list: a wrong timeout state decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_TIMEOUT_RECORDS=error \
+  ALCOVE_SUITE_REPORT_ONLY= \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l9h"
+assert_in  "off the list: reported" "REPORT: FAIL timeout-failure"
+assert_not_in "off the list: no report-only tag on the check" "REPORT: FAIL timeout-failure (report only)"
+assert_not_in "off the list: no report-only tag on the helper" "report only): session"
+assert_not_in "off the list: no report-only summary" "report-only checks"
+assert_not_in "off the list: later check did not run" "REPORT: PASS transcripts"
+assert_not_in "off the list: later check did not skip either" "REPORT: SKIP transcripts"
+kill "$fake_pid" 2>/dev/null
+
+# A fixture run that cannot be deleted must not block a release through
+# the cleanup while its check is on the list: the delete failure is
+# reported by check 10 and by the final cleanup, both report only, and
+# decide mode still exits 0.
+run_case "line 9/10: a fixture delete failure is report only" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_AGENT_DELETE_FAIL=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l10e"
+assert_in  "delete fail: check 10 reported" "REPORT: FAIL transcripts"
+assert_in  "delete fail: check 10 tag" "REPORT: FAIL transcripts (report only)"
+assert_in  "delete fail: cleanup reported" "REPORT: FAIL cleanup"
+assert_in  "delete fail: cleanup says report only" "a fixture run was not removed (report only, like the check that owns the run"
+assert_in  "delete fail: report-only summary" "report-only checks: 2 failed"
+# The deletes of the fixture runs were refused, so check 10 reported the
+# 500 itself.
+assert_in  "delete fail: check 10 saw the 500" "delete of"
+kill "$fake_pid" 2>/dev/null
+kill "$fake_pid" 2>/dev/null
+
 # --- a final sanity check on the unreachable case --------------------------
 
 work="$(mktemp -d)"

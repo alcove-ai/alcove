@@ -25,7 +25,10 @@
 # FAIL lines say "(report only)" so nobody reads one as a blocked
 # release. When a listed check has passed against the real staging, a
 # one-line change takes it off the list and its failures decide from
-# then on. Everything not on the list decides as described above.
+# then on. Everything not on the list decides as described above. The
+# counting lives in one place, check_failed, and every failure line,
+# helper or check, prints through report(), so the tag follows the list
+# and no code path can look report-only while deciding, or the reverse.
 #
 # Contract:
 #   ALCOVE_TARGET_URL            install base URL (no trailing slash)
@@ -135,8 +138,9 @@ timeout_run_wait="${ALCOVE_SUITE_TIMEOUT_RUN_WAIT:-600}"
 fail_run_wait="${ALCOVE_SUITE_FAIL_RUN_WAIT:-120}"
 # Checks that report but do not decide yet (see the header). A check
 # comes off this list in a one-line change once it has passed against
-# the real staging.
-report_only="timeout-failure transcripts"
+# the real staging. ALCOVE_SUITE_REPORT_ONLY overrides the list (empty
+# empties it) so the tests can prove the off-the-list behaviour.
+report_only="${ALCOVE_SUITE_REPORT_ONLY-timeout-failure transcripts}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -224,6 +228,22 @@ note_work_result() { # exit-code-of-check check-name
 # summary line carries it so a red report-only check is still visible.
 report_only_fail() {
   report_only_failures=$(( report_only_failures + "$1" ))
+}
+
+# check_failed CHECK -> the one place a failed check is counted. On the
+# report-only list the failure reports only: counted above, decides
+# nothing, and the run continues. Off the list it is a work failure and
+# ends the run in decide mode, exactly like the checks that always
+# decided. Taking a check off the list needs no other change: the FAIL
+# lines lost their tag the moment the list changed, and this turns the
+# same failure into the deciding kind.
+check_failed() {
+  if is_report_only "$1"; then
+    report_only_fail 1
+    return 0
+  fi
+  work_failures=$(( work_failures + 1 ))
+  work_exit
 }
 
 # work_exit ends the run after a failed work check: the exit code follows the
@@ -372,12 +392,12 @@ agent_run() {
   local name="$1" sid
   request POST "/api/v1/agent-definitions/$name/run" "" || return 1
   if [ "$code" != "201" ]; then
-    echo "REPORT: FAIL timeout-failure (report only): dispatching $name returned $code: $body" >&2
+    report FAIL timeout-failure "dispatching $name returned $code: $body" >&2
     return 1
   fi
   sid="$(printf '%s' "$body" | grep -o '"session_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
   if [ -z "$sid" ]; then
-    echo "REPORT: FAIL timeout-failure (report only): dispatch of $name carried no session_id: $body" >&2
+    report FAIL timeout-failure "dispatch of $name carried no session_id: $body" >&2
     return 1
   fi
   echo "$sid"
@@ -393,7 +413,7 @@ agent_wait_terminal() {
   deadline=$(( SECONDS + tmo ))
   while :; do
     request GET "/api/v1/sessions/$id" || return 1
-    [ "$code" = "200" ] || { echo "REPORT: FAIL timeout-failure (report only): session $id detail returned $code: $body" >&2; return 1; }
+    [ "$code" = "200" ] || { report FAIL timeout-failure "session $id detail returned $code: $body" >&2; return 1; }
     st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
     [ "$st" != "running" ] && return 0
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -413,25 +433,25 @@ agent_wait_terminal() {
 verify_session_state() {
   local id="$1" want="$2" marker="$3" want_exit="${4:-}" st stask shostline shost
   request GET "/api/v1/sessions/$id" || return 1
-  [ "$code" = "200" ] || { echo "REPORT: FAIL timeout-failure (report only): session $id detail returned $code: $body" >&2; return 1; }
+  [ "$code" = "200" ] || { report FAIL timeout-failure "session $id detail returned $code: $body" >&2; return 1; }
   st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
   if [ "$st" != "$want" ]; then
-    echo "REPORT: FAIL timeout-failure (report only): session $id recorded '$st', want '$want'" >&2
+    report FAIL timeout-failure "session $id recorded '$st', want '$want'" >&2
     return 1
   fi
   if [ -n "$want_exit" ]; then
     printf '%s' "$body" | grep -q "\"exit_code\":$want_exit" \
-      || { echo "REPORT: FAIL timeout-failure (report only): session $id exit code $(printf '%s' "$body" | grep -o '"exit_code":[-0-9]*' | head -1), want $want_exit" >&2; return 1; }
+      || { report FAIL timeout-failure "session $id exit code $(printf '%s' "$body" | grep -o '"exit_code":[-0-9]*' | head -1), want $want_exit" >&2; return 1; }
   fi
   stask="$(printf '%s' "$body" | grep -o '"task_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
   shostline="$(printf '%s' "$body" | grep -o "$marker host=[^\"\\\\]*" | head -1)"
   shost="${shostline##*host=}"
   if [ -z "$shost" ]; then
-    echo "REPORT: FAIL timeout-failure (report only): session $id transcript has no marker line ($marker host=...)" >&2
+    report FAIL timeout-failure "session $id transcript has no marker line ($marker host=...)" >&2
     return 1
   fi
   if [ "${shost#alcove-task-$stask}" = "$shost" ]; then
-    echo "REPORT: FAIL timeout-failure (report only): session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
+    report FAIL timeout-failure "session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
     return 1
   fi
   return 0
@@ -444,9 +464,9 @@ verify_session_state() {
 transcript_readable() {
   local id="$1" marker="$2"
   request GET "/api/v1/sessions/$id/transcript" || return 1
-  [ "$code" = "200" ] || { echo "REPORT: FAIL transcripts (report only): transcript endpoint for $id returned $code: $body" >&2; return 1; }
+  [ "$code" = "200" ] || { report FAIL transcripts "transcript endpoint for $id returned $code: $body" >&2; return 1; }
   printf '%s' "$body" | grep -q "$marker" \
-    || { echo "REPORT: FAIL transcripts (report only): transcript of $id carries no marker line ($marker)" >&2; return 1; }
+    || { report FAIL transcripts "transcript of $id carries no marker line ($marker)" >&2; return 1; }
   return 0
 }
 
@@ -679,8 +699,18 @@ finish() {
       [ "$code" = "200" ] || cleanup_extra_failed=1
     done
     if [ "$cleanup_extra_failed" = "1" ]; then
-      report FAIL cleanup "a fixture run was not removed (see log above)"
-      if [ "$mode" = decide ]; then rc=1; fi
+      # The fixture runs belong to the line-9/10 checks: while either is
+      # on the report-only list, a cleanup failure is report only too —
+      # an unremoved run must not block a release through a check that
+      # decides nothing yet. When both come off the list this failure
+      # decides again with no further change.
+      if is_report_only timeout-failure || is_report_only transcripts; then
+        report FAIL cleanup "a fixture run was not removed (report only, like the check that owns the run: see log above)"
+        report_only_fail 1
+      else
+        report FAIL cleanup "a fixture run was not removed (see log above)"
+        if [ "$mode" = decide ]; then rc=1; fi
+      fi
     fi
     # The Bridge has no token-revocation endpoint; the token expires on its
     # own (8 hours). Sign out = discard it here, and it is masked out of all
@@ -1278,7 +1308,7 @@ else
   if [ "$line9_ok" = 1 ]; then
     report PASS timeout-failure "timeout run $timeout_session recorded as timeout, fail run $fail_session recorded as error with exit code 7${timeout_note}"
   else
-    report_only_fail 1
+    check_failed timeout-failure
   fi
 fi
 
@@ -1374,7 +1404,7 @@ else
     fi
   fi
   if [ "$line10_ok" != 1 ]; then
-    report_only_fail 1
+    check_failed transcripts
   fi
 fi
 

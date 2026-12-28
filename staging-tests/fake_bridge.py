@@ -15,6 +15,9 @@ by environment variables, so the tests can cover pass and every failure path:
                          wrong-host   finishes with a foreign hostname
   FAKE_COMPLETION_POLLS how many GET-detail calls answer "running" first
   FAKE_DELETE_FAIL     "500" to fail session deletes
+  FAKE_AGENT_DELETE_FAIL non-empty to fail deletes of the agent-run
+                       sessions only (the line-9 fixture runs), so a red
+                       test can leave exactly those behind
   FAKE_LEFTOVERS       JSON list of pre-seeded leftover sessions
   FAKE_STATE_FILE      path: the fake appends one JSON line per event
                        (login-ok, created <id>, delete <id>, cancel <id>,
@@ -655,7 +658,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         sid = self.path.split("/")[4].split("?")[0]
         action = "delete" if "action=delete" in self.path else "cancel"
-        if env("FAKE_DELETE_FAIL"):
+        if env("FAKE_DELETE_FAIL") or \
+           (env("FAKE_AGENT_DELETE_FAIL") and sid in self.server.agent_runs):
             self._json(500, {"error": "delete refused"})
             return
         # Only a real delete takes effect: seeded leftovers (fixture runs
