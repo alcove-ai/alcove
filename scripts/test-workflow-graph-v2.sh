@@ -159,7 +159,7 @@ fi
 # =====================================================================
 log "Test 2: Workflow definition with bridge steps"
 
-# Configure alcove-testing repo (which should contain v2 workflow definitions)
+# Configure alcove-tests repo (which should contain v2 workflow definitions)
 # and sync to get workflow definitions with bridge steps.
 # We use the agent-repos validate endpoint to check if the repo can be parsed.
 
@@ -200,12 +200,12 @@ else
 fi
 
 # Sync a repo with v2 workflow definitions to test bridge step parsing.
-# Configure the alcove-testing repo which contains workflow YAML files.
+# Configure the alcove-tests repo which contains workflow YAML files.
 curl -s -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H "Content-Type: application/json" \
   -H "X-Alcove-Team: $ALICE_TEAM_ID" \
-  -d '{"repos":[{"url":"https://github.com/alcove-ai/alcove-testing.git","name":"alcove-testing"}]}' > /dev/null
+  -d '{"repos":[{"url":"https://github.com/alcove-ai/alcove-tests.git","name":"alcove-tests"}]}' > /dev/null
 
 curl -s -X POST "$BRIDGE_URL/api/v1/agent-definitions/sync" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
@@ -260,24 +260,34 @@ print('yes' if has_id and has_agent else 'no')
     fail "Workflow step fields not preserved ($STEP_FIELDS)"
   fi
 
-  # Check for bridge step type field if present in any workflow
-  HAS_TYPE_FIELD=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
+  # Bridge steps must be present, and together they must exercise the
+  # update-issue, create-merge-request, await-checks, comment and merge
+  # actions (provided by the pipeline-features workflow fixture).
+  BRIDGE_CHECK=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
     -H "Authorization: Bearer $ALICE_TOKEN" \
     -H "X-Alcove-Team: $ALICE_TEAM_ID" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 wfs=d.get('workflows',[])
-for wf in wfs:
-    for step in wf.get('workflow',[]):
-        if step.get('type','') == 'bridge':
-            print('yes')
-            sys.exit()
-print('no_bridge_steps')
+bridge_steps=[s for wf in wfs for s in wf.get('workflow',[]) if s.get('type','')=='bridge']
+if not bridge_steps:
+    print('no_bridge_steps')
+    sys.exit()
+actions=set(s.get('action','') for s in bridge_steps)
+required=['update-issue','create-merge-request','await-checks','comment','merge']
+missing=[a for a in required if a not in actions]
+if missing:
+    print('missing_actions:'+','.join(missing))
+else:
+    print('yes:'+','.join(sorted(actions)))
 ")
-  log "  Bridge step type check: $HAS_TYPE_FIELD"
-  # This is informational -- bridge steps may or may not be in the test repo
+  if [[ "$BRIDGE_CHECK" == yes:* ]]; then
+    pass "Bridge steps present with all five pipeline actions (${BRIDGE_CHECK#yes:})"
+  else
+    fail "Bridge step check failed: $BRIDGE_CHECK"
+  fi
 else
-  log "  No workflows synced from repo (workflow YAML may not be in alcove-testing)"
+  fail "No workflows synced from repo (expected the alcove-tests fixtures)"
 fi
 
 # =====================================================================
@@ -290,29 +300,37 @@ log "Test 3: Depends expression validation"
 # by syncing repos with different condition expressions.
 
 # Test that the condition evaluator accepts valid expressions
-# We verify this indirectly by checking that the workflows endpoint
-# returns workflows with conditions set.
-VALID_CONDITION_WFS=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
+# The depends expressions of the pipeline-features fixture must be present:
+# at least one step each with a .Failed condition, an || and an &&.
+DEPENDS_FEATURES=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H "X-Alcove-Team: $ALICE_TEAM_ID" | python3 -c "
 import json,sys
 d=json.load(sys.stdin)
 wfs=d.get('workflows',[])
-conditions_found=[]
-for wf in wfs:
-    for step in wf.get('workflow',[]):
-        cond=step.get('condition','')
-        if cond:
-            conditions_found.append(cond)
-print(len(conditions_found))
+steps=[s for wf in wfs for s in wf.get('workflow',[])]
+failed=[s['id'] for s in steps if '.Failed' in s.get('depends','')]
+either=[s['id'] for s in steps if '||' in s.get('depends','')]
+both=[s['id'] for s in steps if '&&' in s.get('depends','')]
+maxit=[s['id'] for s in steps if s.get('max_iterations',0) > 1]
+missing=[]
+if not failed: missing.append('.Failed')
+if not either: missing.append('||')
+if not both: missing.append('&&')
+if not maxit: missing.append('max_iterations')
+print('MISSING:'+','.join(missing) if missing else 'OK')
 ")
-log "  Workflows with conditions: $VALID_CONDITION_WFS"
+if [ "$DEPENDS_FEATURES" = "OK" ]; then
+  pass "Depends expressions cover .Failed, ||, && and max_iterations"
+else
+  fail "Depends feature coverage missing: $DEPENDS_FEATURES"
+fi
 
 # Test the validate endpoint with a workflow that has valid depends expressions
 VALIDATE_VALID=$(curl -s -w "\n%{http_code}" -X POST "$BRIDGE_URL/api/v1/agent-repos/validate" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"url":"https://github.com/alcove-ai/alcove-testing.git"}')
+  -d '{"url":"https://github.com/alcove-ai/alcove-tests.git"}')
 VALIDATE_CODE=$(echo "$VALIDATE_VALID" | tail -1)
 VALIDATE_BODY=$(echo "$VALIDATE_VALID" | sed '$d')
 
@@ -324,9 +342,9 @@ fi
 
 VALIDATE_IS_VALID=$(echo "$VALIDATE_BODY" | python3 -c "import json,sys; print(json.load(sys.stdin).get('valid',False))")
 if [ "$VALIDATE_IS_VALID" = "True" ]; then
-  pass "alcove-testing repo validates successfully (conditions accepted)"
+  pass "alcove-tests repo validates successfully (conditions accepted)"
 else
-  fail "alcove-testing repo validation failed"
+  fail "alcove-tests repo validation failed"
 fi
 
 # Verify workflow-runs endpoint accepts valid status filters
@@ -408,7 +426,7 @@ fi
 log "Test 5: Backward compatibility (old needs syntax)"
 
 # Verify that workflows using the old needs list syntax still work.
-# The alcove-testing repo should contain workflows with needs dependencies.
+# The alcove-tests repo should contain workflows with needs dependencies.
 
 WF_WITH_NEEDS=$(curl -s "$BRIDGE_URL/api/v1/workflows" \
   -H "Authorization: Bearer $ALICE_TOKEN" \
@@ -427,7 +445,7 @@ print('no')
 if [ "$WF_WITH_NEEDS" = "yes" ]; then
   pass "Workflows with needs dependencies exist and are accepted"
 else
-  log "  No workflows with needs found (may need v2 test data in alcove-testing)"
+  fail "No workflows with needs dependencies found (expected the needs-syntax fixture)"
 fi
 
 # Verify that the workflow list endpoint is backward compatible (returns all workflows)

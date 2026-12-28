@@ -42,7 +42,7 @@ ADMIN_TOKEN=$(curl -s -X POST "$BRIDGE_URL/api/v1/auth/login" \
   -H "Content-Type: application/json" \
   -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PASSWORD}\"}" | python3 -c "import json,sys; print(json.load(sys.stdin).get('token',''))")
 
-ALCOVE_TESTING_URL="https://github.com/alcove-ai/alcove-testing.git"
+ALCOVE_TESTS_URL="https://github.com/alcove-ai/alcove-tests.git"
 
 # =====================================================================
 # Group 1: User Task Repo CRUD
@@ -64,14 +64,14 @@ else
   fail "Agent repos not empty (got $REPOS)"
 fi
 
-# Test 1.2: PUT with alcove-testing repo — 200
-log "Test 1.2: PUT alcove-testing repo"
+# Test 1.2: PUT with alcove-tests repo — 200
+log "Test 1.2: PUT alcove-tests repo"
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTING_URL\",\"name\":\"alcove-testing\"}]}")
+  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTS_URL\",\"name\":\"alcove-tests\"}]}")
 if [ "$HTTP_CODE" = "200" ]; then
-  pass "PUT alcove-testing repo returned 200"
+  pass "PUT alcove-tests repo returned 200"
 else
   fail "PUT returned $HTTP_CODE (expected 200)"
 fi
@@ -80,7 +80,7 @@ fi
 log "Test 1.3: GET — verify saved"
 SAVED_URL=$(curl -s "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ADMIN_TOKEN" | python3 -c "import json,sys; repos=json.load(sys.stdin).get('repos',[]); print(repos[0]['url'] if repos else 'EMPTY')")
-if [ "$SAVED_URL" = "$ALCOVE_TESTING_URL" ]; then
+if [ "$SAVED_URL" = "$ALCOVE_TESTS_URL" ]; then
   pass "Repo URL saved correctly"
 else
   fail "Repo URL mismatch: $SAVED_URL"
@@ -113,18 +113,18 @@ fi
 # =====================================================================
 log "=== Group 2: Validation ==="
 
-# Test 2.1: POST validate with alcove-testing — valid=true, agent_definition_count=2
-log "Test 2.1: Validate alcove-testing repo"
+# Test 2.1: POST validate with alcove-tests — valid=true, agent_definition_count=2
+log "Test 2.1: Validate alcove-tests repo"
 VALIDATE=$(curl -s -X POST "$BRIDGE_URL/api/v1/agent-repos/validate" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "{\"url\":\"$ALCOVE_TESTING_URL\"}")
+  -d "{\"url\":\"$ALCOVE_TESTS_URL\"}")
 VALID=$(echo "$VALIDATE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('valid',False))")
 AGENT_COUNT=$(echo "$VALIDATE" | python3 -c "import json,sys; print(json.load(sys.stdin).get('agent_definition_count',0))")
 if [ "$VALID" = "True" ] && [ "$AGENT_COUNT" -ge 2 ]; then
-  pass "Validate alcove-testing: valid=true, agent_definition_count=$AGENT_COUNT"
+  pass "Validate alcove-tests: valid=true, agent_definition_count=$AGENT_COUNT"
 else
-  fail "Validate alcove-testing: valid=$VALID, agent_definition_count=$AGENT_COUNT (expected True, >=2)"
+  fail "Validate alcove-tests: valid=$VALID, agent_definition_count=$AGENT_COUNT (expected True, >=2)"
 fi
 
 # Test 2.2: POST validate with nonexistent repo — valid=false
@@ -157,14 +157,14 @@ fi
 # =====================================================================
 log "=== Group 3: Sync Lifecycle ==="
 
-# Test 3.1: Add alcove-testing repo
-log "Test 3.1: Add alcove-testing repo for sync"
+# Test 3.1: Add alcove-tests repo
+log "Test 3.1: Add alcove-tests repo for sync"
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTING_URL\",\"name\":\"alcove-testing\"}]}")
+  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTS_URL\",\"name\":\"alcove-tests\"}]}")
 if [ "$HTTP_CODE" = "200" ]; then
-  pass "Added alcove-testing repo for sync"
+  pass "Added alcove-tests repo for sync"
 else
   fail "Failed to add repo: $HTTP_CODE"
 fi
@@ -260,7 +260,7 @@ log "=== Group 4: Agent Definition Detail ==="
 curl -s -X PUT "$BRIDGE_URL/api/v1/user/settings/agent-repos" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTING_URL\",\"name\":\"alcove-testing\"}]}" > /dev/null
+  -d "{\"repos\":[{\"url\":\"$ALCOVE_TESTS_URL\",\"name\":\"alcove-tests\"}]}" > /dev/null
 curl -s -X POST "$BRIDGE_URL/api/v1/agent-definitions/sync" \
   -H "Authorization: Bearer $ADMIN_TOKEN" > /dev/null
 for attempt in 1 2 3 4 5; do
