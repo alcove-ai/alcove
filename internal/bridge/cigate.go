@@ -373,7 +373,7 @@ func (m *CIGateMonitor) handleCIFailure(ctx context.Context, sessionID, repo str
 
 	// Resolve team_id from the original session.
 	var ciTeamID string
-	_ = m.db.QueryRow(ctx, `SELECT team_id FROM sessions WHERE id = $1`, sessionID).Scan(&ciTeamID)
+	_ = m.db.QueryRow(ctx, `SELECT COALESCE(team_id::text, '') FROM sessions WHERE id = $1`, sessionID).Scan(&ciTeamID)
 
 	// Dispatch retry task.
 	newSession, err := m.dispatcher.DispatchTask(ctx, taskReq, owner, ciTeamID)
