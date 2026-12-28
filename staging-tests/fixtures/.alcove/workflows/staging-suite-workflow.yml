@@ -1,0 +1,31 @@
+# Staging-suite fixture workflow (goal: staging tests cover real team
+# usage, line 7: an agent step whose output a later bridge action consumes).
+# Test data only. It never touches the team's repositories: the trigger and
+# the draft pull request both target alcove-ai/alcove-tests, the repo the
+# project keeps for test fixtures, and the label below never exists on any
+# real issue.
+name: alcove-suite-workflow-fixture
+trigger:
+  github:
+    events: [issues]
+    actions: [labeled]
+    labels: [staging-suite-fixture]
+    repos: [alcove-ai/alcove-tests]
+    delivery_mode: polling
+workflow:
+  - id: run-agent
+    type: agent
+    agent: alcove-suite-exec-fixture
+    outputs: [summary]
+
+  - id: draft-pr
+    type: bridge
+    action: create-merge-request
+    depends: "run-agent.Succeeded"
+    inputs:
+      repo: alcove-ai/alcove-tests
+      branch: "staging-suite-fixture-{{trigger.issue_number}}"
+      base: main
+      title: "[staging-suite-fixture] issue #{{trigger.issue_number}}"
+      body: "Fixture run output: {{steps.run-agent.outputs.summary}}"
+      draft: true

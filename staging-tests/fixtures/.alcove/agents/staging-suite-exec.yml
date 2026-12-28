@@ -1,0 +1,25 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 3: a run from a downloaded executable, with args and env). Test data
+# only; it lives on the throwaway fixture branch of the public alcove
+# repository.
+#
+# The executable is a raw file on the same fixture branch, not a release
+# asset: skiff-init downloads any https URL with plain curl (no auth
+# headers), so a raw file needs no release machinery and no credential.
+# The suite matches runs and transcript lines by the fixed marker below;
+# never change the name or the markers without updating staging-tests/run.sh.
+name: alcove-suite-exec-fixture
+description: >-
+  Staging-suite fixture: runs a downloaded executable that echoes its args
+  and env into the transcript. Test data for the staging suite; not a real
+  agent.
+executable:
+  url: >-
+    https://raw.githubusercontent.com/alcove-ai/alcove/staging-suite-fixture/.alcove/executables/receiver.sh
+  args:
+    - --marker
+    - ALCOVE-SUITE-EXEC-FIXTURE
+    - arg-one
+  env:
+    ALCOVE_SUITE_FIXTURE_ENV: alcove-suite-exec-env-marker
+timeout: 300
