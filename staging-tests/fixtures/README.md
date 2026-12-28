@@ -97,8 +97,7 @@ flowing in the window before the fixture settings reach the promoter.
 
 The schedule checks (lines 1 and 2) use `agents/staging-suite-schedule.yml`
 above. The remaining fixture files serve the suite's later checks; they carry
-no schedules, so nothing fires on its own until the suite dispatches it (or,
-for the workflow, until an issue carries its label):
+no schedules, so nothing fires on its own until the suite dispatches it:
 
 - `agents/staging-suite-exec.yml` -- line 3 (downloaded executable, args and
   environment). The executable is a raw file on this same fixture branch
@@ -106,7 +105,8 @@ for the workflow, until an issue carries its label):
   https URL with plain curl and no auth headers, so a raw file needs no
   release machinery and no credential. The receiver echoes every arg and the
   marker environment variable, and writes `/tmp/alcove-outputs.json` so a
-  workflow's agent step can produce a real `summary` output.
+  later workflow's agent step can produce a real `summary` output (that
+  workflow arrives with the line 6 GitLab fixture, not here).
 - `agents/staging-suite-timeout.yml` -- line 9 (sleeps 300 s against a 60 s
   timeout; the partial transcript still carries the start marker).
 - `agents/staging-suite-fail.yml` -- line 9 (exits 7).
@@ -118,10 +118,13 @@ for the workflow, until an issue carries its label):
 - `repo-groups/staging-suite-fixture-group.yml` -- line 8 (checks out
   alcove-ai/alcove-tests, the project's public test-fixture repository; never
   a team repository).
-- `workflows/staging-suite-workflow.yml` -- line 7 (a labeled issue on
-  alcove-ai/alcove-tests runs an agent step whose `summary` output a
-  `create-merge-request` bridge step consumes as the draft PR body). The
-  trigger label `staging-suite-fixture` never exists on any real issue.
+
+The line 7 workflow is deliberately absent: its agent step pushes a branch
+to the throwaway GitLab project from line 6 and its bridge step opens the
+draft merge request from that branch, so it arrives together with the line 6
+fixture, tested against the fake Bridge, rather than targeting GitHub (where
+`create-merge-request` needs a branch that exists and the suite holds no
+write access anyway).
 
 Everything uses the `alcove-suite-` marker prefix (agent names) or
 `ALCOVE-SUITE-` transcript markers, so the suite -- and anyone reading the

@@ -58,8 +58,11 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if a.Schedule == nil || a.Schedule.Cron != "*/5 * * * *" || !a.Schedule.Enabled {
 				t.Errorf("schedule fixture cron/enabled changed: %+v", a.Schedule)
 			}
-			if a.Timeout <= 330 {
-				t.Errorf("schedule fixture timeout must exceed the 330 s sleep, got %d", a.Timeout)
+			// The timeout must cover the 330 s sleep plus at least 120 s
+			// of scheduling slack (a scheduler tick plus a restart gap);
+			// 480 (sleep + the suite's 150 s slack) satisfies it.
+			if a.Timeout < 330+120 {
+				t.Errorf("schedule fixture timeout must be at least the 330 s sleep plus 120 s slack, got %d", a.Timeout)
 			}
 		},
 		"staging-suite-exec.yml": func(a *AgentDefinition) {
@@ -79,7 +82,7 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 				t.Errorf("exec fixture must set a marker env var")
 			}
 			if a.Schedule != nil {
-				t.Errorf("exec fixture must not carry a schedule: it is dispatched by the suite and by the fixture workflow only")
+				t.Errorf("exec fixture must not carry a schedule: it is dispatched by the suite only")
 			}
 		},
 		"staging-suite-timeout.yml": func(a *AgentDefinition) {
@@ -166,67 +169,6 @@ func TestStagingFixtureRepoGroup(t *testing.T) {
 		if strings.Contains(repo.URL, "alcove-ai/alcove") && !strings.Contains(repo.URL, "alcove-tests") {
 			t.Errorf("repo group checks out the team repository %s", repo.URL)
 		}
-	}
-}
-
-func TestStagingFixtureWorkflow(t *testing.T) {
-	workflows := parseAllFixtures(t, "workflows", ParseWorkflowDefinition)
-
-	wf, ok := workflows["staging-suite-workflow.yml"]
-	if !ok {
-		t.Fatalf("fixture workflow is missing")
-	}
-	if wf.Name != "alcove-suite-workflow-fixture" {
-		t.Errorf("workflow name = %q", wf.Name)
-	}
-
-	// The trigger must be a labeled issue on the fixture repository only.
-	gh := wf.Trigger.GitHub
-	if gh == nil {
-		t.Fatalf("workflow trigger must be a github trigger")
-	}
-	if len(gh.Repos) != 1 || gh.Repos[0] != "alcove-ai/alcove-tests" {
-		t.Errorf("workflow trigger repos = %v; must be exactly the fixture repository alcove-ai/alcove-tests", gh.Repos)
-	}
-	if !containsStr(gh.Labels, "staging-suite-fixture") || !containsStr(gh.Events, "issues") || !containsStr(gh.Actions, "labeled") {
-		t.Errorf("workflow trigger must be a labeled issue event carrying the fixture label: %+v", gh)
-	}
-
-	// The agent step must reference an agent the same fixture branch defines.
-	agents := parseAllFixtures(t, "agents", ParseAgentDefinition)
-	agentNames := make(map[string]bool)
-	for _, a := range agents {
-		agentNames[a.Name] = true
-	}
-
-	var agentStep, bridgeStep *WorkflowStep
-	for i := range wf.Workflow {
-		s := &wf.Workflow[i]
-		switch s.Type {
-		case "agent":
-			agentStep = s
-		case "bridge":
-			bridgeStep = s
-		}
-	}
-	if agentStep == nil || bridgeStep == nil {
-		t.Fatalf("workflow must have an agent step and a bridge step")
-	}
-	if !agentNames[agentStep.Agent] {
-		t.Errorf("workflow agent step references %q which no fixture agent defines", agentStep.Agent)
-	}
-	if !containsStr(agentStep.Outputs, "summary") {
-		t.Errorf("workflow agent step must declare the summary output the bridge step consumes")
-	}
-	if bridgeStep.Action != "create-merge-request" {
-		t.Errorf("bridge step action = %q, want create-merge-request", bridgeStep.Action)
-	}
-	body, _ := bridgeStep.Inputs["body"].(string)
-	if !strings.Contains(body, "{{steps."+agentStep.ID+".outputs.summary}}") {
-		t.Errorf("bridge step must consume the agent step's output; body = %q", body)
-	}
-	if repo, _ := bridgeStep.Inputs["repo"].(string); repo != "alcove-ai/alcove-tests" {
-		t.Errorf("bridge step must target the fixture repository, got %q", repo)
 	}
 }
 
