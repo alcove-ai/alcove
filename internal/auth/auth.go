@@ -240,6 +240,20 @@ func AuthMiddleware(store Authenticator, mgr UserManager, db ...*pgxpool.Pool) f
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Identity headers are set by this middleware from the
+			// authenticated user only. Delete any the caller sent so they
+			// cannot be read back downstream. X-Alcove-Team is real client
+			// input (resolveTeamID validates membership) and is kept.
+			for _, h := range []string{
+				"X-Alcove-User",
+				"X-Alcove-Admin",
+				"X-Alcove-Team-ID",
+				"X-Alcove-Auth-Error",
+				"X-Alcove-Auth-Error-Message",
+			} {
+				r.Header.Del(h)
+			}
+
 			path := r.URL.Path
 
 			// Public and internal routes.
@@ -296,13 +310,15 @@ func AuthMiddleware(store Authenticator, mgr UserManager, db ...*pgxpool.Pool) f
 			log.Printf("auth: openshift-oauth authenticated user=%s for %s %s", username, r.Method, path)
 
 			r.Header.Set("X-Alcove-User", username)
+			// Admin comes from IsAdmin only; an error means not an admin.
+			isAdmin := false
 			if mgr != nil {
 				if admin, err := mgr.IsAdmin(r.Context(), username); err == nil && admin {
+					isAdmin = true
 					r.Header.Set("X-Alcove-Admin", "true")
 				}
 			}
 			// Resolve team ID.
-			isAdmin := r.Header.Get("X-Alcove-Admin") == "true"
 			teamHeader := r.Header.Get("X-Alcove-Team")
 			teamID, err := resolveTeamID(r.Context(), dbPool, username, teamHeader, isAdmin)
 			if err != nil {
@@ -392,13 +408,15 @@ func AuthMiddleware(store Authenticator, mgr UserManager, db ...*pgxpool.Pool) f
 					log.Printf("auth: SAML identity authenticated user=%s for %s %s", username, r.Method, path)
 				}
 				r.Header.Set("X-Alcove-User", username)
+				// Admin comes from IsAdmin only; an error means not an admin.
+				isAdmin := false
 				if mgr != nil {
 					if admin, err := mgr.IsAdmin(r.Context(), username); err == nil && admin {
+						isAdmin = true
 						r.Header.Set("X-Alcove-Admin", "true")
 					}
 				}
 				// Resolve team ID.
-				isAdmin := r.Header.Get("X-Alcove-Admin") == "true"
 				teamHeader := r.Header.Get("X-Alcove-Team")
 				teamID, err := resolveTeamID(r.Context(), dbPool, username, teamHeader, isAdmin)
 				if err != nil {
@@ -480,14 +498,16 @@ func AuthMiddleware(store Authenticator, mgr UserManager, db ...*pgxpool.Pool) f
 			r.Header.Set("X-Alcove-User", username)
 
 			// Set admin flag header if user is an admin.
+			// Admin comes from IsAdmin only; an error means not an admin.
+			isAdmin := false
 			if mgr != nil {
 				if admin, err := mgr.IsAdmin(context.Background(), username); err == nil && admin {
+					isAdmin = true
 					r.Header.Set("X-Alcove-Admin", "true")
 				}
 			}
 
 			// Resolve team ID.
-			isAdmin := r.Header.Get("X-Alcove-Admin") == "true"
 			teamHeader := r.Header.Get("X-Alcove-Team")
 			teamID, err := resolveTeamID(r.Context(), dbPool, username, teamHeader, isAdmin)
 			if err != nil {

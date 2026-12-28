@@ -783,7 +783,7 @@ jobs:
 
       - name: Run database-backed tests inside dev container
         run: |
-          TESTS='TestApplyAdminReset|TestLoginSwitch|TestStartupGuardDefaultAdminPassword|TestStartupGuardFreshInstall'
+          TESTS='TestApplyAdminReset|TestLoginSwitch|TestStartupGuardDefaultAdminPassword|TestStartupGuardFreshInstall|TestAuthMiddlewareIdentityHeaderSpoofing'
           PAYLOAD=$(jq -n --arg cmd "cd /workspace && GOCACHE=/tmp/gocache GOTOOLCHAIN=local ALCOVE_TEST_DATABASE_URL='host=/tmp/pgrun dbname=alcove sslmode=disable' go test ./cmd/bridge -run '$TESTS' -count=1 -v -timeout 10m" '{cmd: $cmd, timeout: 600}')
           RESULT=$(curl -s -X POST http://localhost:19090/exec \
             -H "Authorization: Bearer ci-test-token" \
@@ -798,7 +798,7 @@ jobs:
             echo "FAIL: a database-backed test was skipped; ALCOVE_TEST_DATABASE_URL must reach the tests"
             exit 1
           fi
-          for t in TestApplyAdminReset TestLoginSwitch TestStartupGuardDefaultAdminPassword TestStartupGuardFreshInstall; do
+          for t in TestApplyAdminReset TestLoginSwitch TestStartupGuardDefaultAdminPassword TestStartupGuardFreshInstall TestAuthMiddlewareIdentityHeaderSpoofing; do
             if echo "$RESULT" | grep -q -- "--- PASS: $t"; then
               echo "PASS: $t ran against a real PostgreSQL"
             else
