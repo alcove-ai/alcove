@@ -856,34 +856,42 @@ type sessionSummary struct {
 	TranscriptEventCount int    `json:"transcript_event_count"`
 }
 
-func runList(cmd *cobra.Command, _ []string) error {
-	// Print team context before the main operation
-	printTeamContext(cmd)
-
-	var params []string
+// listQueryParams builds the `alcove list` query as url.Values, so every
+// value is percent-encoded: an agent name with spaces ("Pulp Task Monitor")
+// used to be joined into the path by hand and cut at the first space, which
+// the API answered with 400 Bad Request.
+func listQueryParams(cmd *cobra.Command) (url.Values, time.Time) {
+	params := url.Values{}
 	if s, _ := cmd.Flags().GetString("status"); s != "" {
-		params = append(params, "status="+s)
+		params.Set("status", s)
 	}
 	if r, _ := cmd.Flags().GetString("repo"); r != "" {
-		params = append(params, "repo="+r)
+		params.Set("repo", r)
 	}
 	if a, _ := cmd.Flags().GetString("agent"); a != "" {
-		params = append(params, "agent="+a)
+		params.Set("agent", a)
 	}
 	var sinceCutoff time.Time
 	if d, _ := cmd.Flags().GetDuration("since"); d > 0 {
 		sinceCutoff = time.Now().Add(-d)
-		params = append(params, "since="+sinceCutoff.Format(time.RFC3339))
+		params.Set("since", sinceCutoff.Format(time.RFC3339))
 	}
+	return params, sinceCutoff
+}
+
+func runList(cmd *cobra.Command, _ []string) error {
+	// Print team context before the main operation
+	printTeamContext(cmd)
+
+	params, sinceCutoff := listQueryParams(cmd)
 
 	fetchPage := func(page int) (listResponse, error) {
-		pageParams := params
 		if page > 1 {
-			pageParams = append(append([]string{}, params...), fmt.Sprintf("page=%d", page))
+			params.Set("page", strconv.Itoa(page))
 		}
 		path := "/api/v1/sessions"
-		if len(pageParams) > 0 {
-			path += "?" + strings.Join(pageParams, "&")
+		if len(params) > 0 {
+			path += "?" + params.Encode()
 		}
 		resp, err := apiRequest(cmd, http.MethodGet, path, nil)
 		if err != nil {

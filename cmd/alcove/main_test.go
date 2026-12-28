@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -662,6 +664,61 @@ func TestRunListBuildsAgentFilter(t *testing.T) {
 	}
 	if agent != "test-agent" {
 		t.Errorf("agent flag value = %q, expected %q", agent, "test-agent")
+	}
+}
+
+func TestListQueryParamsEncodesSpacedAgentName(t *testing.T) {
+	// An agent name with spaces ("Pulp Task Monitor") is one query value,
+	// percent-encoded as a whole. The query used to be joined into the
+	// path by hand, so the name was cut at the first space and the API
+	// answered 400 Bad Request.
+	cmd := newListCmd()
+	err := cmd.ParseFlags([]string{
+		"--agent", "Pulp Task Monitor", "--status", "completed"})
+	if err != nil {
+		t.Fatalf("Failed to parse flags: %v", err)
+	}
+	params, sinceCutoff := listQueryParams(cmd)
+
+	encoded := params.Encode()
+	parsed, err := url.ParseQuery(encoded)
+	if err != nil {
+		t.Fatalf("encoded query %q does not parse: %v", encoded, err)
+	}
+	if got := parsed.Get("agent"); got != "Pulp Task Monitor" {
+		t.Errorf("agent = %q after a round trip, expected the full name", got)
+	}
+	if strings.Contains(encoded, " ") {
+		t.Errorf("encoded query %q contains a raw space", encoded)
+	}
+	if got := parsed.Get("status"); got != "completed" {
+		t.Errorf("status = %q after a round trip, expected completed", got)
+	}
+	if !sinceCutoff.IsZero() {
+		t.Errorf("since cutoff = %v, expected unset without --since", sinceCutoff)
+	}
+}
+
+func TestListQueryParamsEncodesSince(t *testing.T) {
+	cmd := newListCmd()
+	err := cmd.ParseFlags([]string{"--since", "26h"})
+	if err != nil {
+		t.Fatalf("Failed to parse flags: %v", err)
+	}
+	params, sinceCutoff := listQueryParams(cmd)
+	if sinceCutoff.IsZero() {
+		t.Fatal("since cutoff should be set with --since")
+	}
+	parsed, err := url.ParseQuery(params.Encode())
+	if err != nil {
+		t.Fatalf("encoded query does not parse: %v", err)
+	}
+	got, err := time.Parse(time.RFC3339, parsed.Get("since"))
+	if err != nil {
+		t.Fatalf("since = %q is not RFC3339 after a round trip: %v", parsed.Get("since"), err)
+	}
+	if !got.Equal(sinceCutoff) {
+		t.Errorf("since = %v after a round trip, expected %v", got, sinceCutoff)
 	}
 }
 
