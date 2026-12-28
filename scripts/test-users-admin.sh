@@ -93,8 +93,8 @@ echo "  Session: $SESSION_ID"
 # the personal team, so the delete removes it and the run detaches
 # (workflow_id goes NULL) but stays readable.
 WF_ID="wf-delete-test-$$"
-psqlq "INSERT INTO workflows (id, name, definition, owner, team_id)
-  VALUES ('$WF_ID', 'delete-test', '{}', '$DELUSER', '$PERSONAL_TEAM')" > /dev/null
+psqlq "INSERT INTO workflows (id, name, definition, team_id)
+  VALUES ('$WF_ID', 'delete-test', '{}', '$PERSONAL_TEAM')" > /dev/null
 RUN_ID="run-$$-$(date +%s)"
 psqlq "INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, step_outputs, team_id, started_at, created_at)
   VALUES ('$RUN_ID', '$WF_ID', 'running', 'manual', 'users-admin-suite', '{}', '$PERSONAL_TEAM', NOW(), NOW())" > /dev/null
