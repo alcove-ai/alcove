@@ -49,3 +49,7 @@ alcove.conf
 .DS_Store
 .gocache/
 .go-cache/
+
+# Python bytecode
+__pycache__/
+*.pyc

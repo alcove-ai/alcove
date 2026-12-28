@@ -15,6 +15,9 @@ by environment variables, so the tests can cover pass and every failure path:
                          wrong-host   finishes with a foreign hostname
   FAKE_COMPLETION_POLLS how many GET-detail calls answer "running" first
   FAKE_DELETE_FAIL     "500" to fail session deletes
+  FAKE_AGENT_DELETE_FAIL non-empty to fail deletes of the agent-run
+                       sessions only (the line-9 fixture runs), so a red
+                       test can leave exactly those behind
   FAKE_LEFTOVERS       JSON list of pre-seeded leftover sessions
   FAKE_STATE_FILE      path: the fake appends one JSON line per event
                        (login-ok, created <id>, delete <id>, cancel <id>,
@@ -56,6 +59,32 @@ by environment variables, so the tests can cover pass and every failure path:
                        time: its slot looks settled before the second run
                        turns up in it.
 
+  The line-9 fixture dispatches (POST /api/v1/agent-definitions/NAME/run
+  for the timeout and fail fixtures) create runs that finish on their own:
+  the timeout run records "timeout" with its start-marker partial
+  transcript, the fail run records "error" with exit code 7. Knobs to
+  break what the checks guard:
+
+  FAKE_TIMEOUT_RECORDS  status the timeout run records instead of
+                        "timeout" (e.g. "error", "completed")
+  FAKE_FAIL_RECORDS     status the fail run records instead of "error"
+  FAKE_FAIL_EXIT        exit code the fail run records (default 7)
+  FAKE_AGENT_RUN_POLLS  how many GET-detail calls answer "running"
+                        first (default 1), like FAKE_COMPLETION_POLLS
+  FAKE_HIDE_AGENT_DEFS non-empty to answer 404 to every fixture dispatch,
+                        as if the fixture repository had never synced
+  FAKE_TRANSCRIPT_AFTER "gone" (transcript endpoint 404s and the detail
+                        carries no transcript) or "empty" (transcript
+                        endpoint answers an empty list) — but only once a
+                        second login has happened, which is the moment
+                        the suite's transcript check reads them.
+  FAKE_TRANSCRIPT_SWAP  non-empty to serve each run the other one's
+                        transcript line, again only once a second login
+                        has happened: check 9 passes on the unswapped
+                        reads before the sign-out, and check 10 must
+                        catch the swap by matching each run to its own
+                        marker.
+
 The session list pages like the real Bridge: per_page capped at 100, a
 "pages" count to follow, newest first. DELETE /api/v1/sessions is the bulk
 endpoint: a JSON body with an ids list, terminal sessions only.
@@ -76,6 +105,61 @@ def env(name, default=""):
 
 FIXTURE_AGENT = "alcove-suite-schedule-fixture"
 FIXTURE_MARKER = "ALCOVE-SUITE-SCHEDULE-FIXTURE"
+TIMEOUT_AGENT = "alcove-suite-timeout-fixture"
+FAIL_AGENT = "alcove-suite-fail-fixture"
+
+
+def agent_run_transcript(kind, task_id):
+    """The transcript line the real fixture prints. The timeout fixture
+    echoes its start marker first and then sleeps past its timeout, so
+    the partial transcript carries exactly that line; the fail fixture
+    prints its marker and exits."""
+    if kind == "timeout":
+        return "ALCOVE-SUITE-TIMEOUT-FIXTURE start host=alcove-task-%s-abcde" % task_id
+    return "ALCOVE-SUITE-FAIL-FIXTURE host=alcove-task-%s-abcde" % task_id
+
+
+def materialize_agent_run(sess):
+    """A dispatched fixture run's state at serve time. It is "running"
+    for the first FAKE_AGENT_RUN_POLLS detail reads, then terminal with
+    the state the tests chose (defaults: the real behavior — "timeout"
+    with no exit code for the timeout fixture, "error" with exit code 7
+    for the fail one)."""
+    out = dict(sess)
+    if out["polls"] <= int(env("FAKE_AGENT_RUN_POLLS", "1")):
+        out["status"] = "running"
+        out.pop("exit_code", None)
+        out.pop("finished_at", None)
+        return out
+    if out["kind"] == "timeout":
+        out["status"] = env("FAKE_TIMEOUT_RECORDS", "timeout") or "timeout"
+    else:
+        out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
+        out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
+    out["finished_at"] = iso(time.time())
+    return out
+
+
+def transcript_hidden(server):
+    """Whether the transcript endpoint stops serving, once a second login
+    has happened (the moment the suite's transcript check reads)."""
+    after = env("FAKE_TRANSCRIPT_AFTER")
+    return bool(after) and server.logins >= 2
+
+
+def agent_run_transcripts(server, sess):
+    """The transcript body served for a dispatched fixture run: hidden or
+    empty when the test asked for it, the marker line otherwise."""
+    kind = sess["kind"]
+    if transcript_hidden(server):
+        if env("FAKE_TRANSCRIPT_AFTER") == "gone":
+            return None
+        return []
+    if env("FAKE_TRANSCRIPT_SWAP") and server.logins >= 2:
+        kind = "fail" if kind == "timeout" else "timeout"
+    return [{"type": "text",
+             "content": agent_run_transcript(kind, sess["task_id"]),
+             "timestamp": sess["started_at"], "source": "executable"}]
 
 
 def iso(epoch):
@@ -347,8 +431,23 @@ class Handler(BaseHTTPRequestHandler):
             seeded = [s for s in json.loads(env("FAKE_LEFTOVERS", "[]"))
                       if s["id"] not in self.server.deleted]
             sessions = seeded + list(self.server.sessions.values()) \
+                + [materialize_agent_run(s) for s in
+                   self.server.agent_runs.values()] \
                 + fixture_sessions(self.server)
             self._paged(sessions, q)
+            return
+        if self.path.startswith("/api/v1/sessions/") and \
+                self.path.split("?")[0].endswith("/transcript"):
+            sid = self.path.split("/")[4].split("?")[0]
+            sess = self.agent_run(sid)
+            if sess is not None:
+                events = agent_run_transcripts(self.server, sess)
+                if events is None:
+                    self._json(404, {"error": "session or transcript not found"})
+                else:
+                    self._json(200, {"session_id": sid, "transcript": events})
+                return
+            self._json(404, {"error": "session or transcript not found"})
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
@@ -359,7 +458,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"error": "not found: " + self.path})
 
+    def agent_run(self, sid):
+        """The dispatched fixture run with this id, materialized (its
+        polls counted, its terminal state applied), or None."""
+        sess = self.server.agent_runs.get(sid)
+        if sess is None:
+            return None
+        sess["polls"] = sess.get("polls", 0) + 1
+        out = materialize_agent_run(sess)
+        events = agent_run_transcripts(self.server, sess)
+        if events is not None:
+            out["transcript"] = events
+        return out
+
     def session_status(self, sid):
+        if sid in self.server.agent_runs:
+            return materialize_agent_run(self.server.agent_runs[sid])["status"]
         if sid in self.server.fixture_sessions:
             return materialize(self.server.fixture_sessions[sid])["status"]
         for s in self.server.seeded_fixture:
@@ -373,6 +487,11 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def session_detail(self, sid):
+        # A dispatched fixture run: served with its transcript (unless the
+        # test hid it), its polls counted so it turns terminal in its own
+        # time.
+        if sid in self.server.agent_runs:
+            return self.agent_run(sid)
         # Fixture runs served with their transcript.
         if sid in self.server.fixture_sessions:
             return fixture_detail(materialize(self.server.fixture_sessions[sid]))
@@ -437,6 +556,7 @@ class Handler(BaseHTTPRequestHandler):
             if [req.get("username"), req.get("password")] != want:
                 self._json(401, {"error": "bad credentials"})
                 return
+            self.server.logins += 1
             state_line({"event": "login-ok", "username": req.get("username")})
             self._json(200, {"token": "fake-token-123", "username": req.get("username"),
                              "is_admin": False})
@@ -462,6 +582,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/v1/agent-definitions/sync":
             self._json(200, {"synced": True})
+            return
+        if self.path.startswith("/api/v1/agent-definitions/") and \
+                self.path.endswith("/run"):
+            name = self.path.split("/")[4]
+            kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail"}.get(name)
+            if env("FAKE_HIDE_AGENT_DEFS"):
+                kind = None
+            if kind is None:
+                self._json(404, {"error": "agent definition not found: " + name})
+                return
+            sid, tid = str(uuid.uuid4()), str(uuid.uuid4())
+            self.server.agent_runs[sid] = {
+                "id": sid, "task_id": tid, "submitter": "suite",
+                "prompt": "Executable agent: /bin/sh",
+                "status": "running", "started_at": iso(time.time()),
+                "task_name": name, "kind": kind, "polls": 0,
+            }
+            state_line({"event": "agent-run", "agent": name, "id": sid})
+            self._json(201, {"session_id": sid, "status": "running",
+                             "started_at": self.server.agent_runs[sid]["started_at"]})
             return
         self._json(404, {"error": "not found"})
 
@@ -506,6 +646,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self.session_status(sid) in terminal:
                     self.server.deleted.add(sid)
                     self.server.sessions.pop(sid, None)
+                    self.server.agent_runs.pop(sid, None)
                     self.server.fixture_sessions.pop(sid, None)
                     deleted.append(sid)
             state_line({"event": "bulk-delete", "count": len(deleted),
@@ -517,7 +658,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         sid = self.path.split("/")[4].split("?")[0]
         action = "delete" if "action=delete" in self.path else "cancel"
-        if env("FAKE_DELETE_FAIL"):
+        if env("FAKE_DELETE_FAIL") or \
+           (env("FAKE_AGENT_DELETE_FAIL") and sid in self.server.agent_runs):
             self._json(500, {"error": "delete refused"})
             return
         # Only a real delete takes effect: seeded leftovers (fixture runs
@@ -527,6 +669,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.deleted.add(sid)
         if sid in self.server.sessions:
             del self.server.sessions[sid]
+        if sid in self.server.agent_runs:
+            del self.server.agent_runs[sid]
         if sid in self.server.fixture_sessions:
             del self.server.fixture_sessions[sid]
         state_line({"event": action, "id": sid})
@@ -535,6 +679,8 @@ class Handler(BaseHTTPRequestHandler):
 
 server = HTTPServer(("127.0.0.1", int(env("FAKE_PORT", "0"))), Handler)
 server.sessions = {}
+server.agent_runs = {}
+server.logins = 0
 server.deleted = set()
 server.repos = []
 server.fixture_attached = False
