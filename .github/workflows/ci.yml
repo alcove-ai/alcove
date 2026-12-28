@@ -89,13 +89,6 @@ jobs:
       - name: Staging suite tests
         run: ./staging-tests/test.sh
 
-      # Temporary: race/count proof for the new proxy log tests.
-      # Remove before the final head.
-      - name: Proxy log race proof
-        run: go test ./internal/gate -run TestProxyLog -race -count=200
-        env:
-          GOPROXY: direct
-
       - name: Queue line check self-test
         run: ./scripts/test-line-open-check.sh
 
