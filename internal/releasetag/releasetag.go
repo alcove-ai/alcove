@@ -82,15 +82,18 @@ func NextVersion(lastTag string, minor bool) (string, error) {
 }
 
 // ReleaseRelevant reports whether a changed file can ship in a release.
-// Docs, workflows, markdown, the staging tests, this tool itself and the
-// dev scripts ship nothing: no file in scripts/ is copied into a shipped
-// image (the Containerfiles copy only compiled binaries out of the builder
-// stage), so a scripts/-only change cuts no release. scripts/ still lands
-// in the build context — the repo has no .dockerignore — which can
-// invalidate the builder cache but ships nothing.
+// Docs, workflows, markdown, this tool itself and the dev scripts ship
+// nothing: no file in scripts/ is copied into a shipped image (the
+// Containerfiles copy only compiled binaries out of the builder stage),
+// so a scripts/-only change cuts no release. scripts/ still lands in the
+// build context — the repo has no .dockerignore — which can invalidate
+// the builder cache but ships nothing. staging-tests/ is the opposite:
+// the promoter runs that suite against the real staging on every release,
+// so a staging-tests change must cut a release or it never reaches the
+// install it tests.
 func ReleaseRelevant(file string) bool {
 	for _, prefix := range []string{
-		"docs/", ".github/", "staging-tests/", "scripts/",
+		"docs/", ".github/", "scripts/",
 		"cmd/release-tag/", "internal/releasetag/",
 	} {
 		if strings.HasPrefix(file, prefix) {
