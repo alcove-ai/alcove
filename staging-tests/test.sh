@@ -936,6 +936,33 @@ assert_in  "no env: report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "no env: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_FIXTURE_ENV=alcove-suite-exec-env-marker'"
 kill "$fake_pid" 2>/dev/null
 
+# A completed run that records a non-zero exit code fails the check the
+# same report-only way: the fake serves "completed" with exit code 9.
+run_case "line 3: exec run completed with exit code 9 fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_EXIT=9 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3e"
+assert_in  "exec exit code: reported" "REPORT: FAIL executable-run"
+assert_in  "exec exit code: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "exec exit code: wording" "exit code \"exit_code\":9, want 0"
+assert_in  "exec exit code: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
+# A detail that 404s after the run finished: the wait saw the terminal
+# state once, then the verify read is refused, and the check fails.
+run_case "line 3: detail gone after the run finished fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_EXEC_DETAIL=gone \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l3f"
+assert_in  "exec detail gone: reported" "REPORT: FAIL executable-run"
+assert_in  "exec detail gone: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_in  "exec detail gone: helper wording" "detail of"
+assert_in  "exec detail gone: helper wording 2" "returned 404: {\"error\":\"session not found\"}"
+assert_in  "exec detail gone: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
 # Off the list the same wrong state decides: exit 1, no report-only tag
 # on the exec FAIL lines, and the always-run cleanup still removed the
 # run (the suite never deleted it in the check).

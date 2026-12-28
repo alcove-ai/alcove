@@ -78,6 +78,11 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_EXEC_TRANSCRIPT "no-args" (the transcript carries the env line but
                         none of the arg lines) or "no-env" (args but no
                         env line) — to break what the exec check guards
+  FAKE_EXEC_EXIT       exit code the exec run records (default 0), so the
+                        check's exit-code assertion can be proven red
+  FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
+                        once its terminal state has been served once) —
+                        the run finished, then its detail is unreadable
   FAKE_TRANSCRIPT_AFTER "gone" (transcript endpoint 404s and the detail
                         carries no transcript) or "empty" (transcript
                         endpoint answers an empty list) — but only once a
@@ -156,7 +161,7 @@ def materialize_agent_run(sess):
         out["status"] = env("FAKE_TIMEOUT_RECORDS", "timeout") or "timeout"
     elif out["kind"] == "exec":
         out["status"] = env("FAKE_EXEC_RECORDS", "completed") or "completed"
-        out["exit_code"] = 0
+        out["exit_code"] = int(env("FAKE_EXEC_EXIT", "0") or 0)
     else:
         out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
@@ -475,7 +480,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
-            self._json(200, self.session_detail(sid))
+            detail = self.session_detail(sid)
+            if detail is None:
+                self._json(404, {"error": "session not found"})
+                return
+            self._json(200, detail)
             return
         if self.path.startswith("/api/v1/user/settings/agent-repos"):
             self._json(200, {"repos": self.server.repos})
@@ -515,6 +524,14 @@ class Handler(BaseHTTPRequestHandler):
         # test hid it), its polls counted so it turns terminal in its own
         # time.
         if sid in self.server.agent_runs:
+            sess = self.server.agent_runs[sid]
+            # FAKE_EXEC_DETAIL="gone": the exec run's terminal state is
+            # served once (agent_wait_terminal sees it finish), and every
+            # detail read after that 404s — a run that finished whose
+            # detail became unreadable.
+            if sess.get("kind") == "exec" and env("FAKE_EXEC_DETAIL") == "gone" \
+               and sess.get("polls", 0) > int(env("FAKE_AGENT_RUN_POLLS", "1")) + 1:
+                return None
             return self.agent_run(sid)
         # Fixture runs served with their transcript.
         if sid in self.server.fixture_sessions:
