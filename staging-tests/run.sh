@@ -121,7 +121,7 @@ fixture_agent="alcove-suite-schedule-fixture"    # the fixture agent's name (ses
 fixture_entry_name="alcove-suite-fixture"       # the agent-repos entry's name
 fixture_marker="ALCOVE-SUITE-SCHEDULE-FIXTURE"  # the fixture executable prints this
 
-# Line-9/-10 settings. The two fixture agents (timeout and fail) come from
+# Line-3/9/10 settings. The fixture agents (exec, timeout, fail) come from
 # the same fixture repository, so the checks are gated on the same settings
 # and SKIP when they are unset. The timeout fixture carries a 180 s timeout
 # (room for a slow pod start: both enforcement paths count from the
@@ -129,18 +129,26 @@ fixture_marker="ALCOVE-SUITE-SCHEDULE-FIXTURE"  # the fixture executable prints 
 # before the marker is printed) and sleeps 600 s, so the wait for its state
 # to settle must cover the pod's start-up plus the 180 s timeout plus one
 # pass of the dispatcher's 30 s reconcile loop; the fail fixture exits at
-# once.
+# once. The exec fixture downloads its executable from the fixture branch
+# (a raw file over https: no release machinery, no credential) and echoes
+# its configured args and env into the transcript; its timeout is 300 s
+# and it exits at once, so the same start-plus-timeout-plus-reconcile
+# wait covers it.
 timeout_agent="alcove-suite-timeout-fixture"    # dispatches a run that exceeds its timeout
 fail_agent="alcove-suite-fail-fixture"          # dispatches a run that exits 7
+exec_agent="alcove-suite-exec-fixture"          # downloads receiver.sh and echoes args+env
 timeout_marker="ALCOVE-SUITE-TIMEOUT-FIXTURE"   # the timeout fixture prints this first
 fail_marker="ALCOVE-SUITE-FAIL-FIXTURE"         # the fail fixture prints this before exiting
+exec_marker="ALCOVE-SUITE-EXEC-FIXTURE"         # the exec fixture prefixes its echo lines
+exec_env_marker="alcove-suite-exec-env-marker"  # the env value the fixture must see
 timeout_run_wait="${ALCOVE_SUITE_TIMEOUT_RUN_WAIT:-600}"
 fail_run_wait="${ALCOVE_SUITE_FAIL_RUN_WAIT:-120}"
+exec_run_wait="${ALCOVE_SUITE_EXEC_RUN_WAIT:-600}"
 # Checks that report but do not decide yet (see the header). A check
 # comes off this list in a one-line change once it has passed against
 # the real staging. ALCOVE_SUITE_REPORT_ONLY overrides the list (empty
 # empties it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-timeout-failure transcripts}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-timeout-failure transcripts executable-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -386,34 +394,36 @@ rfc3339_epoch() {
   date -u -d "$ts" +%s
 }
 
-# agent_run NAME -> echoes the session id of the dispatched run, or
+# agent_run TAG NAME -> echoes the session id of the dispatched run, or
 # returns 1 with a REPORT line (dispatch refused or no id in the reply).
+# The tag names the check the failure belongs to; the report() helper
+# adds the report-only tag when the check is on the list.
 agent_run() {
-  local name="$1" sid
+  local tag="$1" name="$2" sid
   request POST "/api/v1/agent-definitions/$name/run" "" || return 1
   if [ "$code" != "201" ]; then
-    report FAIL timeout-failure "dispatching $name returned $code: $body" >&2
+    report FAIL "$tag" "dispatching $name returned $code: $body" >&2
     return 1
   fi
   sid="$(printf '%s' "$body" | grep -o '"session_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
   if [ -z "$sid" ]; then
-    report FAIL timeout-failure "dispatch of $name carried no session_id: $body" >&2
+    report FAIL "$tag" "dispatch of $name carried no session_id: $body" >&2
     return 1
   fi
   echo "$sid"
 }
 
-# agent_wait_terminal ID TIMEOUT -> polls the run until it leaves
+# agent_wait_terminal TAG ID TIMEOUT -> polls the run until it leaves
 # "running" or the deadline passes. The run's own pod enforces the
 # timeout (skiff kills the executable at the task's timeout and reports
 # "timeout"), so the wait must cover the pod's start-up plus the fixture
 # timeout; the dispatcher's reconcile loop is only the backstop.
 agent_wait_terminal() {
-  local id="$1" tmo="$2" deadline st
+  local tag="$1" id="$2" tmo="$3" deadline st
   deadline=$(( SECONDS + tmo ))
   while :; do
     request GET "/api/v1/sessions/$id" || return 1
-    [ "$code" = "200" ] || { report FAIL timeout-failure "session $id detail returned $code: $body" >&2; return 1; }
+    [ "$code" = "200" ] || { report FAIL "$tag" "session $id detail returned $code: $body" >&2; return 1; }
     st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
     [ "$st" != "running" ] && return 0
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -423,7 +433,7 @@ agent_wait_terminal() {
   done
 }
 
-# verify_session_state ID WANT_STATUS MARKER_PREFIX [WANT_EXIT] -> the
+# verify_session_state TAG ID WANT_STATUS MARKER_PREFIX [WANT_EXIT] -> the
 # run's recorded state is the assertion: a run that exceeds its timeout is
 # "timeout", a run that exits non-zero is "error" with the exact exit
 # code. The timeout run's exit code is not judged: the pod is killed at
@@ -431,27 +441,27 @@ agent_wait_terminal() {
 # anyone promised. The transcript must carry the marker line with the
 # pod-hostname proof, whatever the state.
 verify_session_state() {
-  local id="$1" want="$2" marker="$3" want_exit="${4:-}" st stask shostline shost
+  local tag="$1" id="$2" want="$3" marker="$4" want_exit="${5:-}" st stask shostline shost
   request GET "/api/v1/sessions/$id" || return 1
-  [ "$code" = "200" ] || { report FAIL timeout-failure "session $id detail returned $code: $body" >&2; return 1; }
+  [ "$code" = "200" ] || { report FAIL "$tag" "session $id detail returned $code: $body" >&2; return 1; }
   st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
   if [ "$st" != "$want" ]; then
-    report FAIL timeout-failure "session $id recorded '$st', want '$want'" >&2
+    report FAIL "$tag" "session $id recorded '$st', want '$want'" >&2
     return 1
   fi
   if [ -n "$want_exit" ]; then
     printf '%s' "$body" | grep -q "\"exit_code\":$want_exit" \
-      || { report FAIL timeout-failure "session $id exit code $(printf '%s' "$body" | grep -o '"exit_code":[-0-9]*' | head -1), want $want_exit" >&2; return 1; }
+      || { report FAIL "$tag" "session $id exit code $(printf '%s' "$body" | grep -o '"exit_code":[-0-9]*' | head -1), want $want_exit" >&2; return 1; }
   fi
   stask="$(printf '%s' "$body" | grep -o '"task_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
   shostline="$(printf '%s' "$body" | grep -o "$marker host=[^\"\\\\]*" | head -1)"
   shost="${shostline##*host=}"
   if [ -z "$shost" ]; then
-    report FAIL timeout-failure "session $id transcript has no marker line ($marker host=...)" >&2
+    report FAIL "$tag" "session $id transcript has no marker line ($marker host=...)" >&2
     return 1
   fi
   if [ "${shost#alcove-task-$stask}" = "$shost" ]; then
-    report FAIL timeout-failure "session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
+    report FAIL "$tag" "session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
     return 1
   fi
   return 0
@@ -684,7 +694,7 @@ finish() {
       report FAIL cleanup "cleanup did not complete (see log above)"
       if [ "$mode" = decide ]; then rc=1; fi
     fi
-    # The line-9 fixture runs: cleaned by id, since their prompts carry
+    # The line-3/9 fixture runs: cleaned by id, since their prompts carry
     # no suite marker. A still-running one (a cut-off timeout run) is
     # cancelled first, exactly like cleanup_sessions does for the marked
     # ones.
@@ -704,7 +714,8 @@ finish() {
       # an unremoved run must not block a release through a check that
       # decides nothing yet. When both come off the list this failure
       # decides again with no further change.
-      if is_report_only timeout-failure || is_report_only transcripts; then
+      if is_report_only timeout-failure || is_report_only transcripts || \
+         is_report_only executable-run; then
         report FAIL cleanup "a fixture run was not removed (report only, like the check that owns the run: see log above)"
         report_only_fail 1
       else
@@ -1260,10 +1271,10 @@ else
   line9_ok=1
   timeout_session=""
   timeout_note=""
-  if timeout_session="$(agent_run "$timeout_agent")"; then
+  if timeout_session="$(agent_run timeout-failure "$timeout_agent")"; then
     owned_agent_ids="$owned_agent_ids $timeout_session"
-    if agent_wait_terminal "$timeout_session" "$timeout_run_wait" && \
-       verify_session_state "$timeout_session" timeout "$timeout_marker start"; then
+    if agent_wait_terminal timeout-failure "$timeout_session" "$timeout_run_wait" && \
+       verify_session_state timeout-failure "$timeout_session" timeout "$timeout_marker start"; then
       # The run's real duration and what the record shows of its
       # aftermath: started_at to finished_at, and whether the run's own
       # final report had landed by then. An exit code in the record
@@ -1293,10 +1304,10 @@ else
   fi
   fail_session=""
   if [ "$line9_ok" = 1 ]; then
-    if fail_session="$(agent_run "$fail_agent")"; then
+    if fail_session="$(agent_run timeout-failure "$fail_agent")"; then
       owned_agent_ids="$owned_agent_ids $fail_session"
-      if ! agent_wait_terminal "$fail_session" "$fail_run_wait" || \
-         ! verify_session_state "$fail_session" error "$fail_marker" 7; then
+      if ! agent_wait_terminal timeout-failure "$fail_session" "$fail_run_wait" || \
+         ! verify_session_state timeout-failure "$fail_session" error "$fail_marker" 7; then
         report FAIL timeout-failure "the fail run was not recorded as a failure with its exit code: see above"
         line9_ok=0
       fi
@@ -1405,6 +1416,76 @@ else
   fi
   if [ "$line10_ok" != 1 ]; then
     check_failed transcripts
+  fi
+fi
+
+# 11. A run from a downloaded executable, with args and env (goal line 3).
+# The exec fixture agent downloads receiver.sh from the fixture branch —
+# a raw file over https, no release machinery and no credential — and the
+# check asserts the executable saw the configured args and env by what it
+# echoed into the transcript: every arg on its own line between the
+# markers, and the env marker. The run's state must be "completed" with
+# exit code 0, and the marker line carries the pod-hostname proof like
+# every other run. Report only for now (see the list above): it starts on
+# the list and comes off once it has passed on the real staging.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP executable-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line3_ok=1
+  exec_session=""
+  if exec_session="$(agent_run executable-run "$exec_agent")"; then
+    owned_agent_ids="$owned_agent_ids $exec_session"
+    if agent_wait_terminal executable-run "$exec_session" "$exec_run_wait" && \
+       verify_session_state executable-run "$exec_session" completed "$exec_marker" 0; then
+      # Args and env: the executable echoes every configured arg between
+      # the markers and the configured env, and all of it lands in the
+      # run's transcript (the session detail carries it, as check 10
+      # proves for the other fixtures). A missing line means the args or
+      # env did not reach the executable.
+      if ! request GET "/api/v1/sessions/$exec_session"; then
+        report FAIL executable-run "detail of $exec_session unreachable: see above"
+        line3_ok=0
+      elif [ "$code" != "200" ]; then
+        report FAIL executable-run "detail of $exec_session returned $code: $body"
+        line3_ok=0
+      else
+        for want in \
+          "$exec_marker arg: --marker" \
+          "$exec_marker arg: $exec_marker" \
+          "$exec_marker arg: arg-one" \
+          "$exec_marker env: ALCOVE_SUITE_FIXTURE_ENV=$exec_env_marker"; do
+          if ! printf '%s' "$body" | grep -qF "$want"; then
+            report FAIL executable-run "transcript of $exec_session lacks '$want' (args or env did not reach the executable)"
+            line3_ok=0
+          fi
+        done
+      fi
+    else
+      report FAIL executable-run "the exec run did not record completed with its args and env: see above"
+      line3_ok=0
+    fi
+  else
+    report FAIL executable-run "could not dispatch the exec fixture: see above"
+    line3_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line3_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$exec_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL executable-run "delete of $exec_session returned $code: $body"
+      line3_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $exec_session/}"
+      owned_agent_ids="${owned_agent_ids/$exec_session/}"
+    fi
+  fi
+  if [ "$line3_ok" = 1 ]; then
+    report PASS executable-run "the exec fixture ran as a pod with its args and env in the transcript, then deleted"
+  else
+    check_failed executable-run
   fi
 fi
 
