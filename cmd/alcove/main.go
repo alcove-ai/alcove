@@ -90,7 +90,7 @@ func main() {
 	root.PersistentFlags().String("proxy-url", "", "HTTP/HTTPS proxy URL (overrides environment)")
 	root.PersistentFlags().String("no-proxy", "", "Comma-separated list of hosts to exclude from proxy (overrides NO_PROXY env var)")
 	root.PersistentFlags().String("profile", "", "Use a named profile from config (overrides active_profile)")
-	root.PersistentFlags().String("team", "", "Team name to use for this invocation (overrides active_team in profile)")
+	root.PersistentFlags().String("team", "", "Team name or team ID to use for this invocation (overrides active_team in profile)")
 
 	root.AddCommand(
 		newRunCmd(),
@@ -107,6 +107,7 @@ func main() {
 		newCredentialsCmd(),
 		newAgentsCmd(),
 		newWorkflowsCmd(),
+		newSchedulesCmd(),
 		newVersionCmd(),
 		newWhoamiCmd(),
 		newUsersCmd(),
@@ -542,6 +543,13 @@ func printTeamContext(cmd *cobra.Command) {
 // resolveTeamID resolves a team name to its ID by calling the teams API.
 // It uses apiRequestRaw to avoid infinite recursion (apiRequest calls resolveTeamID).
 func resolveTeamID(cmd *cobra.Command, teamName string) (string, error) {
+	// A team ID goes through as it is: the server accepts any team ID from
+	// an admin, even a team the caller is not a member of, while the name
+	// lookup below only sees the caller's own teams. The IDs come from the
+	// schedules the users overview returns.
+	if isTeamID(teamName) {
+		return teamName, nil
+	}
 	resp, err := apiRequestRaw(cmd, http.MethodGet, "/api/v1/teams", nil, "")
 	if err != nil {
 		return "", fmt.Errorf("fetching teams: %w", err)
@@ -564,6 +572,25 @@ func resolveTeamID(cmd *cobra.Command, teamName string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("team %q not found", teamName)
+}
+
+// isTeamID reports whether s looks like a team ID: a UUID in the canonical
+// 8-4-4-4-12 form. A team named like a UUID is vanishingly unlikely, and
+// passing an ID through verbatim is exactly the point.
+func isTeamID(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // apiRequestRaw performs an authenticated HTTP request with an explicit team ID header.
@@ -812,6 +839,8 @@ func newListCmd() *cobra.Command {
 
 type listResponse struct {
 	Sessions []sessionSummary `json:"sessions"`
+	Page     int             `json:"page"`
+	Pages    int             `json:"pages"`
 }
 
 type sessionSummary struct {
@@ -823,48 +852,89 @@ type sessionSummary struct {
 	StartedAt            string `json:"started_at"`
 	Duration             string `json:"duration,omitempty"`
 	ExitCode             *int   `json:"exit_code,omitempty"`
-	Agent                string `json:"agent,omitempty"`
+	TaskName             string `json:"task_name,omitempty"`
 	TranscriptEventCount int    `json:"transcript_event_count"`
+}
+
+// listQueryParams builds the `alcove list` query as url.Values, so every
+// value is percent-encoded: an agent name with spaces ("Pulp Task Monitor")
+// used to be joined into the path by hand and cut at the first space, which
+// the API answered with 400 Bad Request.
+func listQueryParams(cmd *cobra.Command) (url.Values, time.Time) {
+	params := url.Values{}
+	if s, _ := cmd.Flags().GetString("status"); s != "" {
+		params.Set("status", s)
+	}
+	if r, _ := cmd.Flags().GetString("repo"); r != "" {
+		params.Set("repo", r)
+	}
+	if a, _ := cmd.Flags().GetString("agent"); a != "" {
+		params.Set("agent", a)
+	}
+	var sinceCutoff time.Time
+	if d, _ := cmd.Flags().GetDuration("since"); d > 0 {
+		sinceCutoff = time.Now().Add(-d)
+		// RFC3339Nano keeps the sub-second part; time.Parse with the
+		// RFC3339 layout accepts fractional seconds, so receivers that
+		// parse it as plain RFC3339 still work.
+		params.Set("since", sinceCutoff.Format(time.RFC3339Nano))
+	}
+	return params, sinceCutoff
 }
 
 func runList(cmd *cobra.Command, _ []string) error {
 	// Print team context before the main operation
 	printTeamContext(cmd)
 
-	var params []string
-	if s, _ := cmd.Flags().GetString("status"); s != "" {
-		params = append(params, "status="+s)
-	}
-	if r, _ := cmd.Flags().GetString("repo"); r != "" {
-		params = append(params, "repo="+r)
-	}
-	if a, _ := cmd.Flags().GetString("agent"); a != "" {
-		params = append(params, "agent="+a)
-	}
-	if d, _ := cmd.Flags().GetDuration("since"); d > 0 {
-		since := time.Now().Add(-d).Format(time.RFC3339)
-		params = append(params, "since="+since)
+	params, sinceCutoff := listQueryParams(cmd)
+
+	fetchPage := func(page int) (listResponse, error) {
+		if page > 1 {
+			params.Set("page", strconv.Itoa(page))
+		}
+		path := "/api/v1/sessions"
+		if len(params) > 0 {
+			path += "?" + params.Encode()
+		}
+		resp, err := apiRequest(cmd, http.MethodGet, path, nil)
+		if err != nil {
+			return listResponse{}, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			return listResponse{}, formatAPIError("listing sessions", resp.StatusCode, body)
+		}
+		var result listResponse
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+			return listResponse{}, fmt.Errorf("decoding response: %w", err)
+		}
+		return result, nil
 	}
 
-	path := "/api/v1/sessions"
-	if len(params) > 0 {
-		path += "?" + strings.Join(params, "&")
-	}
-
-	resp, err := apiRequest(cmd, http.MethodGet, path, nil)
+	result, err := fetchPage(1)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return formatAPIError("listing sessions", resp.StatusCode, body)
-	}
-
-	var result listResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("decoding response: %w", err)
+	// With --since, follow the pages: the API caps each page (50 by
+	// default) and the window can hold many more than one page. Sessions
+	// come back newest first, so paging stops at the first page whose
+	// oldest session is older than the cutoff.
+	if !sinceCutoff.IsZero() && result.Pages > 1 {
+		for page := 2; page <= result.Pages; page++ {
+			pageResult, err := fetchPage(page)
+			if err != nil {
+				return err
+			}
+			if len(pageResult.Sessions) == 0 {
+				break
+			}
+			result.Sessions = append(result.Sessions, pageResult.Sessions...)
+			if oldest, err := time.Parse(time.RFC3339, pageResult.Sessions[len(pageResult.Sessions)-1].StartedAt); err == nil && oldest.Before(sinceCutoff) {
+				break
+			}
+		}
 	}
 
 	if isJSONOutput(cmd) {
@@ -886,7 +956,7 @@ func runList(cmd *cobra.Command, _ []string) error {
 			prompt = prompt[:47] + "..."
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
-			s.ID, s.Status, s.Repo, s.Provider, s.Agent, s.TranscriptEventCount, s.Duration, prompt)
+			s.ID, s.Status, s.Repo, s.Provider, s.TaskName, s.TranscriptEventCount, s.Duration, prompt)
 	}
 	return w.Flush()
 }

@@ -1770,8 +1770,10 @@ func (we *WorkflowEngine) ListWorkflowRuns(ctx context.Context, filter *Workflow
 	}
 
 	// Get paginated results
+	// workflow_id is nullable (runs can outlive their workflow), so coalesce
+	// into the empty string instead of failing the whole team's list.
 	dataQuery := `
-		SELECT wr.id, wr.workflow_id, wr.status, wr.trigger_type, wr.trigger_ref,
+		SELECT wr.id, COALESCE(wr.workflow_id, ''), wr.status, wr.trigger_type, wr.trigger_ref,
 		       wr.current_step, wr.step_outputs, wr.started_at, wr.finished_at,
 		       wr.team_id, wr.created_at
 	` + baseQuery + fmt.Sprintf(" ORDER BY wr.created_at DESC LIMIT $%d OFFSET $%d", argN, argN+1)

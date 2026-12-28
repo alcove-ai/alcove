@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -664,21 +667,72 @@ func TestRunListBuildsAgentFilter(t *testing.T) {
 	}
 }
 
-func TestSessionSummaryHasAgentField(t *testing.T) {
-	// Test that sessionSummary struct includes Agent field
-	session := sessionSummary{
-		ID:        "test-id",
-		Prompt:    "test prompt",
-		Repo:      "test-repo",
-		Provider:  "test-provider",
-		Status:    "completed",
-		StartedAt: "2026-04-22T19:15:00Z",
-		Duration:  "5m30s",
-		Agent:     "test-agent",
+func TestListQueryParamsEncodesSpacedAgentName(t *testing.T) {
+	// An agent name with spaces ("Pulp Task Monitor") is one query value,
+	// percent-encoded as a whole. The query used to be joined into the
+	// path by hand, so the name was cut at the first space and the API
+	// answered 400 Bad Request.
+	cmd := newListCmd()
+	err := cmd.ParseFlags([]string{
+		"--agent", "Pulp Task Monitor", "--status", "completed"})
+	if err != nil {
+		t.Fatalf("Failed to parse flags: %v", err)
 	}
+	params, sinceCutoff := listQueryParams(cmd)
 
-	if session.Agent != "test-agent" {
-		t.Errorf("sessionSummary.Agent = %q, expected %q", session.Agent, "test-agent")
+	encoded := params.Encode()
+	parsed, err := url.ParseQuery(encoded)
+	if err != nil {
+		t.Fatalf("encoded query %q does not parse: %v", encoded, err)
+	}
+	if got := parsed.Get("agent"); got != "Pulp Task Monitor" {
+		t.Errorf("agent = %q after a round trip, expected the full name", got)
+	}
+	if strings.Contains(encoded, " ") {
+		t.Errorf("encoded query %q contains a raw space", encoded)
+	}
+	if got := parsed.Get("status"); got != "completed" {
+		t.Errorf("status = %q after a round trip, expected completed", got)
+	}
+	if !sinceCutoff.IsZero() {
+		t.Errorf("since cutoff = %v, expected unset without --since", sinceCutoff)
+	}
+}
+
+func TestListQueryParamsEncodesSince(t *testing.T) {
+	cmd := newListCmd()
+	err := cmd.ParseFlags([]string{"--since", "26h"})
+	if err != nil {
+		t.Fatalf("Failed to parse flags: %v", err)
+	}
+	params, sinceCutoff := listQueryParams(cmd)
+	if sinceCutoff.IsZero() {
+		t.Fatal("since cutoff should be set with --since")
+	}
+	parsed, err := url.ParseQuery(params.Encode())
+	if err != nil {
+		t.Fatalf("encoded query does not parse: %v", err)
+	}
+	got, err := time.Parse(time.RFC3339, parsed.Get("since"))
+	if err != nil {
+		t.Fatalf("since = %q is not RFC3339 after a round trip: %v", parsed.Get("since"), err)
+	}
+	if !got.Equal(sinceCutoff) {
+		t.Errorf("since = %v after a round trip, expected %v", got, sinceCutoff)
+	}
+}
+
+func TestSessionSummaryHasTaskNameField(t *testing.T) {
+	// Test that sessionSummary decodes the task_name the Bridge sends for
+	// a scheduled run (the API has no "agent" field).
+	raw := `{"id":"test-id","prompt":"test prompt","status":"completed",
+	         "started_at":"2026-04-22T19:15:00Z","task_name":"test-agent"}`
+	var session sessionSummary
+	if err := json.Unmarshal([]byte(raw), &session); err != nil {
+		t.Fatalf("decoding sessionSummary: %v", err)
+	}
+	if session.TaskName != "test-agent" {
+		t.Errorf("sessionSummary.TaskName = %q, expected %q", session.TaskName, "test-agent")
 	}
 }
 
@@ -1199,5 +1253,25 @@ func TestDialMovesToTheNextAddressWhenOneBlackholes(t *testing.T) {
 func TestDialAddressTimeoutIsBounded(t *testing.T) {
 	if dialAddressTimeout <= 0 || dialAddressTimeout >= 30*time.Second {
 		t.Fatalf("dialAddressTimeout = %v; it must be positive and below the 30 s client timeout", dialAddressTimeout)
+	}
+}
+
+func TestIsTeamID(t *testing.T) {
+	for _, s := range []string{
+		"01234567-89ab-cdef-0123-456789abcdef",
+		"01234567-89AB-CDEF-0123-456789ABCDEF",
+	} {
+		if !isTeamID(s) {
+			t.Errorf("isTeamID(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{
+		"", "Alcove Development", "01234567-89ab-cdef-0123-456789abcde",
+		"01234567-89ab-cdef-0123-456789abcdefg", "0123456789ab-cdef-0123-456789abcdef",
+		"0123456_89ab-cdef-0123-456789abcdef", "g1234567-89ab-cdef-0123-456789abcdef",
+	} {
+		if isTeamID(s) {
+			t.Errorf("isTeamID(%q) = true, want false", s)
+		}
 	}
 }
