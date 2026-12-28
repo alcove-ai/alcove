@@ -16,10 +16,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -200,6 +202,20 @@ func (s *OpenShiftOAuthStore) SetAdmin(ctx context.Context, username string, isA
 }
 
 // IsAdmin returns whether the given user has admin privileges.
+// UserExists reports whether a user account with the given username exists.
+func (s *OpenShiftOAuthStore) UserExists(ctx context.Context, username string) (bool, error) {
+	var one int
+	err := s.db.QueryRow(ctx,
+		"SELECT 1 FROM auth_users WHERE username = $1", username).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking user exists: %w", err)
+	}
+	return true, nil
+}
+
 func (s *OpenShiftOAuthStore) IsAdmin(ctx context.Context, username string) (bool, error) {
 	var isAdmin bool
 	err := s.db.QueryRow(ctx,

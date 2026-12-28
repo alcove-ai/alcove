@@ -342,6 +342,11 @@ jobs:
         run: |
           ADMIN_PASSWORD=admin ./scripts/test-session-timeout.sh
 
+      # Sequential like Batch 1b: this suite mutates system state (creates,
+      # promotes and deletes users), so it must not run inside a parallel batch.
+      - name: 'Users CLI end-to-end test (sequential, mutates users)'
+        run: ADMIN_PASSWORD=admin ./scripts/test-users-cli.sh
+
       - name: Show logs on failure
         if: failure()
         run: |
@@ -633,6 +638,11 @@ jobs:
       - name: 'Batch 5: Error handling tests'
         run: |
           ADMIN_PASSWORD=admin ./scripts/test-session-timeout.sh
+
+      # Sequential like Batch 1b: this suite mutates system state (creates,
+      # promotes and deletes users), so it must not run inside a parallel batch.
+      - name: 'Users CLI end-to-end test (sequential, mutates users)'
+        run: ADMIN_PASSWORD=admin ./scripts/test-users-cli.sh
 
       - name: 'MCP readiness gating validation (k8s, blockers 1 of PR 797)'
         run: |
