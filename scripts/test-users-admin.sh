@@ -89,12 +89,15 @@ if [ -z "$SESSION_ID" ]; then
 fi
 echo "  Session: $SESSION_ID"
 
-# A workflow run held at "running" the same way. Its workflow definition
-# does not exist, which the read path must tolerate: the definition went
-# with the deleted team.
+# A workflow run held at "running" the same way. Its definition belongs to
+# the personal team, so the delete removes it and the run detaches
+# (workflow_id goes NULL) but stays readable.
+WF_ID="wf-delete-test-$$"
+psqlq "INSERT INTO workflows (id, name, definition, owner, team_id)
+  VALUES ('$WF_ID', 'delete-test', '{}', '$DELUSER', '$PERSONAL_TEAM')" > /dev/null
 RUN_ID="run-$$-$(date +%s)"
 psqlq "INSERT INTO workflow_runs (id, workflow_id, status, trigger_type, trigger_ref, step_outputs, team_id, started_at, created_at)
-  VALUES ('$RUN_ID', 'wf-delete-test', 'running', 'manual', 'users-admin-suite', '{}', '$PERSONAL_TEAM', NOW(), NOW())" > /dev/null
+  VALUES ('$RUN_ID', '$WF_ID', 'running', 'manual', 'users-admin-suite', '{}', '$PERSONAL_TEAM', NOW(), NOW())" > /dev/null
 echo "  Workflow run: $RUN_ID"
 
 # --- Test: delete refused while the session is running ---
@@ -182,6 +185,13 @@ if [ "$HTTP_CODE" = "200" ]; then
   pass "Admin can open the deleted user's workflow run"
 else
   fail "Admin gets $HTTP_CODE on the deleted user's workflow run (expected 200)"
+fi
+
+DETACHED=$(psqlq "SELECT COUNT(*) FROM workflow_runs WHERE id = '$RUN_ID' AND team_id IS NULL AND workflow_id IS NULL")
+if [ "$DETACHED" = "1" ]; then
+  pass "The workflow run stayed and detached from the deleted team and workflow"
+else
+  fail "The workflow run is gone or still attached (team_id/workflow_id not NULL)"
 fi
 
 # --- Test: the user is really gone ---

@@ -66,6 +66,7 @@ type userOwnedOverview struct {
 		Name         string `json:"name"`
 		Cron         string `json:"cron"`
 		Team         string `json:"team"`
+		TeamID       string `json:"team_id"`
 		TeamPersonal bool   `json:"team_personal"`
 		Enabled      *bool  `json:"enabled"`
 	} `json:"schedules"`
@@ -89,6 +90,7 @@ func newUsersCmd() *cobra.Command {
 	cmd.AddCommand(
 		newUsersListCmd(),
 		newUsersCreateCmd(),
+		newUsersInspectCmd(),
 		newUsersDeleteCmd(),
 		newUsersResetPasswordCmd(),
 		newUsersSetAdminCmd(),
@@ -142,6 +144,29 @@ func runUsersList(cmd *cobra.Command, _ []string) error {
 		fmt.Fprintf(w, "  %s\t%s\t%d\t%s\n", u.Username, admin, u.SessionCount, u.CreatedAt)
 	}
 	return w.Flush()
+}
+
+// ---------- users inspect ----------
+
+func newUsersInspectCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "inspect <username>",
+		Short: "Show what a user owns: sessions, schedules, tokens",
+		Args:  cobra.ExactArgs(1),
+		RunE:  runUsersInspect,
+	}
+}
+
+func runUsersInspect(cmd *cobra.Command, args []string) error {
+	overview, err := fetchOverview(cmd, args[0])
+	if err != nil {
+		return err
+	}
+	if isJSONOutput(cmd) {
+		return outputJSON(overview)
+	}
+	printOverview(os.Stdout, overview)
+	return nil
 }
 
 // ---------- users create ----------
@@ -641,7 +666,7 @@ func printOverview(w io.Writer, o *userOwnedOverview) {
 		if s.Enabled != nil {
 			enabled = map[bool]string{true: "enabled", false: "disabled"}[*s.Enabled]
 		}
-		fmt.Fprintf(w, "    %s (%s, cron %s, %s)\n", s.Name, s.Team, s.Cron, enabled)
+		fmt.Fprintf(w, "    %s (%s [%s], cron %s, %s)\n", s.Name, s.Team, s.TeamID, s.Cron, enabled)
 		i++
 	}
 	fmt.Fprintf(w, "  schedules of shared teams (kept; only the membership goes): %d\n", sharedSchedules)
@@ -658,7 +683,7 @@ func printOverview(w io.Writer, o *userOwnedOverview) {
 		if s.Enabled != nil {
 			enabled = map[bool]string{true: "enabled", false: "disabled"}[*s.Enabled]
 		}
-		fmt.Fprintf(w, "    %s (%s, cron %s, %s)\n", s.Name, s.Team, s.Cron, enabled)
+		fmt.Fprintf(w, "    %s (%s [%s], cron %s, %s)\n", s.Name, s.Team, s.TeamID, s.Cron, enabled)
 		i++
 	}
 	fmt.Fprintf(w, "  API tokens: %d\n", len(o.Tokens))
