@@ -943,6 +943,48 @@ func TestValidateMCPServerURL(t *testing.T) {
 	}
 }
 
+// TestSanitizeDownloadURL proves the transcript-safe form of a download
+// address keeps scheme, host and path and loses everything that can carry
+// a login or a signed query.
+func TestSanitizeDownloadURL(t *testing.T) {
+	raw := "https://suite-user:hunter2@example.com/fixture/receiver.sh?sig=abc123DEF&x=1"
+	got := sanitizeDownloadURL(raw)
+	if got != "https://example.com/fixture/receiver.sh" {
+		t.Errorf("sanitizeDownloadURL = %q, want scheme, host and path only", got)
+	}
+	for _, leak := range []string{"suite-user", "hunter2", "sig=abc123DEF", "abc123DEF"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("sanitized URL leaks %q: %s", leak, got)
+		}
+	}
+	if got := sanitizeDownloadURL("://not a url"); got != "unparseable-download-address" {
+		t.Errorf("unparseable URL: %q", got)
+	}
+}
+
+// TestSanitizeDownloadURLsIn proves curl's error text cannot echo the
+// credential or signature either: the raw address is replaced and any
+// other URL with userinfo is scrubbed.
+func TestSanitizeDownloadURLsIn(t *testing.T) {
+	raw := "https://suite-user:hunter2@example.com/fixture/receiver.sh?sig=abc123DEF"
+	msg := "error downloading executable: exit status 22: curl: (22) The requested URL returned error: 404 for " + raw
+	got := sanitizeDownloadURLsIn(msg, raw)
+	want := "https://example.com/fixture/receiver.sh"
+	if !strings.Contains(got, want) {
+		t.Errorf("sanitized message lost the address: %s", got)
+	}
+	for _, leak := range []string{"suite-user", "hunter2", "sig=abc123DEF"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("sanitized message leaks %q: %s", leak, got)
+		}
+	}
+	// A credential in some other URL curl echoes is scrubbed too.
+	got = sanitizeDownloadURLsIn("proxy refused https://other:pw@host/x", "")
+	if strings.Contains(got, "other:pw@") {
+		t.Errorf("userinfo survived in another URL: %s", got)
+	}
+}
+
 // TestEmitExecDiag proves a diagnostic line reaches the session transcript:
 // the pre-output failure paths (download, chmod, start) have no other place
 // their error lands that the Bridge can serve.

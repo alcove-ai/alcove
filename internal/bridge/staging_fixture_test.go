@@ -81,6 +81,13 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if a.Executable.Env["ALCOVE_SUITE_FIXTURE_ENV"] == "" {
 				t.Errorf("exec fixture must set a marker env var")
 			}
+			// The executable downloads itself, so it must go direct:
+			// through the Gate the download hits the allowlist, and the
+			// enforce mode (the default) answers the CONNECT with 403
+			// before the executable ever starts.
+			if !a.DirectOutbound {
+				t.Errorf("exec fixture must set direct_outbound: its download cannot pass the Gate's allowlist")
+			}
 			if a.Schedule != nil {
 				t.Errorf("exec fixture must not carry a schedule: it is dispatched by the suite only")
 			}

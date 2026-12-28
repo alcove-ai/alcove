@@ -22,4 +22,12 @@ executable:
     - arg-one
   env:
     ALCOVE_SUITE_FIXTURE_ENV: alcove-suite-exec-env-marker
+# The executable downloads itself with plain curl. Without this the
+# download goes through the Gate proxy, whose allowlist does not carry
+# the raw file host and whose enforce mode (the default: this
+# definition sets no enforcement_mode) answers CONNECT with 403 — the
+# run dies in about a second, before the executable starts. The
+# outbound fixture covers the Gate-routed path; this one goes direct
+# like other executable agents that fetch things themselves.
+direct_outbound: true
 timeout: 300
