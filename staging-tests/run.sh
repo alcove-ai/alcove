@@ -108,6 +108,19 @@ fixture_agent="alcove-suite-schedule-fixture"    # the fixture agent's name (ses
 fixture_entry_name="alcove-suite-fixture"       # the agent-repos entry's name
 fixture_marker="ALCOVE-SUITE-SCHEDULE-FIXTURE"  # the fixture executable prints this
 
+# Line-9/-10 settings. The two fixture agents (timeout and fail) come from
+# the same fixture repository, so the checks are gated on the same settings
+# and SKIP when they are unset. The timeout fixture carries its own 60 s
+# timeout and sleeps 300 s, so the wait for its state to settle must cover
+# the pod's start-up plus the fixture timeout; the fail fixture exits at
+# once.
+timeout_agent="alcove-suite-timeout-fixture"    # dispatches a run that exceeds its timeout
+fail_agent="alcove-suite-fail-fixture"          # dispatches a run that exits 7
+timeout_marker="ALCOVE-SUITE-TIMEOUT-FIXTURE"   # the timeout fixture prints this first
+fail_marker="ALCOVE-SUITE-FAIL-FIXTURE"         # the fail fixture prints this before exiting
+timeout_run_wait="${ALCOVE_SUITE_TIMEOUT_RUN_WAIT:-420}"
+fail_run_wait="${ALCOVE_SUITE_FAIL_RUN_WAIT:-120}"
+
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
 # escaped forms can both end up in anything we capture, and a server that
@@ -210,6 +223,12 @@ echo "PASS: healthy on $ALCOVE_EXPECTED_VERSION"
 token=""
 current_session=""
 task_id=""
+# The line-9 fixture runs, kept by id: their prompts carry no suite
+# marker (the dispatcher records the definition's prompt), so
+# cleanup_sessions cannot match them and finish() deletes them itself.
+owned_agent_ids=""
+timeout_session=""
+fail_session=""
 
 # request METHOD PATH [DATA [TIMEOUT]] -> sets code, body. Authenticated
 # once logged in. The body and the auth header travel through files, not
@@ -285,6 +304,100 @@ cleanup_sessions() {
     [ "$code" = "200" ] || failed=1
   done
   return "$failed"
+}
+
+# --- fixture-run helpers (lines 9 and 10) -----------------------------------
+#
+# The timeout and fail fixtures are dispatched by name through the
+# agent-definitions run endpoint (the same one the CLI uses). The
+# dispatcher records the definition's prompt for these runs, which carries
+# no suite marker, so cleanup_sessions (prompt-matched) never touches
+# them: the checks own their sessions by id, keep them in
+# owned_agent_ids, delete them at the end of check 10, and finish()
+# deletes whatever a failed run left behind.
+
+# agent_run NAME -> echoes the session id of the dispatched run, or
+# returns 1 with a REPORT line (dispatch refused or no id in the reply).
+agent_run() {
+  local name="$1" sid
+  request POST "/api/v1/agent-definitions/$name/run" "" || return 1
+  if [ "$code" != "201" ]; then
+    echo "REPORT: FAIL timeout-failure: dispatching $name returned $code: $body" >&2
+    return 1
+  fi
+  sid="$(printf '%s' "$body" | grep -o '"session_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
+  if [ -z "$sid" ]; then
+    echo "REPORT: FAIL timeout-failure: dispatch of $name carried no session_id: $body" >&2
+    return 1
+  fi
+  echo "$sid"
+}
+
+# agent_wait_terminal ID TIMEOUT -> polls the run until it leaves
+# "running" or the deadline passes. The run's own pod enforces the
+# timeout (skiff kills the executable at the task's timeout and reports
+# "timeout"), so the wait must cover the pod's start-up plus the fixture
+# timeout; the dispatcher's reconcile loop is only the backstop.
+agent_wait_terminal() {
+  local id="$1" tmo="$2" deadline st
+  deadline=$(( SECONDS + tmo ))
+  while :; do
+    request GET "/api/v1/sessions/$id" || return 1
+    [ "$code" = "200" ] || { echo "REPORT: FAIL timeout-failure: session $id detail returned $code: $body" >&2; return 1; }
+    st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+    [ "$st" != "running" ] && return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
+}
+
+# verify_session_state ID WANT_STATUS MARKER_PREFIX [WANT_EXIT] -> the
+# run's recorded state is the assertion: a run that exceeds its timeout is
+# "timeout", a run that exits non-zero is "error" with the exact exit
+# code. The timeout run's exit code is not judged: the pod is killed at
+# the timeout, so the code it reports is a kill signal's, not a state
+# anyone promised. The transcript must carry the marker line with the
+# pod-hostname proof, whatever the state.
+verify_session_state() {
+  local id="$1" want="$2" marker="$3" want_exit="${4:-}" st stask shostline shost
+  request GET "/api/v1/sessions/$id" || return 1
+  [ "$code" = "200" ] || { echo "REPORT: FAIL timeout-failure: session $id detail returned $code: $body" >&2; return 1; }
+  st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+  if [ "$st" != "$want" ]; then
+    echo "REPORT: FAIL timeout-failure: session $id recorded '$st', want '$want'" >&2
+    return 1
+  fi
+  if [ -n "$want_exit" ]; then
+    printf '%s' "$body" | grep -q "\"exit_code\":$want_exit" \
+      || { echo "REPORT: FAIL timeout-failure: session $id exit code $(printf '%s' "$body" | grep -o '"exit_code":[-0-9]*' | head -1), want $want_exit" >&2; return 1; }
+  fi
+  stask="$(printf '%s' "$body" | grep -o '"task_id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
+  shostline="$(printf '%s' "$body" | grep -o "$marker host=[^\"\\\\]*" | head -1)"
+  shost="${shostline##*host=}"
+  if [ -z "$shost" ]; then
+    echo "REPORT: FAIL timeout-failure: session $id transcript has no marker line ($marker host=...)" >&2
+    return 1
+  fi
+  if [ "${shost#alcove-task-$stask}" = "$shost" ]; then
+    echo "REPORT: FAIL timeout-failure: session $id ran on '$shost', want pod prefix alcove-task-$stask" >&2
+    return 1
+  fi
+  return 0
+}
+
+# transcript_readable ID MARKER -> the static transcript endpoint answers
+# 200 with the marker line in it. Read after a fresh sign-in (check 10
+# discards the dispatching login first), so a transcript only the
+# dispatching login could read fails here.
+transcript_readable() {
+  local id="$1" marker="$2"
+  request GET "/api/v1/sessions/$id/transcript" || return 1
+  [ "$code" = "200" ] || { echo "REPORT: FAIL transcripts: transcript endpoint for $id returned $code: $body" >&2; return 1; }
+  printf '%s' "$body" | grep -q "$marker" \
+    || { echo "REPORT: FAIL transcripts: transcript of $id carries no marker line ($marker)" >&2; return 1; }
+  return 0
 }
 
 # --- schedule-check helpers -------------------------------------------------
@@ -499,6 +612,24 @@ finish() {
       report PASS cleanup "the suite's own sessions removed"
     else
       report FAIL cleanup "cleanup did not complete (see log above)"
+      if [ "$mode" = decide ]; then rc=1; fi
+    fi
+    # The line-9 fixture runs: cleaned by id, since their prompts carry
+    # no suite marker. A still-running one (a cut-off timeout run) is
+    # cancelled first, exactly like cleanup_sessions does for the marked
+    # ones.
+    local id st cleanup_extra_failed=0
+    for id in $owned_agent_ids; do
+      request GET "/api/v1/sessions/$id" || { cleanup_extra_failed=1; continue; }
+      st="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+      if [ "$st" = "running" ]; then
+        request DELETE "/api/v1/sessions/$id" || true
+      fi
+      request DELETE "/api/v1/sessions/$id?action=delete" || true
+      [ "$code" = "200" ] || cleanup_extra_failed=1
+    done
+    if [ "$cleanup_extra_failed" = "1" ]; then
+      report FAIL cleanup "a fixture run was not removed (see log above)"
       if [ "$mode" = decide ]; then rc=1; fi
     fi
     # The Bridge has no token-revocation endpoint; the token expires on its
@@ -1025,6 +1156,131 @@ else
       fi
     fi
   fi
+fi
+
+# 9. A timeout and a failing run are recorded as such. Two fixture runs:
+# the timeout fixture sleeps 300 s against its 60 s timeout, the fail
+# fixture prints its marker and exits 7. The session record must say
+# "timeout" for the one and "error" with exit code 7 for the other, and
+# both transcripts must carry the marker with the pod-hostname proof.
+# The timeout run's exit code is not judged: the pod is killed at the
+# timeout, so the code it reports is a kill signal's; its proof is the
+# state plus the partial transcript its run left behind.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP timeout-failure "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+else
+  timeout_session=""
+  if ! timeout_session="$(agent_run "$timeout_agent")"; then
+    report FAIL timeout-failure "could not dispatch the timeout fixture"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  owned_agent_ids="$owned_agent_ids $timeout_session"
+  if ! agent_wait_terminal "$timeout_session" "$timeout_run_wait"; then
+    report FAIL timeout-failure "the timeout run never left running within ${timeout_run_wait}s"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  if ! verify_session_state "$timeout_session" timeout "$timeout_marker start"; then
+    report FAIL timeout-failure "the timeout run was not recorded as a timeout: see above"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  fail_session=""
+  if ! fail_session="$(agent_run "$fail_agent")"; then
+    report FAIL timeout-failure "could not dispatch the fail fixture"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  owned_agent_ids="$owned_agent_ids $fail_session"
+  if ! agent_wait_terminal "$fail_session" "$fail_run_wait"; then
+    report FAIL timeout-failure "the fail run never left running within ${fail_run_wait}s"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  if ! verify_session_state "$fail_session" error "$fail_marker" 7; then
+    report FAIL timeout-failure "the fail run was not recorded as a failure with its exit code: see above"
+    note_work_result 1 timeout-failure
+    work_exit
+  fi
+  report PASS timeout-failure "timeout run $timeout_session recorded as timeout, fail run $fail_session recorded as error with exit code 7"
+fi
+
+# 10. Transcripts are saved and readable afterwards. After a real
+# sign-out (the token is discarded) and a fresh sign-in, both line-9
+# runs' transcripts must still be readable — the timeout run's partial
+# transcript included — through the static transcript endpoint and the
+# session detail. Transcripts must not depend on the login that
+# dispatched the run. The runs from the executable lines join the list
+# this check reads when those lines land.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP transcripts "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$timeout_session" ] || [ -z "$fail_session" ]; then
+  report SKIP transcripts "no line-9 runs to read this pass"
+  work_skips=$(( work_skips + 1 ))
+else
+  token=""
+  request POST /api/v1/auth/login \
+    "$(printf '{"username":"%s","password":"%s"}' "$(json_escape "$user")" "$(json_escape "$pass")")" \
+    "$login_timeout"
+  if [ "$code" != "200" ]; then
+    report FAIL transcripts "fresh sign-in after sign-out returned $code: $body"
+    note_work_result 1 transcripts
+    work_exit
+  fi
+  token="$(printf '%s' "$body" | grep -o '"token":"[^"]*"' | head -1 | cut -d'"' -f4)"
+  if [ -z "$token" ]; then
+    report FAIL transcripts "fresh sign-in response carried no token: $body"
+    note_work_result 1 transcripts
+    work_exit
+  fi
+  readable=1
+  if ! transcript_readable "$timeout_session" "$timeout_marker start"; then
+    readable=0
+  fi
+  if ! transcript_readable "$fail_session" "$fail_marker"; then
+    readable=0
+  fi
+  # The session detail carries the transcript too: the dashboard reads
+  # that route, so it is asserted beside the static endpoint.
+  for id in $timeout_session $fail_session; do
+    request GET "/api/v1/sessions/$id" || { report FAIL transcripts "detail for $id returned $code: $body"; note_work_result 1 transcripts; work_exit; }
+    if [ "$code" != "200" ]; then
+      report FAIL transcripts "detail for $id returned $code: $body"
+      note_work_result 1 transcripts
+      work_exit
+    fi
+    if ! printf '%s' "$body" | grep -q "$timeout_marker start" && \
+       ! printf '%s' "$body" | grep -q "$fail_marker"; then
+      report FAIL transcripts "detail of $id carries no marker line in its transcript"
+      note_work_result 1 transcripts
+      work_exit
+    fi
+  done
+  if [ "$readable" != "1" ]; then
+    report FAIL transcripts "a transcript was not readable after sign-out and re-sign-in: see above"
+    note_work_result 1 transcripts
+    work_exit
+  fi
+  # Both line-9 sessions are this suite's own; deleted here so the check
+  # proves the delete path on its pass route (finish() covers a failed
+  # run). The fixture schedule's runs stay: they must live across
+  # releases for check 8 to count.
+  for id in $timeout_session $fail_session; do
+    request DELETE "/api/v1/sessions/$id?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL transcripts "delete of $id returned $code: $body"
+      note_work_result 1 transcripts
+      work_exit
+    fi
+    owned_agent_ids="${owned_agent_ids// $id/}"
+    owned_agent_ids="${owned_agent_ids/$id/}"
+  done
+  report PASS transcripts "both line-9 transcripts read after sign-out and re-sign-in through both endpoints, then deleted"
 fi
 
 [ "$work_failures" = 0 ] || [ "$mode" = report ] || exit 1
