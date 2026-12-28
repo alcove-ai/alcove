@@ -874,7 +874,10 @@ func listQueryParams(cmd *cobra.Command) (url.Values, time.Time) {
 	var sinceCutoff time.Time
 	if d, _ := cmd.Flags().GetDuration("since"); d > 0 {
 		sinceCutoff = time.Now().Add(-d)
-		params.Set("since", sinceCutoff.Format(time.RFC3339))
+		// RFC3339Nano keeps the sub-second part; time.Parse with the
+		// RFC3339 layout accepts fractional seconds, so receivers that
+		// parse it as plain RFC3339 still work.
+		params.Set("since", sinceCutoff.Format(time.RFC3339Nano))
 	}
 	return params, sinceCutoff
 }
