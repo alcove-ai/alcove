@@ -1478,17 +1478,38 @@ func newLLMTestProxy(t *testing.T, upstream *httptest.Server) (*Proxy, *httptest
 	return p, ts
 }
 
+// waitForLogEntry polls the proxy log until match returns true for an entry,
+// with a short deadline. The gate writes some entries (the LLM ones) after
+// the reverse proxy has finished the response, so the client can hold a
+// complete answer before the entry exists and a single read is too early.
+// FlushLogs empties the list on every call, so entries from each call are
+// kept and matched against too.
+func waitForLogEntry(t *testing.T, p *Proxy, match func(internal.ProxyLogEntry) bool) internal.ProxyLogEntry {
+	t.Helper()
+	var seen []internal.ProxyLogEntry
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		seen = append(seen, p.FlushLogs()...)
+		for _, e := range seen {
+			if match(e) {
+				return e
+			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected a matching proxy log entry; got: %+v", seen)
+	return internal.ProxyLogEntry{}
+}
+
 // findLLMEntry returns the proxy log entry for service "llm".
 func findLLMEntry(t *testing.T, p *Proxy) internal.ProxyLogEntry {
 	t.Helper()
-	entries := p.FlushLogs()
-	for _, e := range entries {
-		if e.Service == "llm" {
-			return e
-		}
-	}
-	t.Fatalf("expected an llm proxy log entry; got: %+v", entries)
-	return internal.ProxyLogEntry{}
+	return waitForLogEntry(t, p, func(e internal.ProxyLogEntry) bool {
+		return e.Service == "llm"
+	})
 }
 
 // TestProxyLog_LLMUpstreamSuccess tests that a proxied LLM request whose
@@ -1632,20 +1653,13 @@ func TestProxyLog_DeniedRequestHasNoUpstreamStatus(t *testing.T) {
 		t.Fatalf("expected 403 for unknown host CONNECT, got %d", resp.StatusCode)
 	}
 
-	entries := p.FlushLogs()
-	found := false
-	for _, e := range entries {
-		if e.Decision == "deny" {
-			found = true
-			if e.StatusCode != http.StatusForbidden {
-				t.Errorf("expected deny entry status 403, got %d", e.StatusCode)
-			}
-			if e.UpstreamStatusCode != 0 {
-				t.Errorf("expected no upstream status on a deny entry, got %d", e.UpstreamStatusCode)
-			}
-		}
+	entry := waitForLogEntry(t, p, func(e internal.ProxyLogEntry) bool {
+		return e.Decision == "deny"
+	})
+	if entry.StatusCode != http.StatusForbidden {
+		t.Errorf("expected deny entry status 403, got %d", entry.StatusCode)
 	}
-	if !found {
-		t.Errorf("expected a deny entry; got: %+v", entries)
+	if entry.UpstreamStatusCode != 0 {
+		t.Errorf("expected no upstream status on a deny entry, got %d", entry.UpstreamStatusCode)
 	}
 }
