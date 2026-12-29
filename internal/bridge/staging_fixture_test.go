@@ -1,11 +1,14 @@
 package bridge
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The staging-suite fixtures (staging-tests/fixtures/.alcove/) are the test
@@ -142,7 +145,7 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if !strings.Contains(joined, "PRIVATE-TOKEN: $token") {
 				t.Errorf("gitlab fixture must read the token from its credential env, not inline")
 			}
-			if a.Credentials["ALCOVE_SUITE_GITLAB_CRED"] != "alcove-suite-gitlab-test" {
+			if a.Credentials["ALCOVE_SUITE_GITLAB_CREDENTIAL"] != "alcove-suite-gitlab-test" {
 				t.Errorf("gitlab fixture must map one credential name to the env var, got %v", a.Credentials)
 			}
 			if a.Schedule != nil {
@@ -150,6 +153,18 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 			if !strings.Contains(joined, "alcove-outputs.json") {
 				t.Errorf("gitlab fixture must write the branch and project to the step outputs file")
+			}
+			// The commit goes through the GitLab commits API the way the
+			// real one demands it: a JSON body (the actions as a JSON
+			// array) and the project path URL-encoded (%2F) in the URL.
+			if !strings.Contains(joined, `Content-Type: application/json`) {
+				t.Errorf("gitlab fixture must post the commit as a JSON body")
+			}
+			if !strings.Contains(joined, "enc_project=${project//\\//%2F}") {
+				t.Errorf("gitlab fixture must URL-encode the project path (%%2F) in the API URL")
+			}
+			if strings.Contains(joined, "data-urlencode") {
+				t.Errorf("gitlab fixture must not post form-encoded data")
 			}
 		},
 		"staging-suite-model.yml": func(a *AgentDefinition) {
@@ -163,6 +178,9 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 			if !strings.Contains(a.Prompt, "ALCOVE-SUITE-MODEL-FIXTURE") {
 				t.Errorf("model fixture prompt must carry the suite marker")
+			}
+			if a.EnforcementMode != "monitor" {
+				t.Errorf("model fixture must pin enforcement_mode: monitor (the check asserts the call was routed and logged, not that anything blocked it), got %q", a.EnforcementMode)
 			}
 			if a.Schedule != nil {
 				t.Errorf("model fixture must not carry a schedule: it is dispatched by the suite only")
@@ -302,3 +320,109 @@ func TestStagingFixtureExecutableIsValidSh(t *testing.T) {
 	}
 }
 
+// TestStagingSuiteJSONDrift pins the exact JSON shapes the staging
+// suite's workflow-run check greps for, by marshaling the real API
+// types the Bridge serves. The suite parses responses with grep, so
+// any drift between its patterns and the real marshaling (field order,
+// omitempty fields, the sorted map keys of a respondJSON map) breaks
+// the check on the real staging while a hand-written fake still passes.
+// This test fails the moment that happens (goal
+// alcove-ai/alcove-goals#11).
+func TestStagingSuiteJSONDrift(t *testing.T) {
+	// A bridge step: no session (session_id is omitempty), the engine's
+	// "completed" status, empty outputs omitted. The suite greps the
+	// step_id and status as adjacent substrings.
+	bridgeStep := WorkflowRunStep{
+		ID: "step-row-id", RunID: "run-id", StepID: "open-mr",
+		Status: "completed", Iteration: 1,
+	}
+	b, err := json.Marshal(bridgeStep)
+	if err != nil {
+		t.Fatalf("marshaling bridge step: %v", err)
+	}
+	if !strings.Contains(string(b), `"step_id":"open-mr","status":"completed"`) {
+		t.Errorf("bridge step marshals as %s: the suite's adjacency grep for step_id+status no longer matches", b)
+	}
+	if strings.Contains(string(b), `"session_id"`) {
+		t.Errorf("bridge step marshals as %s: a bridge step must not carry a session_id", b)
+	}
+
+	// An agent step: session_id sits between step_id and status, and
+	// the outputs map follows, its keys sorted (branch before project).
+	agentStep := WorkflowRunStep{
+		ID: "step-row-id", RunID: "run-id", StepID: "publish",
+		SessionID: "session-id", Status: "completed",
+		Outputs: map[string]interface{}{
+			"branch":  "alcove-suite-gitlab-0123456789ab",
+			"project": "group/project",
+		},
+		Iteration: 1,
+	}
+	b, err = json.Marshal(agentStep)
+	if err != nil {
+		t.Fatalf("marshaling agent step: %v", err)
+	}
+	for _, want := range []string{
+		`"step_id":"publish","session_id":"session-id","status":"completed"`,
+		`"outputs":{"branch":"alcove-suite-gitlab-0123456789ab","project":"group/project"}`,
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("agent step marshals as %s: missing %q", b, want)
+		}
+	}
+
+	// The run detail response: respondJSON marshals its map with sorted
+	// keys, so "steps" precedes "workflow_run", and the run's own
+	// status appears inside the workflow_run object before its nested
+	// step_outputs map. The suite reads the run's status only from
+	// there, never off the first status-looking hit in the body.
+	run := WorkflowRun{
+		ID: "run-id", WorkflowID: "wf-id", Status: "completed",
+		StepOutputs: map[string]interface{}{
+			"publish": map[string]interface{}{"branch": "b"},
+		},
+		TeamID: "team", CreatedAt: time.Unix(0, 0).UTC(),
+	}
+	steps := []WorkflowRunStep{agentStep, bridgeStep}
+	b, err = json.Marshal(map[string]interface{}{
+		"workflow_run": run, "steps": steps})
+	if err != nil {
+		t.Fatalf("marshaling run detail: %v", err)
+	}
+	if !strings.HasPrefix(string(b), `{"steps":`) {
+		t.Errorf("run detail marshals as %s: steps must precede workflow_run (sorted map keys)", b)
+	}
+	if !strings.Contains(string(b), `"workflow_run":{"id":"run-id","workflow_id":"wf-id","status":"completed"`) {
+		t.Errorf("run detail marshals as %s: the suite's object-scoped status grep no longer matches", b)
+	}
+
+	// The workflows list: a stored definition embeds the whole workflow
+	// between "name" and "id", so the two are never adjacent. The suite
+	// takes the first uuid-shaped id after the workflow's own name;
+	// nothing inside the embedded definition may look like one.
+	def := StoredWorkflowDefinition{
+		WorkflowDefinition: WorkflowDefinition{
+			Name: "alcove-suite-workflow-fixture",
+			Workflow: []WorkflowStep{
+				{ID: "publish", Agent: "alcove-suite-gitlab-fixture"},
+				{ID: "open-mr", Type: "bridge", Action: "create-merge-request",
+					Depends: "publish.Succeeded"},
+			},
+		},
+		ID:         "01234567-89ab-cdef-0123-456789abcdef",
+		SourceKey:  "fixture",
+		LastSynced: time.Unix(0, 0).UTC(),
+	}
+	b, err = json.Marshal(def)
+	if err != nil {
+		t.Fatalf("marshaling stored workflow definition: %v", err)
+	}
+	if strings.Contains(string(b), `"name":"alcove-suite-workflow-fixture","id":"`) {
+		t.Errorf("stored workflow definition marshals as %s: name and id became adjacent; the suite's tail grep assumption needs revisiting", b)
+	}
+	tail := string(b[strings.Index(string(b), `"name":"alcove-suite-workflow-fixture"`):])
+	firstID := regexp.MustCompile(`"id":"[0-9a-f-]{36}"`).FindString(tail)
+	if firstID != `"id":"01234567-89ab-cdef-0123-456789abcdef"` {
+		t.Errorf("the first id-shaped field after the workflow's name is %q, not the stored definition's id", firstID)
+	}
+}

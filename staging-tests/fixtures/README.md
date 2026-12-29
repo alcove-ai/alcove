@@ -145,9 +145,10 @@ ALCOVE_SUITE_GITLAB_PROJECT   the throwaway project's path
 ALCOVE_SUITE_GITLAB_RUN_WAIT  seconds to wait for the agent run (default: 600)
 ```
 
-Both checks clean up after themselves: the pushed branch and the draft merge
-request are deleted from the throwaway project, and the fixture sessions are
-removed from the install. The project itself is the suite's own test data,
+Both checks clean up after themselves: the pushed branch is deleted from the
+throwaway project, the draft merge request is closed (never deleted: deleting
+one needs more than the Developer role the test token carries), and the
+fixture sessions are removed from the install. The project itself is the suite's own test data,
 provisioned and retired outside the suite; no team repository is ever
 touched. Both checks are exercised end to end against the fake Bridge and a
 fake GitLab in `staging-tests/test.sh` before they ever run against a real

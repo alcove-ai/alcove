@@ -147,7 +147,7 @@ FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
                         "completed"
   FAKE_K8S_CRED_EXIT    exit code the k8s-cred run records (default 0)
   FAKE_K8S_CRED_TRANSCRIPT "wrong" to echo a value other than the
-                        expected ALCOVE_SUITE_K8S_CRED_VALUE, a secret
+                        expected ALCOVE_SUITE_K8S_CREDENTIAL_VALUE, a secret
                         key holding something else than the runner was
                         told
 
@@ -253,12 +253,12 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
         # "unset" makes receiver.sh's <unset> fallback appear (the env
         # var arrived empty).
         mode = env("FAKE_CRED_TRANSCRIPT")
-        cred_line = "%s env: ALCOVE_SUITE_STORED_CRED=%s" % (
+        cred_line = "%s env: ALCOVE_SUITE_STORED_CREDENTIAL=%s" % (
             EXEC_MARKER, cred_value if cred_value is not None else "<unset>")
         if mode == "no-cred":
             cred_line = None
         elif mode == "unset":
-            cred_line = "%s env: ALCOVE_SUITE_STORED_CRED=<unset>" % EXEC_MARKER
+            cred_line = "%s env: ALCOVE_SUITE_STORED_CREDENTIAL=<unset>" % EXEC_MARKER
         lines = [cred_line] if cred_line else []
         return "\n".join([
             "%s args-begin" % EXEC_MARKER, args.strip(), "%s args-end" % EXEC_MARKER,
@@ -268,10 +268,10 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
         # runner passes it to both sides); FAKE_K8S_CRED_TRANSCRIPT="wrong"
         # serves a different value, a secret whose key holds something
         # else than the runner was told.
-        value = env("ALCOVE_SUITE_K8S_CRED_VALUE")
+        value = env("ALCOVE_SUITE_K8S_CREDENTIAL_VALUE")
         if env("FAKE_K8S_CRED_TRANSCRIPT") == "wrong":
             value = "wrong-value"
-        k8s_line = "%s env: ALCOVE_SUITE_K8S_CRED=%s" % (EXEC_MARKER, value)
+        k8s_line = "%s env: ALCOVE_SUITE_K8S_CREDENTIAL=%s" % (EXEC_MARKER, value)
         return "%s args-begin\n%s\n%s args-end\n%s\n%s\n%s done" % (
             EXEC_MARKER, args.strip(), EXEC_MARKER, k8s_line, env_line, host)
     mode = env("FAKE_EXEC_TRANSCRIPT")
@@ -375,11 +375,13 @@ def quote_plus(text):
     return "".join(out)
 
 
-def gitlab_api(method, path, form=None):
+def gitlab_api(method, path, payload=None):
     """One call into the fake GitLab, the same shape the real fixture
-    executable and the real bridge action use. Returns (status, body);
-    status 0 means unreachable, which the callers report the way the
-    run's transcript would."""
+    executable and the real bridge action use: JSON bodies with
+    Content-Type: application/json, and the project path URL-encoded
+    (%2F) in the URL. Returns (status, body); status 0 means
+    unreachable, which the callers report the way the run's transcript
+    would."""
     base = env("FAKE_GITLAB_URL")
     if not base:
         return 0, "no fake gitlab configured"
@@ -387,10 +389,9 @@ def gitlab_api(method, path, form=None):
     headers = {"PRIVATE-TOKEN": env("FAKE_GITLAB_TOKEN",
                                     "alcove-suite-gitlab-test-token")}
     data = None
-    if form is not None:
-        data = "&".join("%s=%s" % (k, quote_plus(v)) for k, v in
-                        form.items() if v is not None).encode()
-        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
     req = Request(url, data=data, headers=headers, method=method)
     try:
         with urlopen(req, timeout=10) as resp:
@@ -405,50 +406,70 @@ def gitlab_project():
     return env("FAKE_GITLAB_PROJECT", "alcove-suite/throwaway")
 
 
+def gitlab_project_path():
+    """The project as the real callers put it in the URL: the path with
+    its slash encoded as %2F, never a raw slash."""
+    return gitlab_project().replace("/", "%2F")
+
+
 def gitlab_publish():
     """The publish side of the gitlab fixture run and the workflow's
     agent step: create a marker commit on a new branch through the API,
-    exactly as the real executable does. Returns (branch, http code)."""
+    exactly as the real executable does (JSON body, actions as a JSON
+    array, %2F-encoded project). Returns (branch, http code)."""
     rand = uuid.uuid4().hex[:12]
     branch = "alcove-suite-gitlab-" + rand
     message = "%s %s" % (GITLAB_MARKER, rand)
     code, _body = gitlab_api(
-        "POST", "/api/v4/projects/%s/repository/commits" % quote_plus(
-            gitlab_project()),
-        form={"branch": branch, "start_branch": "main",
-              "commit_message": message,
-              "actions": json.dumps([{"action": "create",
-                                      "file_path": "suite-marker-%s.txt" % rand,
-                                      "content": rand}])})
+        "POST", "/api/v4/projects/%s/repository/commits" %
+        gitlab_project_path(),
+        payload={"branch": branch, "start_branch": "main",
+                 "commit_message": message,
+                 "actions": [{"action": "create",
+                              "file_path": "suite-marker-%s.txt" % rand,
+                              "content": rand}]})
     return branch, code
 
 
 def gitlab_open_mr(branch, title):
     code, _body = gitlab_api(
-        "POST", "/api/v4/projects/%s/merge_requests" % quote_plus(
-            gitlab_project()),
-        form={"source_branch": branch, "target_branch": "main",
-              "title": title})
+        "POST", "/api/v4/projects/%s/merge_requests" %
+        gitlab_project_path(),
+        payload={"source_branch": branch, "target_branch": "main",
+                 "title": title})
     return code
 
 
-def workflow_steps(run):
-    """The run's steps as the API serves them. The agent step's outputs
-    come from the simulation (branch and project), and the bridge step
-    succeeded only when the MR was really opened."""
-    mat = materialize_workflow_run(run)
+def workflow_steps(run, mat):
+    """The run's steps as the API serves them, in the real
+    WorkflowRunStep JSON shape: the agent step carries the session the
+    engine dispatched (run["publish_session"]), the bridge step has no
+    session (session_id is omitempty), and statuses are the engine's
+    (succeeded maps to completed), not the bridge action result's.
+    The bridge step completed only when the MR was really opened.
+    Takes the already-materialized run: the real Bridge stores the run
+    and its steps, so one read never mixes a pre-step state into a
+    post-step run."""
     outputs = mat.get("step_outputs", {}).get("publish", {})
     if env("FAKE_WORKFLOW_MODE") == "no-output":
         outputs = {}
-    steps = [{"step_id": "publish", "status": "succeeded",
-              "outputs": outputs}]
+    sess = run.get("publish_session", "")
+    done = mat["status"] in ("completed", "failed")
+    steps = [{"id": str(uuid.uuid4()), "run_id": run["id"],
+              "step_id": "publish", "session_id": sess,
+              "status": "completed" if done else "running",
+              "outputs": outputs if done else {},
+              "iteration": 1 if done else 0, "retry_count": 0}]
     if mat["status"] == "completed":
-        steps.append({"step_id": "open-mr", "status":
-                      "succeeded" if run.get("mr_opened") else "failed",
-                      "outputs": {}})
+        steps.append({"id": str(uuid.uuid4()), "run_id": run["id"],
+                      "step_id": "open-mr",
+                      "status":
+                      "completed" if run.get("mr_opened") else "failed",
+                      "iteration": 1, "retry_count": 0})
     else:
-        steps.append({"step_id": "open-mr", "status": "pending",
-                      "outputs": {}})
+        steps.append({"id": str(uuid.uuid4()), "run_id": run["id"],
+                      "step_id": "open-mr", "status": "pending",
+                      "iteration": 0, "retry_count": 0})
     return steps
 
 
@@ -835,8 +856,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, cred)
         if self.path == "/api/v1/workflows":
+            # The real stored definition shape (Go marshals the embedded
+            # WorkflowDefinition first, so "name" and the stored "id"
+            # are never adjacent and the step ids inside are short
+            # names, not uuids). The Go drift test pins this against
+            # the real type.
             self._json(200, {"workflows": [{
-                "id": WORKFLOW_ID, "name": WORKFLOW_NAME,
+                "name": WORKFLOW_NAME,
                 "workflow": [
                     {"id": "publish", "agent": GITLAB_AGENT,
                      "outputs": ["branch", "project"]},
@@ -848,7 +874,10 @@ class Handler(BaseHTTPRequestHandler):
                                 "target_branch": "main",
                                 "title": "ALCOVE-SUITE-WORKFLOW-FIXTURE draft merge request",
                                 "draft": True}},
-                ]}], "count": 1})
+                ],
+                "id": WORKFLOW_ID, "source_key": "fixture",
+                "last_synced": iso(time.time()),
+            }], "count": 1})
             return
         if self.path.startswith("/api/v1/workflow-runs/"):
             run_id = self.path.split("/")[4].split("?")[0]
@@ -860,9 +889,15 @@ class Handler(BaseHTTPRequestHandler):
             if run is None:
                 self._json(404, {"error": "workflow run not found"})
                 return
+            # Materialize once, then serve: key order matches the real
+            # Bridge (Go marshals the response map with sorted keys, so
+            # "steps" precedes "workflow_run"), and the run and its
+            # steps come from one consistent state, like the stored
+            # real ones.
+            mat = materialize_workflow_run(run)
             self._json(200, {
-                "workflow_run": materialize_workflow_run(run),
-                "steps": workflow_steps(run)})
+                "steps": workflow_steps(run, mat),
+                "workflow_run": mat})
             return
         self._json(404, {"error": "not found: " + self.path})
 
@@ -1028,8 +1063,20 @@ class Handler(BaseHTTPRequestHandler):
                    req.get("trigger_type", "manual"),
                    "polls": 0, "branch": "", "mr_opened": False,
                    "created_at": iso(time.time())}
+            # The engine dispatches the workflow's agent step as a real
+            # session; the fake creates one too, so the suite can (and
+            # must) delete it by the step's session_id, pass or fail.
+            psid, ptid = str(uuid.uuid4()), str(uuid.uuid4())
+            run["publish_session"] = psid
+            self.server.agent_runs[psid] = {
+                "id": psid, "task_id": ptid, "submitter": "workflow",
+                "prompt": "Executable agent: /bin/sh",
+                "status": "running", "started_at": iso(time.time()),
+                "task_name": GITLAB_AGENT, "kind": "gitlab", "polls": 0,
+            }
             self.server.workflow_runs[run["id"]] = run
-            state_line({"event": "workflow-run", "id": run["id"]})
+            state_line({"event": "workflow-run", "id": run["id"],
+                        "publish_session": psid})
             self._json(201, {"id": run["id"], "status": "running",
                              "workflow_id": WORKFLOW_ID})
             return

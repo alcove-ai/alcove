@@ -36,7 +36,7 @@ import os
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 
 def env(name, default=""):
@@ -80,9 +80,20 @@ class Handler(BaseHTTPRequestHandler):
         return auth in (want2, want)
 
     def _project_parts(self):
-        # /api/v4/projects/{project}/... -> (project, rest-path, query)
+        # /api/v4/projects/{project}/... -> (project, rest-path, query).
+        # The project path arrives URL-encoded (a "group/project" path
+        # with its slash as %2F), the way the real API requires it; an
+        # unencoded slash splits the path and the request 404s, exactly
+        # like the real one.
         parts = self.path.split("?")[0].split("/")
-        project = parts[4] if len(parts) > 4 else ""
+        if len(parts) > 4 and "/" in parts[4]:
+            # A raw slash in the project path split the URL into extra
+            # segments, so the request is not a valid project path; the
+            # real API 404s it too. The encoded form (%2F) is the only
+            # accepted one.
+            self._json(404, {"error": "project path must be URL-encoded"})
+            return None
+        project = unquote(parts[4]) if len(parts) > 4 else ""
         rest = "/".join(parts[5:])
         return project, rest, parse_qs(urlparse(self.path).query)
 
@@ -98,7 +109,10 @@ class Handler(BaseHTTPRequestHandler):
         return out
 
     def do_GET(self):
-        project, rest, q = self._project_parts()
+        parts = self._project_parts()
+        if parts is None:
+            return
+        project, rest, q = parts
         if rest == "repository/commits":
             ref = (q.get("ref_name") or [""])[0]
             commits = [c for c in self.server.commits
@@ -122,7 +136,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
-        project, rest, q = self._project_parts()
+        parts = self._project_parts()
+        if parts is None:
+            return
+        project, rest, q = parts
         req = self._form(self._body())
         if rest == "repository/commits":
             if env("FAKE_GITLAB_MODE") == "push-refused":
@@ -130,6 +147,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             branch = req.get("branch", "")
             message = req.get("commit_message", "")
+            # The real API rejects an actions payload that is not a JSON
+            # array; the suite's fixture sends one, so anything else is a
+            # broken fixture or fake drift.
+            if not isinstance(req.get("actions"), list) or not req["actions"]:
+                self._json(400, {"error": "actions must be a JSON array"})
+                return
             commit = {"id": uuid.uuid4().hex, "title": message,
                       "message": message, "branch": branch}
             self.server.commits.append(commit)
@@ -158,7 +181,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
-        project, rest, q = self._project_parts()
+        parts = self._project_parts()
+        if parts is None:
+            return
+        project, rest, q = parts
         req = self._form(self._body())
         parts = rest.split("/")
         if len(parts) == 2 and parts[0] == "merge_requests" \
@@ -175,7 +201,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
-        project, rest, q = self._project_parts()
+        parts = self._project_parts()
+        if parts is None:
+            return
+        project, rest, q = parts
         parts = rest.split("/")
         if parts[0] == "repository" and parts[1] == "branches" \
                 and len(parts) == 3:

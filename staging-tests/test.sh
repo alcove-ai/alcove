@@ -999,30 +999,31 @@ kill "$fake_pid" 2>/dev/null
 #
 # The stored-credential check creates its dummy credential through the
 # API before dispatching, so a refused create, a transcript without the
-# value, a leftover credential from a failed pass, and the check coming
-# off the list are all provable red. The k8s-secret variant runs only
+# value, a leftover credential from a failed pass, and the check being
+# off the list are all provable red. The check decides (it passed on the
+# real staging), so its failures exit 1 with no report-only tag. The k8s-secret variant runs only
 # with the runner's settings, and a wrong value in the key fails it.
 
-run_case "line 4: refused credential create fails" 0 \
+run_case "line 4: refused credential create fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_CRED_CREATE_FAIL=500 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4a"
 assert_in  "cred create fail: reported" "REPORT: FAIL credential-run"
-assert_in  "cred create fail: report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_not_in "cred create fail: no report-only tag" "REPORT: FAIL credential-run (report only)"
 assert_in  "cred create fail: wording" "creating the test credential returned 500"
-assert_in  "cred create fail: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+assert_not_in "cred create fail: no report-only summary" "report-only checks: 1 failed"
 assert_not_in "cred create fail: no run dispatched" '"event": "agent-run", "agent": "alcove-suite-cred-fixture"' "$events"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 4: transcript without the credential value fails" 0 \
+run_case "line 4: transcript without the credential value fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_CRED_TRANSCRIPT=no-cred \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4b"
 assert_in  "no cred value: reported" "REPORT: FAIL credential-run"
-assert_in  "no cred value: report-only tag" "REPORT: FAIL credential-run (report only)"
-assert_in  "no cred value: wording" "env: ALCOVE_SUITE_STORED_CRED=alcove-suite-cred-"
+assert_not_in "no cred value: no report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_in  "no cred value: wording" "env: ALCOVE_SUITE_STORED_CREDENTIAL=alcove-suite-cred-"
 assert_in  "no cred value: wording 2" "(the stored credential did not reach the run)"
 assert_in  "no cred value: cred still cleaned up" '"event": "cred-delete"' "$events"
 kill "$fake_pid" 2>/dev/null
@@ -1060,7 +1061,7 @@ run_case "line 4: k8s-secret credential reaches the run" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
-  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="alcove-suite-k8s-expected" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
 assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
@@ -1074,12 +1075,12 @@ run_case "line 4: wrong k8s-secret value fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_K8S_CRED_TRANSCRIPT=wrong \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
-  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="alcove-suite-k8s-expected" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4f"
 assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
 assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
-assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CRED=alcove-suite-k8s-expected"
+assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CREDENTIAL=alcove-suite-k8s-expected"
 assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
 kill "$fake_pid" 2>/dev/null
 
@@ -1323,6 +1324,15 @@ assert_in  "line 7: MR closed, never deleted" '"event": "merge-request-close"' "
 assert_not_in "line 7: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
 assert_in  "line 7: branch deleted" '"event": "branch-delete"' "$glevents"
 assert_not_in "line 7: token never in output" "alcove-suite-gitlab-test-token"
+# The agent step's own session is deleted by the step's session_id, the
+# engine dispatched it, so the cleanup must reach it (the bridge step
+# opens no session).
+psid="$(grep -o '"event": "workflow-run", "id": "[^"]*", "publish_session": "[^"]*"' "$events" | head -1 | sed 's/.*"publish_session": "//;s/"$//')"
+if [ -z "$psid" ] || ! grep -q "\"event\": \"delete\", \"id\": \"$psid\"" "$events"; then
+  bad "line 7: the agent step's session $psid was not deleted"
+else
+  ok "line 7: agent step session deleted"
+fi
 kill "$fake_pid" 2>/dev/null
 
 # A leftover marker merge request from an earlier run is closed by the
@@ -1369,6 +1379,13 @@ run_gl_case "line 7: a stuck run is cancelled and fails" 0 \
 assert_in  "line 7 stuck: reported" "REPORT: FAIL workflow-run"
 assert_in  "line 7 stuck: wording" "ended as 'stuck'"
 assert_in  "line 7 stuck: cancelled" '"event": "workflow-cancel"' "$events"
+# The cancel route deletes the agent step's session too.
+psid="$(grep -o '"event": "workflow-run", "id": "[^"]*", "publish_session": "[^"]*"' "$events" | head -1 | sed 's/.*"publish_session": "//;s/"$//')"
+if [ -z "$psid" ] || ! grep -q "\"event\": \"delete\", \"id\": \"$psid\"" "$events"; then
+  bad "line 7 stuck: the agent step's session $psid was not deleted"
+else
+  ok "line 7 stuck: agent step session deleted"
+fi
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------

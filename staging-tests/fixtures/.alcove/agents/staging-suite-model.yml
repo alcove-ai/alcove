@@ -15,4 +15,8 @@ prompt: |
   You are staging-suite test data. Make no tool calls and touch nothing.
   Print exactly this line and stop:
   ALCOVE-SUITE-MODEL-FIXTURE done
+# monitor mode: the Gate proxy observes the model call and records it,
+# but enforces nothing, so the check proves the call was routed and
+# logged, not that any policy blocked it.
+enforcement_mode: monitor
 timeout: 300

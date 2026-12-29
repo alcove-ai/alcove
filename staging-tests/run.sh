@@ -40,7 +40,7 @@
 #                                mounted into the Bridge pod, for the
 #                                k8s-secret credential check (optional;
 #                                the check SKIPs without it)
-#   ALCOVE_SUITE_K8S_CRED_VALUE  the dummy value that key must carry
+#   ALCOVE_SUITE_K8S_CREDENTIAL_VALUE  the dummy value that key must carry
 # Exit 0 = pass, 1 = fail. Only bash, curl and coreutils are needed, so the
 # runner image stays small.
 #
@@ -158,7 +158,7 @@ exec_run_wait="${ALCOVE_SUITE_EXEC_RUN_WAIT:-600}"
 # runner is told the reference and the expected value:
 # ALCOVE_SUITE_K8S_SECRET_REF is the "<secret-name>/<key>" the fixture
 # agent's k8s-secret: credential reference names, and
-# ALCOVE_SUITE_K8S_CRED_VALUE the dummy value the key must carry. The
+# ALCOVE_SUITE_K8S_CREDENTIAL_VALUE the dummy value the key must carry. The
 # third line-4 run (a model provider call) needs a working model
 # credential on staging and rides the same provisioning question as the
 # line-8 prompt fixture, so it is not part of this check yet.
@@ -166,7 +166,7 @@ cred_agent="alcove-suite-cred-fixture"          # the stored-credential fixture 
 cred_name="alcove-suite-cred-fixture"           # the dummy credential's fixed name
 k8s_agent="alcove-suite-k8scred-fixture"        # the k8s-secret fixture agent
 k8s_secret_ref="${ALCOVE_SUITE_K8S_SECRET_REF:-}"
-k8s_cred_value="${ALCOVE_SUITE_K8S_CRED_VALUE:-}"
+k8s_cred_value="${ALCOVE_SUITE_K8S_CREDENTIAL_VALUE:-}"
 cred_run_wait="${ALCOVE_SUITE_CRED_RUN_WAIT:-600}"
 k8s_run_wait="${ALCOVE_SUITE_K8S_RUN_WAIT:-600}"
 
@@ -225,7 +225,7 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # exec fixture ran as a pod with its args and env in the transcript).
 # ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
 # tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-credential-run k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -845,20 +845,14 @@ finish() {
       if [ "$mode" = decide ]; then rc=1; fi
     fi
     # The line-4 dummy credential: created by the check, removed here
-    # when the check did not reach its own cleanup. The delete failure
-    # follows its check's report-only status, like the fixture runs
-    # above: while credential-run is on the list, a credential left
-    # behind cannot block a release.
+    # when the check did not reach its own cleanup. credential-run is a
+    # deciding check, so a credential left behind is a failure that
+    # blocks the release, like any other leftover.
     if [ -n "$owned_cred_id" ]; then
       request DELETE "/api/v1/credentials/$owned_cred_id" || true
       if [ "$code" != "200" ]; then
-        if is_report_only credential-run; then
-          report FAIL cleanup "the test credential was not removed (report only, like the check that owns it: see log above)"
-          report_only_fail 1
-        else
-          report FAIL cleanup "the test credential was not removed (see log above)"
-          if [ "$mode" = decide ]; then rc=1; fi
-        fi
+        report FAIL cleanup "the test credential was not removed (see log above)"
+        if [ "$mode" = decide ]; then rc=1; fi
       fi
     fi
     # The Bridge has no token-revocation endpoint; the token expires on its
@@ -1637,8 +1631,8 @@ fi
 # executable echoed into the transcript is exactly the one stored. The
 # run's state must be "completed" with exit code 0. Credential and
 # session are both deleted on the pass route; finish() covers a failed
-# run. Report only for now: it starts on the list and comes off once it
-# has passed on the real staging.
+# run. Deciding: it passed on the real staging and is off the
+# report-only list.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP credential-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1687,8 +1681,8 @@ else
           report FAIL credential-run "detail of $cred_session returned $code: $body"
           line4a_ok=0
         elif ! printf '%s' "$body" | grep -qF \
-          "$exec_marker env: ALCOVE_SUITE_STORED_CRED=$cred_value"; then
-          report FAIL credential-run "transcript of $cred_session lacks '$exec_marker env: ALCOVE_SUITE_STORED_CRED=$cred_value' (the stored credential did not reach the run)"
+          "$exec_marker env: ALCOVE_SUITE_STORED_CREDENTIAL=$cred_value"; then
+          report FAIL credential-run "transcript of $cred_session lacks '$exec_marker env: ALCOVE_SUITE_STORED_CREDENTIAL=$cred_value' (the stored credential did not reach the run)"
           line4a_ok=0
         fi
       else
@@ -1731,7 +1725,7 @@ fi
 # second variant). Not self-service: it needs a test key in a Secret the
 # Bridge pod already reads, so the check SKIPs until the runner passes
 # the reference and the expected value (ALCOVE_SUITE_K8S_SECRET_REF /
-# ALCOVE_SUITE_K8S_CRED_VALUE) and the k8s fixture agent's definition
+# ALCOVE_SUITE_K8S_CREDENTIAL_VALUE) and the k8s fixture agent's definition
 # lands on the fixture branch naming that reference. With them, the
 # check dispatches the fixture and asserts the key's value reached the
 # run's environment, exactly like check 12. Report only for now.
@@ -1740,7 +1734,7 @@ if [ -z "$fixture_repo_url" ]; then
   report SKIP k8s-cred-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
   work_skips=$(( work_skips + 1 ))
 elif [ -z "$k8s_secret_ref" ] || [ -z "$k8s_cred_value" ]; then
-  report SKIP k8s-cred-run "no k8s-secret test key configured (ALCOVE_SUITE_K8S_SECRET_REF / ALCOVE_SUITE_K8S_CRED_VALUE unset)"
+  report SKIP k8s-cred-run "no k8s-secret test key configured (ALCOVE_SUITE_K8S_SECRET_REF / ALCOVE_SUITE_K8S_CREDENTIAL_VALUE unset)"
   work_skips=$(( work_skips + 1 ))
 else
   line4b_ok=1
@@ -1756,8 +1750,8 @@ else
         report FAIL k8s-cred-run "detail of $k8s_session returned $code: $body"
         line4b_ok=0
       elif ! printf '%s' "$body" | grep -qF \
-        "$exec_marker env: ALCOVE_SUITE_K8S_CRED=$k8s_cred_value"; then
-        report FAIL k8s-cred-run "transcript of $k8s_session lacks '$exec_marker env: ALCOVE_SUITE_K8S_CRED=$k8s_cred_value' (the secret key did not reach the run)"
+        "$exec_marker env: ALCOVE_SUITE_K8S_CREDENTIAL=$k8s_cred_value"; then
+        report FAIL k8s-cred-run "transcript of $k8s_session lacks '$exec_marker env: ALCOVE_SUITE_K8S_CREDENTIAL=$k8s_cred_value' (the secret key did not reach the run)"
         line4b_ok=0
       fi
     else
@@ -1945,7 +1939,7 @@ gitlab_request() {
   return 0
 }
 
-# 14. A run publishes a commit to the throwaway GitLab project (goal
+# 16. A run publishes a commit to the throwaway GitLab project (goal
 # line 6). The gitlab fixture pushes a marker commit to a marker-named
 # branch through the API (no git, no release machinery) and echoes the
 # branch and code into its transcript. The check asserts the run
@@ -2043,7 +2037,7 @@ else
   fi
 fi
 
-# 15. A workflow with an agent step, outputs passed on, and a bridge
+# 17. A workflow with an agent step, outputs passed on, and a bridge
 # action (goal line 7). The suite starts the fixture workflow with a
 # direct workflow run: its agent step is the line-6 fixture (publishes
 # the marker branch, produces branch and project as outputs) and its
@@ -2069,6 +2063,7 @@ else
   line7_ok=1
   workflow_run_id=""
   workflow_branch=""
+  publish_session=""
   # Find the fixture workflow's id by name.
   if ! request GET "/api/v1/workflows"; then
     report FAIL workflow-run "the workflow list is unreachable: see above"
@@ -2077,11 +2072,12 @@ else
     report FAIL workflow-run "the workflow list returned $code: $body"
     line7_ok=0
   else
-    workflow_id="$(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}","name":"'"$gitlab_workflow"'"' | head -1 | cut -d'"' -f4)"
-    if [ -z "$workflow_id" ]; then
-      # Some encoders keep fields in the other order.
-      workflow_id="$(printf '%s' "$body" | grep -o '"name":"'"$gitlab_workflow"'","id":"[0-9a-f-]\{36\}"' | grep -o '[0-9a-f-]\{36\}')"
-    fi
+    # The stored definition embeds the whole workflow between "name"
+    # and "id", so the two are never adjacent in the real JSON (the
+    # step ids inside are short names, not uuids). Take the first uuid
+    # id after the workflow's own name instead; the Go drift test pins
+    # that shape against the real type.
+    workflow_id="$(printf '%s' "$body" | grep -o '"name":"'"$gitlab_workflow"'".*' | grep -o '"id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
     if [ -z "$workflow_id" ]; then
       report FAIL workflow-run "the $gitlab_workflow workflow is not in the workflow list (is the fixture repository synced?)"
       line7_ok=0
@@ -2117,7 +2113,16 @@ else
         line7_ok=0
         break
       fi
-      wr_status="$(printf '%s' "$body" | grep -o '"status":"[a-z]*"' | head -1 | cut -d'"' -f4)"
+      # The run detail serves "steps" before "workflow_run" (Go marshals
+      # the response map with sorted keys), so the run's status is read
+      # from inside the workflow_run object, never off the first
+      # status-looking hit in the body (which is a step's).
+      wr_status="$(printf '%s' "$body" | grep -o '"workflow_run": *{[^}]*}' | grep -o '"status":"[a-z_]*"' | head -1 | cut -d'"' -f4)"
+      # The agent step's session (the bridge step has none: session_id
+      # is omitempty for it). Captured on every poll so it is known on
+      # the fail and cancel routes too, where the run's last body has
+      # already been overwritten.
+      publish_session="$(printf '%s' "$body" | grep -o '"step_id":"publish","session_id":"[0-9a-f-]\{36\}"' | head -1 | grep -o '[0-9a-f-]\{36\}')"
       [ "$wr_status" != "running" ] && [ "$wr_status" != "pending" ] && break
       if [ "$SECONDS" -ge "$wr_deadline" ]; then
         wr_status="stuck"
@@ -2141,7 +2146,7 @@ else
         report FAIL workflow-run "the agent step produced no branch output (outputs were not passed on): $(printf '%s' "$body" | head -c 400)"
         line7_ok=0
       fi
-      if ! printf '%s' "$body" | grep -q '"step_id":"open-mr","status":"succeeded"'; then
+      if ! printf '%s' "$body" | grep -q '"step_id":"open-mr","status":"completed"'; then
         report FAIL workflow-run "the bridge step did not succeed: $(printf '%s' "$body" | head -c 400)"
         line7_ok=0
       fi
@@ -2160,6 +2165,17 @@ else
           line7_ok=0
         fi
       fi
+    fi
+  fi
+  # The agent step's session is this suite's own, on every route: the
+  # engine dispatched a real session for the publish step, so it is
+  # deleted by the step's session_id whether the run completed, failed
+  # or was cancelled (the bridge step opens no session to clean up).
+  if [ -n "$publish_session" ]; then
+    request DELETE "/api/v1/sessions/$publish_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL workflow-run "delete of the agent step's session $publish_session returned $code: $body"
+      line7_ok=0
     fi
   fi
   # Clean up: close the merge request this run opened, plus any open
@@ -2199,7 +2215,7 @@ else
   fi
 fi
 
-# 16. A prompt agent with a dev container and a repo group (goal line
+# 18. A prompt agent with a dev container and a repo group (goal line
 # 8). The prompt fixture runs in a public dev container image with the
 # fixture repo group checked out. Four assertions on its answer: the
 # start and done markers, the head of the group repository's README

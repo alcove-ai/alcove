@@ -29,25 +29,24 @@ executable:
     - -c
     - >-
       set -eu;
-      cred="$ALCOVE_SUITE_GITLAB_CRED";
+      cred="$ALCOVE_SUITE_GITLAB_CREDENTIAL";
       url=$(printf '%s' "$cred" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
       project=$(printf '%s' "$cred" | sed -n 's/.*"project"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
       token=$(printf '%s' "$cred" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
       rand=$(tr -dc 'a-f0-9' </dev/urandom | head -c 12);
       branch="alcove-suite-gitlab-$rand";
+      enc_project=${project//\//%2F};
       echo "ALCOVE-SUITE-GITLAB-FIXTURE start host=$(cat /etc/hostname)";
       code=$(curl -sS -o /tmp/commit.json -w '%{http_code}' -X POST
       -H "PRIVATE-TOKEN: $token"
-      "$url/api/v4/projects/$project/repository/commits"
-      --data-urlencode "branch=$branch"
-      --data-urlencode "start_branch=main"
-      --data-urlencode "commit_message=ALCOVE-SUITE-GITLAB-FIXTURE $rand"
-      --data-urlencode "actions=[{\"action\":\"create\",\"file_path\":\"suite-marker-$rand.txt\",\"content\":\"$rand\"}]");
+      -H "Content-Type: application/json"
+      "$url/api/v4/projects/$enc_project/repository/commits"
+      --data "{\"branch\":\"$branch\",\"start_branch\":\"main\",\"commit_message\":\"ALCOVE-SUITE-GITLAB-FIXTURE $rand\",\"actions\":[{\"action\":\"create\",\"file_path\":\"suite-marker-$rand.txt\",\"content\":\"$rand\"}]}");
       echo "ALCOVE-SUITE-GITLAB-FIXTURE push code=$code branch=$branch";
       case "$code" in 2*) ;; *) cat /tmp/commit.json; exit 9 ;; esac;
       printf '{"branch":"%s","project":"%s"}\n' "$branch" "$project" > /tmp/alcove-outputs.json;
       echo "ALCOVE-SUITE-GITLAB-FIXTURE done"
 credentials:
-  ALCOVE_SUITE_GITLAB_CRED: alcove-suite-gitlab-test
+  ALCOVE_SUITE_GITLAB_CREDENTIAL: alcove-suite-gitlab-test
 direct_outbound: true
 timeout: 300
