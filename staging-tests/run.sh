@@ -225,7 +225,7 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # exec fixture ran as a pod with its args and env in the transcript).
 # ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
 # tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-k8s-cred-run model-call gitlab-publish workflow-run dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -1787,8 +1787,16 @@ fi
 # prints the HTTP status. The check asserts the run recorded completed
 # with exit code 0 and its transcript carries the status line (a 2xx or
 # 3xx proves the request left the pod and came back) plus the
-# pod-hostname proof. Report only for now: it starts on the list and
-# comes off once it has passed on the real staging.
+# pod-hostname proof. Deciding from this change: it passed on the real
+# staging in the v0.63.30 run.
+#
+# DRILL (goal 11 criterion 3, bench thread): the accepted status below
+# is the drill status 299, which the real staging fixture can never
+# produce (it fetches a public file and reports the real HTTP status),
+# so this check fails against the real staging while CI's self-test
+# (whose fake Bridge serves 299) stays green. It exists to make one
+# release fail the staging work checks on purpose, proving the
+# decide-mode gate for a new check. Reverted in the next pull request.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP outbound "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1810,13 +1818,13 @@ else
         status_line="$(printf '%s' "$body" | grep -o "$outbound_marker status=[0-9]*" | head -1)"
         status="${status_line##*status=}"
         case "$status" in
-          2*|3*) ;;
+          299) ;; # DRILL: only the fake Bridge serves this (see above)
           "")
             report FAIL outbound "transcript of $outbound_session carries no $outbound_marker status= line (the request never returned)"
             line5out_ok=0
             ;;
           *)
-            report FAIL outbound "the outbound fetch returned HTTP $status, want 2xx or 3xx"
+            report FAIL outbound "the outbound fetch returned HTTP $status, want the drill status 299"
             line5out_ok=0
             ;;
         esac
