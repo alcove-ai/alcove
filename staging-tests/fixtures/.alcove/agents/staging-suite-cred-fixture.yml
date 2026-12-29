@@ -1,0 +1,29 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 4: credentials reach the run — the stored Bridge credential variant).
+# Test data only; it lives on the throwaway fixture branch of the public
+# alcove repository.
+#
+# The suite creates a dummy credential named "alcove-suite-cred-fixture"
+# (a random marker value, never a real secret) in the test user's team
+# right before dispatching this agent, and deletes it afterwards. The
+# definition maps that credential into the run's environment, so
+# receiver.sh echoes it into the transcript and the check proves a stored
+# Bridge credential reached the run. direct_outbound is the documented
+# raw-credential path for executable agents (no Gate sidecar), which is
+# what makes the value land verbatim in the pod's environment.
+name: alcove-suite-cred-fixture
+description: >-
+  Staging-suite fixture: executable run that reads a stored Bridge
+  credential from its environment. Test data for the staging suite; not a
+  real agent.
+executable:
+  url: >-
+    https://raw.githubusercontent.com/alcove-ai/alcove/staging-suite-fixture/.alcove/executables/receiver.sh
+  args:
+    - --marker
+    - ALCOVE-SUITE-EXEC-FIXTURE
+    - cred-run
+credentials:
+  ALCOVE_SUITE_STORED_CRED: alcove-suite-cred-fixture
+direct_outbound: true
+timeout: 300

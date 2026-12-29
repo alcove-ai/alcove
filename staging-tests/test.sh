@@ -92,8 +92,10 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 5 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 7 skipped"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
+assert_in  "pass: line 4a skipped" "REPORT: SKIP credential-run"
+assert_in  "pass: line 4b skipped" "REPORT: SKIP k8s-cred-run"
 assert_in  "pass: line 9 skipped" "REPORT: SKIP timeout-failure"
 assert_in  "pass: line 10 skipped" "REPORT: SKIP transcripts"
 assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
@@ -266,7 +268,11 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 11 passed, 0 failed, 0 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 12 passed, 0 failed, 1 skipped"
+assert_in  "schedule: cred check passed" "REPORT: PASS credential-run"
+assert_in  "schedule: cred created" '"event": "cred-create"' "$events"
+assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
+assert_in  "schedule: k8s check skipped" "REPORT: SKIP k8s-cred-run"
 assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
 assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
 if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
@@ -628,7 +634,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 10 passed, 0 failed, 1 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 2 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -982,6 +988,94 @@ assert_in  "exec off the list: reported" "REPORT: FAIL executable-run"
 assert_not_in "exec off the list: no tag on the check" "REPORT: FAIL executable-run (report only)"
 assert_not_in "exec off the list: no tag on the helper" "report only): session"
 assert_in  "exec off the list: run still cleaned up" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 4: credentials reach the run --------------------------------------
+#
+# The stored-credential check creates its dummy credential through the
+# API before dispatching, so a refused create, a transcript without the
+# value, a leftover credential from a failed pass, and the check coming
+# off the list are all provable red. The k8s-secret variant runs only
+# with the runner's settings, and a wrong value in the key fails it.
+
+run_case "line 4: refused credential create fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_CRED_CREATE_FAIL=500 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4a"
+assert_in  "cred create fail: reported" "REPORT: FAIL credential-run"
+assert_in  "cred create fail: report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_in  "cred create fail: wording" "creating the test credential returned 500"
+assert_in  "cred create fail: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+assert_not_in "cred create fail: no run dispatched" '"event": "agent-run", "agent": "alcove-suite-cred-fixture"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+run_case "line 4: transcript without the credential value fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_CRED_TRANSCRIPT=no-cred \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4b"
+assert_in  "no cred value: reported" "REPORT: FAIL credential-run"
+assert_in  "no cred value: report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_in  "no cred value: wording" "env: ALCOVE_SUITE_STORED_CRED=alcove-suite-cred-"
+assert_in  "no cred value: wording 2" "(the stored credential did not reach the run)"
+assert_in  "no cred value: cred still cleaned up" '"event": "cred-delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# A leftover credential of the suite's own name from a failed pass: the
+# check must delete it before creating its own, and still pass.
+run_case "line 4: leftover credential removed first" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_CRED_LEFTOVER=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4c"
+assert_in  "leftover: check passed anyway" "REPORT: PASS credential-run"
+assert_in  "leftover: deleted" '"event": "cred-delete", "id": "66666666-6666-6666-6666-666666666666"' "$events"
+assert_in  "leftover: new cred created after" '"event": "cred-create"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# Off the list the same wrong state decides: exit 1, no report-only tag
+# on the cred FAIL lines, and finish() still removed the run and the
+# credential the failed pass left behind.
+run_case "line 4 off the list: a wrong cred state decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_CRED_RECORDS=error \
+  ALCOVE_SUITE_REPORT_ONLY="executable-run k8s-cred-run" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4d"
+assert_in  "cred off the list: reported" "REPORT: FAIL credential-run"
+assert_not_in "cred off the list: no tag on the check" "REPORT: FAIL credential-run (report only)"
+assert_in  "cred off the list: run still cleaned up" '"event": "delete"' "$events"
+assert_in  "cred off the list: credential still cleaned up" '"event": "cred-delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# The k8s-secret variant with the runner's settings: the check runs, the
+# transcript carries exactly the expected value, and the run is deleted.
+run_case "line 4: k8s-secret credential reaches the run" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
+  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
+assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
+assert_in  "k8s: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 0 skipped"
+assert_in  "k8s: run deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# A secret key holding something else than the runner was told: the
+# transcript's value does not match and the check fails, report only.
+run_case "line 4: wrong k8s-secret value fails" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_K8S_CRED_TRANSCRIPT=wrong \
+  ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
+  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l4f"
+assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
+assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
+assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CRED=alcove-suite-k8s-expected"
+assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------
