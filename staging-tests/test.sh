@@ -92,7 +92,7 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 10 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 12 skipped"
 assert_in  "pass: line 6 skipped" "REPORT: SKIP gitlab-publish"
 assert_in  "pass: line 7 skipped" "REPORT: SKIP workflow-run"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
@@ -273,7 +273,7 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 2 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 5 skipped"
 assert_in  "schedule: cred check passed" "REPORT: PASS credential-run"
 assert_in  "schedule: cred created" '"event": "cred-create"' "$events"
 assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
@@ -642,7 +642,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 5 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 12 passed, 0 failed, 6 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -1064,7 +1064,7 @@ run_case "line 4: k8s-secret credential reaches the run" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
 assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
-assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 1 skipped"
+assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 4 skipped"
 assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
