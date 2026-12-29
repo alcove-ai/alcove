@@ -81,8 +81,8 @@ by environment variables, so the tests can cover pass and every failure path:
   FAKE_EXEC_EXIT       exit code the exec run records (default 0), so the
                         check's exit-code assertion can be proven red
   FAKE_OUTBOUND_STATUS the HTTP status the outbound fixture's fetch
-                      reports (default 299, the DRILL status the check
-                      requires); anything else fails the suite's check
+                      reports (default 200); anything but 2xx/3xx fails
+                      the suite's check
 FAKE_MODEL_RECORDS   status the model run records instead of "completed"
 FAKE_MODEL_TRANSCRIPT "no-marker" (the model answer carries no marker
                       line), like FAKE_EXEC_TRANSCRIPT
@@ -209,10 +209,7 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
     if kind == "fail":
         return "ALCOVE-SUITE-FAIL-FIXTURE host=alcove-task-%s-abcde" % task_id
     if kind == "outbound":
-        # DRILL (goal 11 criterion 3): the default is the drill status the
-        # run.sh check requires, so the CI self-test passes while the real
-        # staging fixture, which reports a real HTTP status, fails it.
-        status = env("FAKE_OUTBOUND_STATUS", "299") or "299"
+        status = env("FAKE_OUTBOUND_STATUS", "200") or "200"
         return "%s start host=alcove-task-%s-abcde\n%s status=%s" % (
             OUTBOUND_MARKER, task_id, OUTBOUND_MARKER, status)
     if kind == "model":

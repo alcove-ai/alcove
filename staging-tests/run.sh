@@ -1789,14 +1789,6 @@ fi
 # 3xx proves the request left the pod and came back) plus the
 # pod-hostname proof. Deciding from this change: it passed on the real
 # staging in the v0.63.30 run.
-#
-# DRILL (goal 11 criterion 3, bench thread): the accepted status below
-# is the drill status 299, which the real staging fixture can never
-# produce (it fetches a public file and reports the real HTTP status),
-# so this check fails against the real staging while CI's self-test
-# (whose fake Bridge serves 299) stays green. It exists to make one
-# release fail the staging work checks on purpose, proving the
-# decide-mode gate for a new check. Reverted in the next pull request.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP outbound "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1818,13 +1810,13 @@ else
         status_line="$(printf '%s' "$body" | grep -o "$outbound_marker status=[0-9]*" | head -1)"
         status="${status_line##*status=}"
         case "$status" in
-          299) ;; # DRILL: only the fake Bridge serves this (see above)
+          2*|3*) ;;
           "")
             report FAIL outbound "transcript of $outbound_session carries no $outbound_marker status= line (the request never returned)"
             line5out_ok=0
             ;;
           *)
-            report FAIL outbound "the outbound fetch returned HTTP $status, want the drill status 299"
+            report FAIL outbound "the outbound fetch returned HTTP $status, want 2xx or 3xx"
             line5out_ok=0
             ;;
         esac
