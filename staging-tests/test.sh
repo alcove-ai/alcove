@@ -1265,9 +1265,25 @@ assert_in  "line 7: run started" '"event": "workflow-run"' "$events"
 assert_in  "line 7: agent step published" '"event": "workflow-publish"' "$events"
 assert_in  "line 7: bridge action opened the MR" '"event": "workflow-open-mr", "branch": "alcove-suite-gitlab-' "$events"
 assert_in  "line 7: MR in the project" '"event": "merge-request"' "$glevents"
-assert_in  "line 7: MR closed and deleted" '"event": "merge-request-delete"' "$glevents"
+assert_in  "line 7: MR closed, never deleted" '"event": "merge-request-close"' "$glevents"
+assert_not_in "line 7: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
 assert_in  "line 7: branch deleted" '"event": "branch-delete"' "$glevents"
 assert_not_in "line 7: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# A leftover marker merge request from an earlier run is closed by the
+# sweep; an unrelated open merge request is left alone. Seeded before
+# the run, so the sweep proves it closes everything it matches.
+run_gl_case "line 7: the sweep closes leftover marker merge requests" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_GITLAB_SEED_LEFTOVER=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7e"
+assert_in  "line 7 leftover: pass reported" "REPORT: PASS workflow-run"
+assert_in  "line 7 leftover: leftover closed" '"event": "merge-request-close", "iid": 1,' "$glevents"
+assert_in  "line 7 leftover: run's own MR closed" '"event": "merge-request-close", "iid": 3,' "$glevents"
+assert_not_in "line 7 leftover: unrelated MR untouched" '"event": "merge-request-close", "iid": 2,' "$glevents"
+assert_not_in "line 7 leftover: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
+assert_not_in "line 7 leftover: token never in output" "alcove-suite-gitlab-test-token"
 kill "$fake_pid" 2>/dev/null
 
 # The bridge action failing (no MR) fails the check even though the

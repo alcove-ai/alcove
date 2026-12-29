@@ -14,6 +14,9 @@ Env knobs (all optional):
   FAKE_GITLAB_MODE    failure injection for red cases:
                       "push-refused" (commit creation answers 400),
                       "mr-refused" (merge request creation answers 400)
+  FAKE_GITLAB_SEED_LEFTOVER  set: seed one open marker merge request
+                      from an earlier run plus one unrelated open merge
+                      request, for the cleanup-sweep case
 
 Endpoints (project is an opaque id; one project is enough):
   POST   /api/v4/projects/{p}/repository/commits
@@ -107,8 +110,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if rest == "merge_requests":
             src = (q.get("source_branch") or [""])[0]
+            state = (q.get("state") or [""])[0]
             mrs = [m for m in self.server.merge_requests
-                   if not src or m["source_branch"] == src]
+                   if (not src or m["source_branch"] == src)
+                   and (not state or m["state"] == state)]
             self._json(200, mrs)
             return
         self._json(404, {"error": "not found: " + self.path})
@@ -196,6 +201,18 @@ server = HTTPServer(("127.0.0.1", int(env("FAKE_PORT", "0"))), Handler)
 server.commits = []
 server.merge_requests = []
 server.next_iid = 1
+# FAKE_GITLAB_SEED_LEFTOVER seeds the sweep case: an open marker merge
+# request from an earlier run, which the suite's cleanup must close, and
+# an unrelated open merge request that must survive the sweep untouched.
+if env("FAKE_GITLAB_SEED_LEFTOVER"):
+    server.merge_requests.append({"iid": 1, "source_branch":
+        "alcove-suite-gitlab-leftover", "target_branch": "main",
+        "title": "ALCOVE-SUITE-WORKFLOW-FIXTURE draft merge request",
+        "state": "opened"})
+    server.merge_requests.append({"iid": 2, "source_branch": "unrelated",
+        "target_branch": "main", "title": "an unrelated merge request",
+        "state": "opened"})
+    server.next_iid = 3
 server.branches = lambda: sorted({c["branch"] for c in server.commits})
 print(server.server_address[1], flush=True)
 server.serve_forever()

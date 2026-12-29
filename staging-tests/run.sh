@@ -2037,8 +2037,11 @@ fi
 # real produced output. The check asserts the run completed, the agent
 # step's outputs carried the branch, the bridge step succeeded, and —
 # the read-back — the project really carries an open draft merge request
-# from that branch with the marker title. The merge request and branch
-# are deleted afterwards; the label-trigger path stays untested (an open
+# from that branch with the marker title. Afterwards the merge request is
+# closed, never deleted (deleting one needs more than the Developer role
+# the test token carries), and the sweep closes any open leftovers from
+# earlier runs matched by the same marker; this run's branch is deleted.
+# The label-trigger path stays untested (an open
 # access question in the goal). SKIPs with the GitLab test data unset.
 # Report only for now.
 work_total=$(( work_total + 1 ))
@@ -2145,23 +2148,30 @@ else
       fi
     fi
   fi
-  # Clean up the merge request and branch the run created.
-  if [ -n "$workflow_branch" ]; then
-    encoded_project="${gitlab_project//\//%2F}"
-    mr_iid="$(gitlab_request GET "/api/v4/projects/$encoded_project/merge_requests?source_branch=$workflow_branch" && \
-             printf '%s' "$body" | grep -o '"iid": *[0-9]*' | head -1 | grep -o '[0-9]*')"
-    if [ -n "$mr_iid" ]; then
+  # Clean up: close the merge request this run opened, plus any open
+  # leftovers from earlier runs, matched by the fixed marker in the
+  # title. A merge request is never deleted: deleting one needs more
+  # than the Developer role the test token carries, and closing is
+  # enough for throwaway data. This run's branch is deleted; the
+  # branches of earlier runs outlive their closed merge requests
+  # harmlessly.
+  encoded_project="${gitlab_project//\//%2F}"
+  if ! gitlab_request GET "/api/v4/projects/$encoded_project/merge_requests?state=opened&per_page=100"; then
+    report FAIL workflow-run "the GitLab project is unreachable while sweeping merge requests: see above"
+    line7_ok=0
+  elif [ "$code" != "200" ]; then
+    report FAIL workflow-run "listing the project's merge requests returned $code: $body"
+    line7_ok=0
+  else
+    for mr_iid in $(printf '%s' "$body" | tr '}' '\n' | grep -F "$workflow_marker" | grep -o '"iid": *[0-9]*' | grep -o '[0-9]*'); do
       gitlab_request PUT "/api/v4/projects/$encoded_project/merge_requests/$mr_iid" '{"state_event":"close"}'
       if [ "$code" != "200" ]; then
         report FAIL workflow-run "closing merge request !$mr_iid returned $code: $body"
         line7_ok=0
       fi
-      gitlab_request DELETE "/api/v4/projects/$encoded_project/merge_requests/$mr_iid"
-      if [ "$code" != "204" ] && [ "$code" != "200" ]; then
-        report FAIL workflow-run "deleting merge request !$mr_iid returned $code: $body"
-        line7_ok=0
-      fi
-    fi
+    done
+  fi
+  if [ -n "$workflow_branch" ]; then
     gitlab_request DELETE "/api/v4/projects/$encoded_project/repository/branches/$workflow_branch"
     if [ "$code" != "204" ] && [ "$code" != "200" ]; then
       report FAIL workflow-run "delete of branch $workflow_branch returned $code: $body"
