@@ -86,6 +86,13 @@ by environment variables, so the tests can cover pass and every failure path:
 FAKE_MODEL_RECORDS   status the model run records instead of "completed"
 FAKE_MODEL_TRANSCRIPT "no-marker" (the model answer carries no marker
                       line), like FAKE_EXEC_TRANSCRIPT
+FAKE_PROMPT_RECORDS  status the prompt fixture run records instead of
+                      "completed"
+FAKE_PROMPT_TRANSCRIPT what the prompt fixture's answer misses:
+                      "no-repo" (no README line, the repo group never
+                      reached the run), "no-python" (no dev-container
+                      line, the run happened outside the dev container),
+                      "no-marker" (no marker lines at all)
 FAKE_PROXY_LOG       "empty" to answer the proxy-log endpoint with no
                       events (the call bypassed the Gate)
 FAKE_GITLAB_URL      base URL of the fake GitLab (fake_gitlab.py) the
@@ -178,6 +185,9 @@ OUTBOUND_AGENT = "alcove-suite-outbound-fixture"
 OUTBOUND_MARKER = "ALCOVE-SUITE-OUTBOUND-FIXTURE"
 MODEL_AGENT = "alcove-suite-model-fixture"
 MODEL_MARKER = "ALCOVE-SUITE-MODEL-FIXTURE"
+PROMPT_AGENT = "alcove-suite-prompt-fixture"
+PROMPT_MARKER = "ALCOVE-SUITE-PROMPT-FIXTURE"
+PROMPT_REPO_NEEDLE = "# alcove-tests"
 GITLAB_AGENT = "alcove-suite-gitlab-fixture"
 GITLAB_MARKER = "ALCOVE-SUITE-GITLAB-FIXTURE"
 WORKFLOW_NAME = "alcove-suite-workflow-fixture"
@@ -207,6 +217,23 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
         if env("FAKE_MODEL_TRANSCRIPT") == "no-marker":
             answer = "I forgot the line I was told to print."
         return answer
+    if kind == "prompt":
+        # The lines the real fixture is told to print: the start marker,
+        # the group repo's README head (the checkout proof), the python
+        # line (the dev-container proof) and the done marker. The modes
+        # drop one proof each, or all markers, like a model that did not
+        # follow instructions.
+        mode = env("FAKE_PROMPT_TRANSCRIPT")
+        if mode == "no-marker":
+            return "I forgot the lines I was told to print."
+        lines = ["%s start" % PROMPT_MARKER, PROMPT_REPO_NEEDLE,
+                 "%s dev-container=python" % PROMPT_MARKER,
+                 "%s done" % PROMPT_MARKER]
+        if mode == "no-repo":
+            lines.pop(1)
+        elif mode == "no-python":
+            lines.pop(2)
+        return "\n".join(lines)
     if kind == "gitlab":
         # The push happened when the run turned terminal; the lines carry
         # the code and branch it recorded (the real executable echoes the
@@ -282,6 +309,9 @@ def materialize_agent_run(sess):
     elif out["kind"] == "model":
         out["status"] = env("FAKE_MODEL_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_MODEL_EXIT", "0") or 0)
+    elif out["kind"] == "prompt":
+        out["status"] = env("FAKE_PROMPT_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_PROMPT_EXIT", "0") or 0)
     elif out["kind"] == "outbound":
         out["status"] = env("FAKE_OUTBOUND_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_OUTBOUND_EXIT", "0") or 0)
@@ -1020,7 +1050,8 @@ class Handler(BaseHTTPRequestHandler):
             kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
                     EXEC_AGENT: "exec", CRED_AGENT: "cred",
                     K8S_AGENT: "k8scred", OUTBOUND_AGENT: "outbound",
-                    MODEL_AGENT: "model", GITLAB_AGENT: "gitlab"}.get(name)
+                    MODEL_AGENT: "model", PROMPT_AGENT: "prompt",
+                    GITLAB_AGENT: "gitlab"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None
             if kind is None:

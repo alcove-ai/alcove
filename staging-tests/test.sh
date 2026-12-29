@@ -92,7 +92,7 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 9 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 10 skipped"
 assert_in  "pass: line 6 skipped" "REPORT: SKIP gitlab-publish"
 assert_in  "pass: line 7 skipped" "REPORT: SKIP workflow-run"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
@@ -100,6 +100,7 @@ assert_in  "pass: line 4a skipped" "REPORT: SKIP credential-run"
 assert_in  "pass: line 4b skipped" "REPORT: SKIP k8s-cred-run"
 assert_in  "pass: line 5 outbound skipped" "REPORT: SKIP outbound"
 assert_in  "pass: line 5 model-call skipped" "REPORT: SKIP model-call"
+assert_in  "pass: line 8 skipped" "REPORT: SKIP dev-container-run"
 assert_in  "pass: line 9 skipped" "REPORT: SKIP timeout-failure"
 assert_in  "pass: line 10 skipped" "REPORT: SKIP transcripts"
 assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
@@ -279,6 +280,7 @@ assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
 assert_in  "schedule: k8s check skipped" "REPORT: SKIP k8s-cred-run"
 assert_in  "schedule: outbound passed with the fixture repo" "REPORT: PASS outbound"
 assert_in  "schedule: model-call skipped without a credential" "REPORT: SKIP model-call"
+assert_in  "schedule: dev-container-run skipped without a credential" "REPORT: SKIP dev-container-run"
 assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
 assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
 if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
@@ -640,7 +642,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 4 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 5 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -1163,6 +1165,61 @@ run_case "line 5 off the list: an empty proxy log decides" 1 \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
 assert_in  "model off list: reported" "REPORT: FAIL model-call"
 assert_not_in "model off list: no tag" "REPORT: FAIL model-call (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 8: a prompt agent in a dev container with a repo group ------------
+#
+# The prompt fixture's answer must carry the start/done markers, the
+# group repo's README head (the checkout proof) and the python line
+# (the dev-container proof). It needs the model credential like the
+# model-call check, and is report only by default.
+
+run_case "line 8: dev-container-run pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8a"
+assert_in  "prompt: pass reported" "REPORT: PASS dev-container-run"
+assert_in  "prompt: wording" "ran in its dev container with the repo group's repository"
+assert_in  "prompt: dispatched" '"event": "agent-run", "agent": "alcove-suite-prompt-fixture"' "$events"
+assert_in  "prompt: deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# An answer without the README line means the repo group never reached
+# the run; the check fails, report only.
+run_case "line 8: a missing repo proof fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-repo \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8b"
+assert_in  "prompt no repo: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt no repo: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_in  "prompt no repo: wording" "dev-container and repo-group proofs"
+kill "$fake_pid" 2>/dev/null
+
+# An answer without the python line means the run happened outside the
+# dev container image.
+run_case "line 8: a missing dev-container proof fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-python \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8c"
+assert_in  "prompt no python: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt no python: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# A run recorded as an error fails the check.
+run_case "line 8: an error status fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_RECORDS=error \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8d"
+assert_in  "prompt error: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt error: report-only tag" "REPORT: FAIL dev-container-run (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- lines 6 and 7: GitLab publish and the workflow with a bridge action ----

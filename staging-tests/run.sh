@@ -186,6 +186,18 @@ model_credential="${ALCOVE_SUITE_MODEL_CREDENTIAL:-}"
 outbound_run_wait="${ALCOVE_SUITE_OUTBOUND_RUN_WAIT:-600}"
 model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
 
+# Line-8 settings. The prompt fixture is a prompt agent with a public
+# dev container image and the fixture repo group (both already in the
+# fixture repository): its answer must prove the run happened inside
+# the dev container (python, which only the image provides) and that
+# the group's repository was checked out (the repo's README). Like the
+# model fixture it needs the model provider credential (goal line 4),
+# so the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none.
+prompt_agent="alcove-suite-prompt-fixture"     # prompt agent in a dev container
+prompt_marker="ALCOVE-SUITE-PROMPT-FIXTURE"    # the prompt fixture prints this
+prompt_repo_needle="# alcove-tests"            # head of the group repo's README
+prompt_run_wait="${ALCOVE_SUITE_PROMPT_RUN_WAIT:-600}"
+
 # Line-6/7 settings. The GitLab fixture pushes a marker commit to a
 # throwaway test project and the workflow fixture's bridge action opens
 # a draft merge request from the branch it produced. The project's URL,
@@ -211,7 +223,7 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # fail run "error" with exit code 7, both transcripts read after a fresh
 # sign-in). ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties
 # it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run outbound model-call gitlab-publish workflow-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -2182,6 +2194,68 @@ else
     report PASS workflow-run "the workflow ran end to end: agent step published $workflow_branch, the output reached the bridge step, the draft merge request was read back, then cleaned up"
   else
     check_failed workflow-run
+  fi
+fi
+
+# 16. A prompt agent with a dev container and a repo group (goal line
+# 8). The prompt fixture runs in a public dev container image with the
+# fixture repo group checked out. Four assertions on its answer: the
+# start and done markers, the head of the group repository's README
+# (the repo arrived) and the python line (only the dev container image
+# provides python, so the run happened inside it). No pod-hostname
+# proof: a prompt run's transcript is the model's answer, which cannot
+# be told to know the pod's name (see check 13). SKIPs while no model
+# provider credential is provisioned (goal line 4). Report only from
+# the start.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP dev-container-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$model_credential" ]; then
+  report SKIP dev-container-run "no model provider credential configured (ALCOVE_SUITE_MODEL_CREDENTIAL unset; goal line 4)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line8_ok=1
+  prompt_session=""
+  if prompt_session="$(agent_run dev-container-run "$prompt_agent")"; then
+    owned_agent_ids="$owned_agent_ids $prompt_session:dev-container-run"
+    # The run's result: completed with exit code 0 and all four proofs
+    # in the answer. The repo needle is the group repository's README
+    # title: the fixture is told to print its first lines, so its
+    # presence proves the checkout, not a memorized string.
+    if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait" && \
+       request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ] && \
+       printf '%s' "$body" | grep -q '"status":"completed"' && \
+       printf '%s' "$body" | grep -q '"exit_code":0' && \
+       printf '%s' "$body" | grep -qF "$prompt_marker start" && \
+       printf '%s' "$body" | grep -qF "$prompt_repo_needle" && \
+       printf '%s' "$body" | grep -qF "$prompt_marker dev-container=python" && \
+       printf '%s' "$body" | grep -qF "$prompt_marker done"; then
+      :
+    else
+      report FAIL dev-container-run "the prompt run did not record completed with the dev-container and repo-group proofs: see above"
+      line8_ok=0
+    fi
+  else
+    report FAIL dev-container-run "could not dispatch the prompt fixture: see above"
+    line8_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves
+  # the delete path on its pass route (finish() covers a failed run).
+  if [ "$line8_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$prompt_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL dev-container-run "delete of $prompt_session returned $code: $body"
+      line8_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $prompt_session:dev-container-run/}"
+      owned_agent_ids="${owned_agent_ids/$prompt_session:dev-container-run/}"
+    fi
+  fi
+  if [ "$line8_ok" = 1 ]; then
+    report PASS dev-container-run "the prompt fixture ran in its dev container with the repo group's repository, then deleted"
+  else
+    check_failed dev-container-run
   fi
 fi
 
