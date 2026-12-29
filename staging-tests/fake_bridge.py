@@ -88,6 +88,22 @@ FAKE_MODEL_TRANSCRIPT "no-marker" (the model answer carries no marker
                       line), like FAKE_EXEC_TRANSCRIPT
 FAKE_PROXY_LOG       "empty" to answer the proxy-log endpoint with no
                       events (the call bypassed the Gate)
+FAKE_GITLAB_URL      base URL of the fake GitLab (fake_gitlab.py) the
+                      gitlab fixture run and the workflow simulation
+                      publish to; without it both record the failure the
+                      real run would
+FAKE_GITLAB_TOKEN    the PRIVATE-TOKEN for those API calls
+FAKE_GITLAB_PROJECT  the project path the commits and MRs go to
+FAKE_GITLAB_MODE     "push-refused" to make the fixture run's push fail
+                      (the run records error with exit code 9, like the
+                      real executable on a non-2xx)
+FAKE_WORKFLOW_MODE   what the workflow simulation does: "" (default, the
+                      full publish + open-mr pass), "no-mr" (the bridge
+                      action fails: the run completes without the MR),
+                      "no-output" (the agent step produces no outputs,
+                      so the bridge step gets empty inputs)
+FAKE_WORKFLOW_HANG   non-empty to leave the workflow run "running" for
+                      ever, so the suite's cancel path runs
 FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
                         once its terminal state has been served once) —
                         the run finished, then its detail is unreadable
@@ -140,6 +156,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 
 def env(name, default=""):
@@ -160,9 +178,13 @@ OUTBOUND_AGENT = "alcove-suite-outbound-fixture"
 OUTBOUND_MARKER = "ALCOVE-SUITE-OUTBOUND-FIXTURE"
 MODEL_AGENT = "alcove-suite-model-fixture"
 MODEL_MARKER = "ALCOVE-SUITE-MODEL-FIXTURE"
+GITLAB_AGENT = "alcove-suite-gitlab-fixture"
+GITLAB_MARKER = "ALCOVE-SUITE-GITLAB-FIXTURE"
+WORKFLOW_NAME = "alcove-suite-workflow-fixture"
+WORKFLOW_ID = "66666666-6666-6666-6666-666666666666"
 
 
-def agent_run_transcript(kind, task_id, cred_value=None):
+def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
     """The transcript lines the real fixture prints. The timeout fixture
     echoes its start marker first and then sleeps past its timeout, so
     the partial transcript carries exactly that line; the fail fixture
@@ -185,6 +207,15 @@ def agent_run_transcript(kind, task_id, cred_value=None):
         if env("FAKE_MODEL_TRANSCRIPT") == "no-marker":
             answer = "I forgot the line I was told to print."
         return answer
+    if kind == "gitlab":
+        # The push happened when the run turned terminal; the lines carry
+        # the code and branch it recorded (the real executable echoes the
+        # same shapes).
+        host = "alcove-task-%s-abcde" % task_id
+        code = extra.get("push_code", "201") if extra else "201"
+        branch = extra.get("push_branch", "") if extra else ""
+        return "%s start host=%s\n%s push code=%s branch=%s\n%s done" % (
+            GITLAB_MARKER, host, GITLAB_MARKER, code, branch, GITLAB_MARKER)
     host = "%s host=alcove-task-%s-abcde" % (EXEC_MARKER, task_id)
     args = "".join("\n%s arg: %s" % (EXEC_MARKER, a)
                    for a in ("--marker", EXEC_MARKER, "arg-one"))
@@ -254,6 +285,26 @@ def materialize_agent_run(sess):
     elif out["kind"] == "outbound":
         out["status"] = env("FAKE_OUTBOUND_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_OUTBOUND_EXIT", "0") or 0)
+    elif out["kind"] == "gitlab":
+        # The push runs once, when the run first turns terminal, and its
+        # result is recorded on the session itself so the transcript
+        # lines match what actually happened in the fake GitLab.
+        if "push_branch" not in sess:
+            if env("FAKE_GITLAB_MODE") == "push-refused":
+                sess["push_code"] = "400"
+                sess["push_branch"] = ""
+            else:
+                branch, code = gitlab_publish()
+                sess["push_branch"] = branch
+                sess["push_code"] = str(code)
+                state_line({"event": "gitlab-push", "branch": branch,
+                            "code": code})
+        out["push_branch"] = sess["push_branch"]
+        out["push_code"] = sess["push_code"]
+        out["status"] = "completed" if out["push_code"].startswith("2") \
+            else env("FAKE_GITLAB_RECORDS", "error")
+        out["exit_code"] = 0 if out["status"] == "completed" \
+            else int(env("FAKE_GITLAB_EXIT", "9") or 9)
     else:
         out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
@@ -280,8 +331,141 @@ def agent_run_transcripts(server, sess):
         kind = "fail" if kind == "timeout" else "timeout"
     return [{"type": "text",
              "content": agent_run_transcript(kind, sess["task_id"],
-                                             server.cred_value),
+                                             server.cred_value, sess),
              "timestamp": sess["started_at"], "source": "executable"}]
+
+
+def quote_plus(text):
+    out = []
+    for ch in str(text):
+        if ch.isalnum() or ch in "._-~":
+            out.append(ch)
+        else:
+            out.append("%%%02X" % ord(ch))
+    return "".join(out)
+
+
+def gitlab_api(method, path, form=None):
+    """One call into the fake GitLab, the same shape the real fixture
+    executable and the real bridge action use. Returns (status, body);
+    status 0 means unreachable, which the callers report the way the
+    run's transcript would."""
+    base = env("FAKE_GITLAB_URL")
+    if not base:
+        return 0, "no fake gitlab configured"
+    url = base.rstrip("/") + path
+    headers = {"PRIVATE-TOKEN": env("FAKE_GITLAB_TOKEN",
+                                    "alcove-suite-gitlab-test-token")}
+    data = None
+    if form is not None:
+        data = "&".join("%s=%s" % (k, quote_plus(v)) for k, v in
+                        form.items() if v is not None).encode()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    req = Request(url, data=data, headers=headers, method=method)
+    try:
+        with urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except HTTPError as e:
+        return e.code, e.read().decode()
+    except URLError as e:
+        return 0, str(e)
+
+
+def gitlab_project():
+    return env("FAKE_GITLAB_PROJECT", "alcove-suite/throwaway")
+
+
+def gitlab_publish():
+    """The publish side of the gitlab fixture run and the workflow's
+    agent step: create a marker commit on a new branch through the API,
+    exactly as the real executable does. Returns (branch, http code)."""
+    rand = uuid.uuid4().hex[:12]
+    branch = "alcove-suite-gitlab-" + rand
+    message = "%s %s" % (GITLAB_MARKER, rand)
+    code, _body = gitlab_api(
+        "POST", "/api/v4/projects/%s/repository/commits" % quote_plus(
+            gitlab_project()),
+        form={"branch": branch, "start_branch": "main",
+              "commit_message": message,
+              "actions": json.dumps([{"action": "create",
+                                      "file_path": "suite-marker-%s.txt" % rand,
+                                      "content": rand}])})
+    return branch, code
+
+
+def gitlab_open_mr(branch, title):
+    code, _body = gitlab_api(
+        "POST", "/api/v4/projects/%s/merge_requests" % quote_plus(
+            gitlab_project()),
+        form={"source_branch": branch, "target_branch": "main",
+              "title": title})
+    return code
+
+
+def workflow_steps(run):
+    """The run's steps as the API serves them. The agent step's outputs
+    come from the simulation (branch and project), and the bridge step
+    succeeded only when the MR was really opened."""
+    mat = materialize_workflow_run(run)
+    outputs = mat.get("step_outputs", {}).get("publish", {})
+    if env("FAKE_WORKFLOW_MODE") == "no-output":
+        outputs = {}
+    steps = [{"step_id": "publish", "status": "succeeded",
+              "outputs": outputs}]
+    if mat["status"] == "completed":
+        steps.append({"step_id": "open-mr", "status":
+                      "succeeded" if run.get("mr_opened") else "failed",
+                      "outputs": {}})
+    else:
+        steps.append({"step_id": "open-mr", "status": "pending",
+                      "outputs": {}})
+    return steps
+
+
+def materialize_workflow_run(run):
+    """A workflow run's state at serve time: "running" for the first
+    FAKE_WORKFLOW_POLLS reads, then the simulated pass runs once — the
+    agent step publishes the marker branch, the bridge step opens the
+    draft MR — and the run completes. FAKE_WORKFLOW_HANG keeps it
+    running for the suite's cancel path."""
+    out = dict(run)
+    out["polls"] = out.get("polls", 0) + 1
+    run["polls"] = out["polls"]
+    if out["status"] != "running" or env("FAKE_WORKFLOW_HANG"):
+        out.pop("polls", None)
+        return out
+    if out["polls"] <= int(env("FAKE_WORKFLOW_POLLS", "1")):
+        out["status"] = "running"
+        return out
+    # The pass runs once: publish, then open-mr.
+    branch, code = gitlab_publish()
+    run["branch"] = branch
+    state_line({"event": "workflow-publish", "branch": branch,
+                "code": code})
+    outputs = {"branch": branch, "project": gitlab_project()}
+    if env("FAKE_WORKFLOW_MODE") == "no-output":
+        outputs = {}
+    run["status"] = "completed"
+    if not branch:
+        run["status"] = "failed"
+    # Stored on the run (not just the returned copy): the run-detail
+    # handler materializes twice (workflow_run, then steps), and the
+    # second pass must still see the outputs the agent step produced.
+    run["step_outputs"] = {"publish": outputs}
+    # With no outputs the bridge step has nothing to template: no merge
+    # request is opened and the step fails, which is the point of the
+    # suite's no-output case (outputs were not passed on).
+    if outputs and env("FAKE_WORKFLOW_MODE") != "no-mr":
+        mr_code = gitlab_open_mr(
+            branch, "ALCOVE-SUITE-WORKFLOW-FIXTURE draft merge request")
+    else:
+        mr_code = 0
+    run["mr_opened"] = 201 <= int(mr_code or 0) < 300
+    state_line({"event": "workflow-open-mr", "branch": branch,
+                "code": mr_code, "opened": run["mr_opened"]})
+    out = dict(run)
+    out.pop("polls", None)
+    return out
 
 
 def iso(epoch):
@@ -620,6 +804,35 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "credential not found"})
                 return
             self._json(200, cred)
+        if self.path == "/api/v1/workflows":
+            self._json(200, {"workflows": [{
+                "id": WORKFLOW_ID, "name": WORKFLOW_NAME,
+                "workflow": [
+                    {"id": "publish", "agent": GITLAB_AGENT,
+                     "outputs": ["branch", "project"]},
+                    {"id": "open-mr", "type": "bridge",
+                     "action": "create-merge-request",
+                     "depends": "publish.Succeeded",
+                     "inputs": {"project": "{{steps.publish.outputs.project}}",
+                                "source_branch": "{{steps.publish.outputs.branch}}",
+                                "target_branch": "main",
+                                "title": "ALCOVE-SUITE-WORKFLOW-FIXTURE draft merge request",
+                                "draft": True}},
+                ]}], "count": 1})
+            return
+        if self.path.startswith("/api/v1/workflow-runs/"):
+            run_id = self.path.split("/")[4].split("?")[0]
+            rest = self.path.split("?")[0].split("/", 5)
+            if len(rest) > 5 and rest[5] == "cancel":
+                self._json(404, {"error": "cancel is POST only"})
+                return
+            run = self.server.workflow_runs.get(run_id)
+            if run is None:
+                self._json(404, {"error": "workflow run not found"})
+                return
+            self._json(200, {
+                "workflow_run": materialize_workflow_run(run),
+                "steps": workflow_steps(run)})
             return
         self._json(404, {"error": "not found: " + self.path})
 
@@ -774,13 +987,40 @@ class Handler(BaseHTTPRequestHandler):
             state_line({"event": "cred-create", "name": cred["name"], "id": cid})
             self._json(201, cred)
             return
+        if self.path == "/api/v1/workflow-runs":
+            req = json.loads(body)
+            if req.get("workflow_id") != WORKFLOW_ID:
+                self._json(500, {"error": "workflow not found: " +
+                                 str(req.get("workflow_id"))})
+                return
+            run = {"id": str(uuid.uuid4()), "workflow_id": WORKFLOW_ID,
+                   "status": "running", "trigger_type":
+                   req.get("trigger_type", "manual"),
+                   "polls": 0, "branch": "", "mr_opened": False,
+                   "created_at": iso(time.time())}
+            self.server.workflow_runs[run["id"]] = run
+            state_line({"event": "workflow-run", "id": run["id"]})
+            self._json(201, {"id": run["id"], "status": "running",
+                             "workflow_id": WORKFLOW_ID})
+            return
+        if self.path.startswith("/api/v1/workflow-runs/") and \
+                self.path.split("?")[0].endswith("/cancel"):
+            run_id = self.path.split("/")[4].split("?")[0]
+            run = self.server.workflow_runs.get(run_id)
+            if run is None:
+                self._json(404, {"error": "workflow run not found"})
+                return
+            run["status"] = "cancelled"
+            state_line({"event": "workflow-cancel", "id": run_id})
+            self._json(200, {"status": "cancelled", "run_id": run_id})
+            return
         if self.path.startswith("/api/v1/agent-definitions/") and \
                 self.path.endswith("/run"):
             name = self.path.split("/")[4]
             kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
                     EXEC_AGENT: "exec", CRED_AGENT: "cred",
                     K8S_AGENT: "k8scred", OUTBOUND_AGENT: "outbound",
-                    MODEL_AGENT: "model"}.get(name)
+                    MODEL_AGENT: "model", GITLAB_AGENT: "gitlab"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None
             if kind is None:
@@ -902,5 +1142,6 @@ server.attach_time = 0.0
 server.fixture_sessions = {}
 server.fire_at = None
 server.seeded_fixture = load_seeded_fixture()
+server.workflow_runs = {}
 print(server.server_address[1], flush=True)
 server.serve_forever()

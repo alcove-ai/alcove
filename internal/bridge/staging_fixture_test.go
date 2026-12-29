@@ -125,6 +125,33 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 				t.Errorf("outbound fixture must fetch a public endpoint, nothing internal")
 			}
 		},
+		"staging-suite-gitlab.yml": func(a *AgentDefinition) {
+			if a.Executable == nil {
+				t.Fatalf("gitlab fixture has no executable")
+			}
+			if !a.DirectOutbound {
+				t.Errorf("gitlab fixture must set direct_outbound: it authenticates on its own")
+			}
+			// The GitLab target reaches the run through one credential
+			// only; the definition must stay free of any host, project
+			// path or secret.
+			joined := strings.Join(a.Executable.Args, " ")
+			if strings.Contains(joined, "http://") || strings.Contains(joined, "https://") {
+				t.Errorf("gitlab fixture must not hardcode a URL; the target comes from its credential env")
+			}
+			if !strings.Contains(joined, "PRIVATE-TOKEN: $token") {
+				t.Errorf("gitlab fixture must read the token from its credential env, not inline")
+			}
+			if a.Credentials["ALCOVE_SUITE_GITLAB_CRED"] != "alcove-suite-gitlab-test" {
+				t.Errorf("gitlab fixture must map one credential name to the env var, got %v", a.Credentials)
+			}
+			if a.Schedule != nil {
+				t.Errorf("gitlab fixture must not carry a schedule: it is dispatched by the suite and its workflow only")
+			}
+			if !strings.Contains(joined, "alcove-outputs.json") {
+				t.Errorf("gitlab fixture must write the branch and project to the step outputs file")
+			}
+		},
 		"staging-suite-model.yml": func(a *AgentDefinition) {
 			if a.Prompt == "" || a.Executable != nil {
 				t.Errorf("model fixture must be a prompt agent (its dispatch is exactly one model call)")
@@ -168,6 +195,46 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 	for name, def := range agents {
 		if !strings.HasPrefix(def.Name, "alcove-suite-") {
 			t.Errorf("fixture agent %s has name %q outside the alcove-suite- marker prefix", name, def.Name)
+		}
+	}
+}
+
+func TestStagingFixtureWorkflow(t *testing.T) {
+	workflows := parseAllFixtures(t, "workflows", ParseWorkflowDefinition)
+
+	def, ok := workflows["staging-suite-workflow.yml"]
+	if !ok {
+		t.Fatalf("fixture workflow is missing")
+	}
+	if def.Name != "alcove-suite-workflow-fixture" {
+		t.Errorf("workflow fixture name = %q", def.Name)
+	}
+	if len(def.Workflow) != 2 {
+		t.Fatalf("workflow fixture must have exactly the agent step and the bridge step, got %d", len(def.Workflow))
+	}
+	publish, openMR := def.Workflow[0], def.Workflow[1]
+	if publish.Agent != "alcove-suite-gitlab-fixture" || publish.Type == "bridge" {
+		t.Errorf("the first step must be the gitlab fixture agent step, got %+v", publish)
+	}
+	if openMR.Type != "bridge" || openMR.Action != "create-merge-request" {
+		t.Errorf("the second step must be the create-merge-request bridge action, got %+v", openMR)
+	}
+	if openMR.Depends != "publish.Succeeded" {
+		t.Errorf("the bridge step must depend on the agent step succeeding, got %q", openMR.Depends)
+	}
+	// The bridge step consumes a real produced output: the branch the
+	// agent step pushes, and the project it read from its credential.
+	if openMR.Inputs["source_branch"] != "{{steps.publish.outputs.branch}}" {
+		t.Errorf("the bridge step must template the agent step's branch output, got %v", openMR.Inputs["source_branch"])
+	}
+	if openMR.Inputs["project"] != "{{steps.publish.outputs.project}}" {
+		t.Errorf("the bridge step must template the agent step's project output, got %v", openMR.Inputs["project"])
+	}
+	// Nothing internal in the definition: the project comes from the
+	// agent step's output, never a literal.
+	for k, v := range openMR.Inputs {
+		if s, ok := v.(string); ok && (strings.Contains(s, "http://") || strings.Contains(s, "https://")) {
+			t.Errorf("workflow fixture input %s must not hardcode a URL: %q", k, s)
 		}
 	}
 }

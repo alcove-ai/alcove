@@ -16,8 +16,9 @@ branch's own `.alcove/` content is never touched):
 - repository: `https://github.com/alcove-ai/alcove`
 - branch (the whole fixture repo): `staging-suite-fixture`
 
-The branch carries exactly the `.alcove/agents/` directory from this folder
-(and nothing else), so what the Bridge clones and syncs is only the fixture.
+The branch carries exactly the `.alcove/` directory from this folder (agents,
+workflows and repo groups; nothing else), so what the Bridge clones and syncs
+is only the fixture.
 The syncer clones with `--depth=1 --branch`, so the branch's history does not
 travel with it.
 
@@ -118,13 +119,39 @@ no schedules, so nothing fires on its own until the suite dispatches it:
 - `repo-groups/staging-suite-fixture-group.yml` -- line 8 (checks out
   alcove-ai/alcove-tests, the project's public test-fixture repository; never
   a team repository).
+- `agents/staging-suite-model.yml` -- line 5 (a minimal prompt agent with no
+  dev container and no repo group, so its dispatch is exactly one model call
+  through the Gate proxy; the check reads the proxy log to prove it).
+- `agents/staging-suite-gitlab.yml` -- line 6 (a `direct_outbound` executable
+  agent that pushes a marker commit to the throwaway GitLab test project
+  through its API, authenticating with the suite's test token, and writes the
+  branch and project to `/tmp/alcove-outputs.json` as step outputs). The
+  GitLab host, project path and token never appear in the fixture: they reach
+  the run only through the agent's credential (`alcove-suite-gitlab-test`),
+  provisioned as test data by whoever runs the suite.
+- `workflows/staging-suite-workflow.yml` -- line 7 (the line 6 agent as its
+  first step, then a `create-merge-request` bridge step that templates the
+  step's real `branch` and `project` outputs to open a draft merge request
+  in the same throwaway project).
 
-The line 7 workflow is deliberately absent: its agent step pushes a branch
-to the throwaway GitLab project from line 6 and its bridge step opens the
-draft merge request from that branch, so it arrives together with the line 6
-fixture, tested against the fake Bridge, rather than targeting GitHub (where
-`create-merge-request` needs a branch that exists and the suite holds no
-write access anyway).
+The line 6 and 7 checks need the throwaway GitLab test project's settings,
+which reach the suite only through environment variables and SKIP while they
+are unset:
+
+```
+ALCOVE_SUITE_GITLAB_URL       the GitLab instance's base URL
+ALCOVE_SUITE_GITLAB_TOKEN     the test token (masked out of all output)
+ALCOVE_SUITE_GITLAB_PROJECT   the throwaway project's path
+ALCOVE_SUITE_GITLAB_RUN_WAIT  seconds to wait for the agent run (default: 600)
+```
+
+Both checks clean up after themselves: the pushed branch and the draft merge
+request are deleted from the throwaway project, and the fixture sessions are
+removed from the install. The project itself is the suite's own test data,
+provisioned and retired outside the suite; no team repository is ever
+touched. Both checks are exercised end to end against the fake Bridge and a
+fake GitLab in `staging-tests/test.sh` before they ever run against a real
+install.
 
 Everything uses the `alcove-suite-` marker prefix (agent names) or
 `ALCOVE-SUITE-` transcript markers, so the suite -- and anyone reading the

@@ -1,0 +1,53 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# lines 6 and 7: a run that publishes a commit to a GitLab repo, and the
+# workflow fixture's agent step). Test data only; it lives on the throwaway
+# fixture branch of the public alcove repository.
+#
+# The GitLab target is a throwaway test project (goal: created as test
+# data, deleted afterwards). Its URL, project path and token never appear
+# here: the definition maps one credential name to one env var, and a
+# direct_outbound executable receives the credential's raw value
+# (dispatcher GetRawCredential). The credential's value is a JSON object
+# {"url": ..., "project": ..., "token": ...} provisioned as test data;
+# this file stays free of any host, project or secret.
+#
+# The script needs no git: it creates the commit through the GitLab
+# commits API on a new marker-named branch off main, echoes markers for
+# the suite, and writes the branch and project to the step outputs file
+# so the fixture workflow's bridge action consumes a real produced
+# output. The suite matches runs, transcript lines, branches and commit
+# messages by the fixed marker below; never change the name or markers
+# without updating staging-tests/run.sh.
+name: alcove-suite-gitlab-fixture
+description: >-
+  Staging-suite fixture: pushes a marker commit to the throwaway GitLab
+  test project through the API. Test data for the staging suite; not a
+  real agent.
+executable:
+  url: /bin/sh
+  args:
+    - -c
+    - >-
+      set -eu;
+      cred="$ALCOVE_SUITE_GITLAB_CRED";
+      url=$(printf '%s' "$cred" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
+      project=$(printf '%s' "$cred" | sed -n 's/.*"project"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
+      token=$(printf '%s' "$cred" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p');
+      rand=$(tr -dc 'a-f0-9' </dev/urandom | head -c 12);
+      branch="alcove-suite-gitlab-$rand";
+      echo "ALCOVE-SUITE-GITLAB-FIXTURE start host=$(cat /etc/hostname)";
+      code=$(curl -sS -o /tmp/commit.json -w '%{http_code}' -X POST
+      -H "PRIVATE-TOKEN: $token"
+      "$url/api/v4/projects/$project/repository/commits"
+      --data-urlencode "branch=$branch"
+      --data-urlencode "start_branch=main"
+      --data-urlencode "commit_message=ALCOVE-SUITE-GITLAB-FIXTURE $rand"
+      --data-urlencode "actions=[{\"action\":\"create\",\"file_path\":\"suite-marker-$rand.txt\",\"content\":\"$rand\"}]");
+      echo "ALCOVE-SUITE-GITLAB-FIXTURE push code=$code branch=$branch";
+      case "$code" in 2*) ;; *) cat /tmp/commit.json; exit 9 ;; esac;
+      printf '{"branch":"%s","project":"%s"}\n' "$branch" "$project" > /tmp/alcove-outputs.json;
+      echo "ALCOVE-SUITE-GITLAB-FIXTURE done"
+credentials:
+  ALCOVE_SUITE_GITLAB_CRED: alcove-suite-gitlab-test
+direct_outbound: true
+timeout: 300

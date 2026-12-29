@@ -93,6 +93,8 @@ assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
 assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 9 skipped"
+assert_in  "pass: line 6 skipped" "REPORT: SKIP gitlab-publish"
+assert_in  "pass: line 7 skipped" "REPORT: SKIP workflow-run"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
 assert_in  "pass: line 4a skipped" "REPORT: SKIP credential-run"
 assert_in  "pass: line 4b skipped" "REPORT: SKIP k8s-cred-run"
@@ -638,7 +640,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 2 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 4 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -1161,6 +1163,142 @@ run_case "line 5 off the list: an empty proxy log decides" 1 \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
 assert_in  "model off list: reported" "REPORT: FAIL model-call"
 assert_not_in "model off list: no tag" "REPORT: FAIL model-call (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# --- lines 6 and 7: GitLab publish and the workflow with a bridge action ----
+#
+# Both checks need the throwaway GitLab test project, so each case starts
+# a fake GitLab (fake_gitlab.py) next to the fake Bridge and hands both
+# of them the same URL, token and project the suite gets: the fake
+# Bridge's fixture run and workflow simulation publish through the same
+# API the real ones use, so the suite's read-back and cleanup logic runs
+# end to end. Both checks SKIP without the settings, which the pass route
+# above already asserts.
+
+# run_gl_case NAME EXPECTED_EXIT [extra env assignments...] — run_case
+# plus a fake GitLab. The GitLab's event log lands in $glevents.
+run_gl_case() {
+  local name="$1" want="$2"
+  shift 2
+  work="$(mktemp -d)"
+  out="$work/out"
+  events="$work/events"
+  glevents="$work/glevents"
+  : > "$events"
+  : > "$glevents"
+  port_file="$work/port"
+  gl_port_file="$work/glport"
+  env FAKE_STATE_FILE="$glevents" FAKE_PORT=0 "$@" \
+    python3 "$here/fake_gitlab.py" > "$gl_port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$gl_port_file" ] && break
+    sleep 0.1
+  done
+  glport="$(cat "$gl_port_file")"
+  env FAKE_STATE_FILE="$events" FAKE_PORT=0 \
+      FAKE_GITLAB_URL="http://127.0.0.1:$glport" \
+      "${SCHED_ENV[@]}" "$@" \
+    python3 "$here/fake_bridge.py" > "$port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$port_file" ] && break
+    sleep 0.1
+  done
+  port="$(cat "$port_file")"
+  env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+      ALCOVE_EXPECTED_VERSION="9.9.9" \
+      ALCOVE_STAGING_TEST_USERNAME="suite" \
+      ALCOVE_STAGING_TEST_PASSWORD="s3cret-p4ssw0rd" \
+      ALCOVE_SUITE_LOGIN_TIMEOUT=5 \
+      ALCOVE_SUITE_REQUEST_TIMEOUT=5 \
+      ALCOVE_SUITE_TASK_TIMEOUT=2 \
+      ALCOVE_SUITE_WAIT_TIMEOUT=3 \
+      ALCOVE_SUITE_POLL_INTERVAL=0.2 \
+      ALCOVE_SUITE_GITLAB_URL="http://127.0.0.1:$glport" \
+      ALCOVE_SUITE_GITLAB_TOKEN="alcove-suite-gitlab-test-token" \
+      ALCOVE_SUITE_GITLAB_PROJECT="alcove-suite/throwaway" \
+      ALCOVE_SUITE_GITLAB_RUN_WAIT=6 \
+      "${SCHED_ENV[@]}" \
+      "$@" \
+      bash "$here/run.sh" > "$out" 2>&1
+  got=$?
+  if [ "$got" != "$want" ]; then
+    bad "$name: run.sh exited $got, want $want"
+    sed 's/^/    /' "$out"
+  else
+    ok "$name (exit $got)"
+  fi
+}
+
+run_gl_case "line 6: gitlab publish pass (decide)" 0 \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l6a"
+assert_in  "line 6: pass reported" "REPORT: PASS gitlab-publish"
+assert_in  "line 6: wording" "read back, branch deleted"
+assert_in  "line 6: fixture dispatched" '"event": "agent-run", "agent": "alcove-suite-gitlab-fixture"' "$events"
+assert_in  "line 6: commit landed" '"event": "commit"' "$glevents"
+assert_in  "line 6: branch deleted" '"event": "branch-delete"' "$glevents"
+assert_in  "line 6: run deleted" '"event": "delete"' "$events"
+assert_not_in "line 6: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# A refused push makes the run record error 9: report only, and the
+# branch cleanup is skipped (there is no branch).
+run_gl_case "line 6: a refused push fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_GITLAB_MODE=push-refused \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l6b"
+assert_in  "line 6 refused: reported" "REPORT: FAIL gitlab-publish"
+assert_in  "line 6 refused: report-only tag" "REPORT: FAIL gitlab-publish (report only)"
+assert_in  "line 6 refused: wording" "returned HTTP 400"
+kill "$fake_pid" 2>/dev/null
+
+run_gl_case "line 7: workflow pass (decide)" 0 \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7a"
+assert_in  "line 7: pass reported" "REPORT: PASS workflow-run"
+assert_in  "line 7: wording" "the output reached the bridge step"
+assert_in  "line 7: run started" '"event": "workflow-run"' "$events"
+assert_in  "line 7: agent step published" '"event": "workflow-publish"' "$events"
+assert_in  "line 7: bridge action opened the MR" '"event": "workflow-open-mr", "branch": "alcove-suite-gitlab-' "$events"
+assert_in  "line 7: MR in the project" '"event": "merge-request"' "$glevents"
+assert_in  "line 7: MR closed and deleted" '"event": "merge-request-delete"' "$glevents"
+assert_in  "line 7: branch deleted" '"event": "branch-delete"' "$glevents"
+assert_not_in "line 7: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# The bridge action failing (no MR) fails the check even though the
+# workflow run itself completed.
+run_gl_case "line 7: a failed bridge action fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-mr \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7b"
+assert_in  "line 7 no-mr: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 no-mr: report-only tag" "REPORT: FAIL workflow-run (report only)"
+assert_in  "line 7 no-mr: wording" "the bridge step did not succeed"
+kill "$fake_pid" 2>/dev/null
+
+# An agent step that produces no outputs means the bridge step consumed
+# nothing: the check fails on the missing branch output.
+run_gl_case "line 7: no outputs passed on fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-output \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7c"
+assert_in  "line 7 no-output: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 no-output: wording" "produced no branch output"
+kill "$fake_pid" 2>/dev/null
+
+# A run that never ends is cancelled by the check, then fails.
+run_gl_case "line 7: a stuck run is cancelled and fails" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_HANG=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7d"
+assert_in  "line 7 stuck: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 stuck: wording" "ended as 'stuck'"
+assert_in  "line 7 stuck: cancelled" '"event": "workflow-cancel"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------
