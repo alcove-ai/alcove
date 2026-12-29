@@ -221,9 +221,11 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # v0.63.26 proved them on the real staging (the promoter's staging run
 # of that release: timeout run recorded "timeout" at 182 s end to end,
 # fail run "error" with exit code 7, both transcripts read after a fresh
-# sign-in). ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties
-# it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
+# sign-in). executable-run came off after v0.63.28 proved it there (the
+# exec fixture ran as a pod with its args and env in the transcript).
+# ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
+# tests can prove the off-the-list behaviour.
+report_only="${ALCOVE_SUITE_REPORT_ONLY-credential-run k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and

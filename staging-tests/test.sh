@@ -917,15 +917,14 @@ kill "$fake_pid" 2>/dev/null
 # that never saw its args, one that never saw its env, and the check
 # coming off the list.
 
-run_case "line 3: exec run recorded as error fails" 0 \
+run_case "line 3: exec run recorded as error fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_RECORDS=error \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3a"
 assert_in  "exec wrong state: reported" "REPORT: FAIL executable-run"
-assert_in  "exec wrong state: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec wrong state: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec wrong state: wording" "recorded 'error', want 'completed'"
-assert_in  "exec wrong state: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 # The failure detail: the recorded state and exit code, plus the transcript
 # and proxy-log tails, all printed before finish() deletes the failed run.
 assert_in  "exec wrong state: recorded state in detail" "FAIL-DETAIL executable-run: session"
@@ -936,51 +935,49 @@ assert_in  "exec wrong state: proxy-log tail in detail" "FAIL-DETAIL executable-
 assert_in  "exec wrong state: proxy-log tail content" "proxy saw one request from"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 3: transcript without the args fails" 0 \
+run_case "line 3: transcript without the args fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-args \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3b"
 assert_in  "no args: reported" "REPORT: FAIL executable-run"
-assert_in  "no args: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "no args: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "no args: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE arg: --marker'"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 3: transcript without the env fails" 0 \
+run_case "line 3: transcript without the env fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-env \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3c"
 assert_in  "no env: reported" "REPORT: FAIL executable-run"
-assert_in  "no env: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "no env: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "no env: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_FIXTURE_ENV=alcove-suite-exec-env-marker'"
 kill "$fake_pid" 2>/dev/null
 
 # A completed run that records a non-zero exit code fails the check the
-# same report-only way: the fake serves "completed" with exit code 9.
-run_case "line 3: exec run completed with exit code 9 fails" 0 \
+# same deciding way: the fake serves "completed" with exit code 9.
+run_case "line 3: exec run completed with exit code 9 fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_EXIT=9 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3e"
 assert_in  "exec exit code: reported" "REPORT: FAIL executable-run"
-assert_in  "exec exit code: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec exit code: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec exit code: wording" "exit code \"exit_code\":9, want 0"
-assert_in  "exec exit code: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 kill "$fake_pid" 2>/dev/null
 
 # A detail that 404s after the run finished: the wait saw the terminal
 # state once, then the verify read is refused, and the check fails.
-run_case "line 3: detail gone after the run finished fails" 0 \
+run_case "line 3: detail gone after the run finished fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_DETAIL=gone \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3f"
 assert_in  "exec detail gone: reported" "REPORT: FAIL executable-run"
-assert_in  "exec detail gone: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec detail gone: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec detail gone: helper wording" "detail of"
 assert_in  "exec detail gone: helper wording 2" "returned 404: {\"error\":\"session not found\"}"
-assert_in  "exec detail gone: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 kill "$fake_pid" 2>/dev/null
 
 # Off the list the same wrong state decides: exit 1, no report-only tag
