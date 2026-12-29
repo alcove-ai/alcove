@@ -125,6 +125,22 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 				t.Errorf("outbound fixture must fetch a public endpoint, nothing internal")
 			}
 		},
+		"staging-suite-model.yml": func(a *AgentDefinition) {
+			if a.Prompt == "" || a.Executable != nil {
+				t.Errorf("model fixture must be a prompt agent (its dispatch is exactly one model call)")
+			}
+			// No dev container and no repo group: anything else in the
+			// run would make the proxy-log assertion ambiguous.
+			if a.DevContainer != nil || a.RepoGroup != "" {
+				t.Errorf("model fixture must have no dev container and no repo group")
+			}
+			if !strings.Contains(a.Prompt, "ALCOVE-SUITE-MODEL-FIXTURE") {
+				t.Errorf("model fixture prompt must carry the suite marker")
+			}
+			if a.Schedule != nil {
+				t.Errorf("model fixture must not carry a schedule: it is dispatched by the suite only")
+			}
+		},
 		"staging-suite-prompt.yml": func(a *AgentDefinition) {
 			if a.Prompt == "" || a.Executable != nil {
 				t.Errorf("prompt fixture must be a prompt agent")

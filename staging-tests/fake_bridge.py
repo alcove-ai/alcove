@@ -80,7 +80,15 @@ by environment variables, so the tests can cover pass and every failure path:
                         env line) — to break what the exec check guards
   FAKE_EXEC_EXIT       exit code the exec run records (default 0), so the
                         check's exit-code assertion can be proven red
-  FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
+  FAKE_OUTBOUND_STATUS the HTTP status the outbound fixture's fetch
+                      reports (default 200); anything but 2xx/3xx fails
+                      the suite's check
+FAKE_MODEL_RECORDS   status the model run records instead of "completed"
+FAKE_MODEL_TRANSCRIPT "no-marker" (the model answer carries no marker
+                      line), like FAKE_EXEC_TRANSCRIPT
+FAKE_PROXY_LOG       "empty" to answer the proxy-log endpoint with no
+                      events (the call bypassed the Gate)
+FAKE_EXEC_DETAIL     "gone" (the detail endpoint 404s for the exec run
                         once its terminal state has been served once) —
                         the run finished, then its detail is unreadable
   FAKE_TRANSCRIPT_AFTER "gone" (transcript endpoint 404s and the detail
@@ -148,6 +156,10 @@ EXEC_ENV_MARKER = "alcove-suite-exec-env-marker"
 CRED_AGENT = "alcove-suite-cred-fixture"
 K8S_AGENT = "alcove-suite-k8scred-fixture"
 CRED_NAME = "alcove-suite-cred-fixture"
+OUTBOUND_AGENT = "alcove-suite-outbound-fixture"
+OUTBOUND_MARKER = "ALCOVE-SUITE-OUTBOUND-FIXTURE"
+MODEL_AGENT = "alcove-suite-model-fixture"
+MODEL_MARKER = "ALCOVE-SUITE-MODEL-FIXTURE"
 
 
 def agent_run_transcript(kind, task_id, cred_value=None):
@@ -164,6 +176,15 @@ def agent_run_transcript(kind, task_id, cred_value=None):
         return "ALCOVE-SUITE-TIMEOUT-FIXTURE start host=alcove-task-%s-abcde" % task_id
     if kind == "fail":
         return "ALCOVE-SUITE-FAIL-FIXTURE host=alcove-task-%s-abcde" % task_id
+    if kind == "outbound":
+        status = env("FAKE_OUTBOUND_STATUS", "200") or "200"
+        return "%s start host=alcove-task-%s-abcde\n%s status=%s" % (
+            OUTBOUND_MARKER, task_id, OUTBOUND_MARKER, status)
+    if kind == "model":
+        answer = "%s done" % MODEL_MARKER
+        if env("FAKE_MODEL_TRANSCRIPT") == "no-marker":
+            answer = "I forgot the line I was told to print."
+        return answer
     host = "%s host=alcove-task-%s-abcde" % (EXEC_MARKER, task_id)
     args = "".join("\n%s arg: %s" % (EXEC_MARKER, a)
                    for a in ("--marker", EXEC_MARKER, "arg-one"))
@@ -227,6 +248,12 @@ def materialize_agent_run(sess):
     elif out["kind"] == "k8scred":
         out["status"] = env("FAKE_K8S_CRED_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_K8S_CRED_EXIT", "0") or 0)
+    elif out["kind"] == "model":
+        out["status"] = env("FAKE_MODEL_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_MODEL_EXIT", "0") or 0)
+    elif out["kind"] == "outbound":
+        out["status"] = env("FAKE_OUTBOUND_RECORDS", "completed") or "completed"
+        out["exit_code"] = int(env("FAKE_OUTBOUND_EXIT", "0") or 0)
     else:
         out["status"] = env("FAKE_FAIL_RECORDS", "error") or "error"
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
@@ -551,13 +578,25 @@ class Handler(BaseHTTPRequestHandler):
             # log after the run already finished failing, and its read must
             # not disturb the poll-counting the checks around it rely on.
             sess = self.server.agent_runs.get(sid)
-            if sess is not None:
-                self._json(200, {"session_id": sid, "proxy_log": [
-                    {"ts": "2026-12-28T19:49:00Z", "line":
-                     f"proxy saw one request from {sess['task_id']}"}
-                ]})
+            if sess is None:
+                self._json(404, {"error": "session or proxy log not found"})
                 return
-            self._json(404, {"error": "session or proxy log not found"})
+            # The model-call check (goal line 5) reads the same endpoint
+            # for the Gate-side proof of its model call: an events list,
+            # empty-able through FAKE_PROXY_LOG for its red case. The
+            # proxy_log line keeps the fail_detail tail assertion.
+            events = []
+            if env("FAKE_PROXY_LOG") != "empty":
+                events = [{"type": "http_request", "method": "POST",
+                           "host": "model.provider.invalid",
+                           "path": "/v1/messages", "enforced": False,
+                           "timestamp": sess["started_at"]}]
+            self._json(200, {"session_id": sid, "events": events,
+                             "proxy_log": [
+                {"ts": "2026-12-28T19:49:00Z", "line":
+                 f"proxy saw one request from {sess['task_id']}"}
+            ]})
+            return
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
@@ -740,7 +779,8 @@ class Handler(BaseHTTPRequestHandler):
             name = self.path.split("/")[4]
             kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
                     EXEC_AGENT: "exec", CRED_AGENT: "cred",
-                    K8S_AGENT: "k8scred"}.get(name)
+                    K8S_AGENT: "k8scred", OUTBOUND_AGENT: "outbound",
+                    MODEL_AGENT: "model"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None
             if kind is None:

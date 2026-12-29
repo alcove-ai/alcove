@@ -169,6 +169,22 @@ k8s_secret_ref="${ALCOVE_SUITE_K8S_SECRET_REF:-}"
 k8s_cred_value="${ALCOVE_SUITE_K8S_CRED_VALUE:-}"
 cred_run_wait="${ALCOVE_SUITE_CRED_RUN_WAIT:-600}"
 k8s_run_wait="${ALCOVE_SUITE_K8S_RUN_WAIT:-600}"
+
+# Line-5 settings. The outbound fixture (a direct_outbound executable
+# fetching a public file) comes from the same fixture repository, so it
+# is gated on the same settings and SKIPs when they are unset. The
+# model-call fixture is a minimal prompt agent: one model call through
+# the Gate proxy in monitor mode and nothing else. It needs a model
+# provider credential provisioned for the test user (goal line 4), so
+# the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none; the
+# name is only used in the skip line, never the credential itself.
+outbound_agent="alcove-suite-outbound-fixture"  # direct_outbound executable run
+model_agent="alcove-suite-model-fixture"        # one model call through the Gate
+outbound_marker="ALCOVE-SUITE-OUTBOUND-FIXTURE" # the outbound fixture prints this
+model_marker="ALCOVE-SUITE-MODEL-FIXTURE"       # the model fixture must print this
+model_credential="${ALCOVE_SUITE_MODEL_CREDENTIAL:-}"
+outbound_run_wait="${ALCOVE_SUITE_OUTBOUND_RUN_WAIT:-600}"
+model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
 # Checks that report but do not decide yet (see the header). A check
 # comes off this list in a one-line change once it has passed against
 # the real staging. timeout-failure and transcripts came off after
@@ -177,7 +193,7 @@ k8s_run_wait="${ALCOVE_SUITE_K8S_RUN_WAIT:-600}"
 # fail run "error" with exit code 7, both transcripts read after a fresh
 # sign-in). ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties
 # it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run outbound model-call}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -1732,6 +1748,146 @@ else
     report PASS k8s-cred-run "the k8s-secret test key reached the run verbatim, then the run deleted"
   else
     check_failed k8s-cred-run
+  fi
+fi
+
+# 14. A direct_outbound run reaches an external endpoint directly (goal
+# line 5). The outbound fixture sets direct_outbound: true (its download
+# cannot pass the Gate's allowlist either), fetches a public file and
+# prints the HTTP status. The check asserts the run recorded completed
+# with exit code 0 and its transcript carries the status line (a 2xx or
+# 3xx proves the request left the pod and came back) plus the
+# pod-hostname proof. Report only for now: it starts on the list and
+# comes off once it has passed on the real staging.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP outbound "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line5out_ok=1
+  outbound_session=""
+  if outbound_session="$(agent_run outbound "$outbound_agent")"; then
+    owned_agent_ids="$owned_agent_ids $outbound_session:outbound"
+    if agent_wait_terminal outbound "$outbound_session" "$outbound_run_wait" && \
+       verify_session_state outbound "$outbound_session" completed "$outbound_marker start" 0; then
+      if ! request GET "/api/v1/sessions/$outbound_session"; then
+        report FAIL outbound "detail of $outbound_session unreachable: see above"
+        line5out_ok=0
+      elif [ "$code" != "200" ]; then
+        report FAIL outbound "detail of $outbound_session returned $code: $body"
+        line5out_ok=0
+      else
+        status_line="$(printf '%s' "$body" | grep -o "$outbound_marker status=[0-9]*" | head -1)"
+        status="${status_line##*status=}"
+        case "$status" in
+          2*|3*) ;;
+          "")
+            report FAIL outbound "transcript of $outbound_session carries no $outbound_marker status= line (the request never returned)"
+            line5out_ok=0
+            ;;
+          *)
+            report FAIL outbound "the outbound fetch returned HTTP $status, want 2xx or 3xx"
+            line5out_ok=0
+            ;;
+        esac
+      fi
+    else
+      report FAIL outbound "the outbound run did not record completed: see above"
+      line5out_ok=0
+    fi
+  else
+    report FAIL outbound "could not dispatch the outbound fixture: see above"
+    line5out_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line5out_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$outbound_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL outbound "delete of $outbound_session returned $code: $body"
+      line5out_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $outbound_session:outbound/}"
+      owned_agent_ids="${owned_agent_ids/$outbound_session:outbound/}"
+    fi
+  fi
+  if [ "$line5out_ok" = 1 ]; then
+    report PASS outbound "the direct_outbound fixture fetched a public endpoint ($status) from a pod, then deleted"
+  else
+    check_failed outbound
+  fi
+fi
+
+# 15. A model call through the Gate proxy in monitor mode (goal line 5).
+# The model fixture is a minimal prompt agent: its dispatch is exactly
+# one model call, and monitor mode means the Gate logs the call without
+# enforcing anything. Two assertions: the run's result (completed, exit
+# code 0, the marker line the model was told to print) and the proxy log
+# (the session's proxy-log endpoint answers with at least one event, so
+# the call really went through the Gate). SKIPs while no model provider
+# credential is provisioned for the test user (goal line 4). Report only
+# for now: it starts on the list and comes off once it has passed on the
+# real staging.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP model-call "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$model_credential" ]; then
+  report SKIP model-call "no model provider credential configured (ALCOVE_SUITE_MODEL_CREDENTIAL unset; goal line 4)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line5mod_ok=1
+  model_session=""
+  if model_session="$(agent_run model-call "$model_agent")"; then
+    owned_agent_ids="$owned_agent_ids $model_session:model-call"
+    # The run's result: completed with exit code 0 and the marker line the
+    # model was told to print. No pod-hostname proof here: a prompt run's
+    # transcript is the model's answer, and the model cannot be told to
+    # know the pod's name; the marker line is the whole assertion.
+    if agent_wait_terminal model-call "$model_session" "$model_run_wait" && \
+       request GET "/api/v1/sessions/$model_session" && [ "$code" = "200" ] && \
+       printf '%s' "$body" | grep -q '"status":"completed"' && \
+       printf '%s' "$body" | grep -q "\"exit_code\":0" && \
+       printf '%s' "$body" | grep -qF "$model_marker done"; then
+      # The proxy log is the Gate-side proof: at least one event for this
+      # session means the model call was routed and logged (monitor mode
+      # logs everything and blocks nothing). An empty log with a completed
+      # run means the call bypassed the Gate, which is exactly what this
+      # check exists to catch.
+      if ! request GET "/api/v1/sessions/$model_session/proxy-log"; then
+        report FAIL model-call "proxy log of $model_session unreachable: see above"
+        line5mod_ok=0
+      elif [ "$code" != "200" ]; then
+        report FAIL model-call "proxy log of $model_session returned $code: $body"
+        line5mod_ok=0
+      elif ! printf '%s' "$body" | grep -q '"type"'; then
+        report FAIL model-call "proxy log of $model_session is empty (no Gate event for the model call)"
+        line5mod_ok=0
+      fi
+    else
+      report FAIL model-call "the model run did not record completed with its marker: see above"
+      line5mod_ok=0
+    fi
+  else
+    report FAIL model-call "could not dispatch the model fixture: see above"
+    line5mod_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line5mod_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$model_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL model-call "delete of $model_session returned $code: $body"
+      line5mod_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $model_session:model-call/}"
+      owned_agent_ids="${owned_agent_ids/$model_session:model-call/}"
+    fi
+  fi
+  if [ "$line5mod_ok" = 1 ]; then
+    report PASS model-call "the model fixture completed through the Gate (run result and proxy log agree), then deleted"
+  else
+    check_failed model-call
   fi
 fi
 

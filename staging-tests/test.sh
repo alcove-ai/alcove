@@ -92,10 +92,12 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 7 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 9 skipped"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
 assert_in  "pass: line 4a skipped" "REPORT: SKIP credential-run"
 assert_in  "pass: line 4b skipped" "REPORT: SKIP k8s-cred-run"
+assert_in  "pass: line 5 outbound skipped" "REPORT: SKIP outbound"
+assert_in  "pass: line 5 model-call skipped" "REPORT: SKIP model-call"
 assert_in  "pass: line 9 skipped" "REPORT: SKIP timeout-failure"
 assert_in  "pass: line 10 skipped" "REPORT: SKIP transcripts"
 assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
@@ -268,11 +270,13 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 12 passed, 0 failed, 1 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 2 skipped"
 assert_in  "schedule: cred check passed" "REPORT: PASS credential-run"
 assert_in  "schedule: cred created" '"event": "cred-create"' "$events"
 assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
 assert_in  "schedule: k8s check skipped" "REPORT: SKIP k8s-cred-run"
+assert_in  "schedule: outbound passed with the fixture repo" "REPORT: PASS outbound"
+assert_in  "schedule: model-call skipped without a credential" "REPORT: SKIP model-call"
 assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
 assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
 if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
@@ -1059,7 +1063,7 @@ run_case "line 4: k8s-secret credential reaches the run" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
 assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
-assert_in  "k8s: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 0 skipped"
+assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 1 skipped"
 assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
@@ -1076,6 +1080,87 @@ assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
 assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
 assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CRED=alcove-suite-k8s-expected"
 assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 5: direct_outbound and a model call through the Gate -------------
+#
+# Both new checks ride the SCHED_ENV fixture-repo settings (the outbound
+# agent comes from the same fixture repository). The model-call check also
+# needs ALCOVE_SUITE_MODEL_CREDENTIAL to name a provisioned credential
+# (goal line 4); without it the check SKIPs, which the schedule cases
+# above already assert. Both are report only by default, so their
+# failures below exit 0 and carry the tag.
+
+run_case "line 5: outbound pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5a"
+assert_in  "outbound: pass reported" "REPORT: PASS outbound"
+assert_in  "outbound: wording" "fetched a public endpoint (200)"
+assert_in  "outbound: dispatched" '"event": "agent-run", "agent": "alcove-suite-outbound-fixture"' "$events"
+assert_in  "outbound: deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# A non-2xx/3xx status from the fetch fails the check, report only.
+run_case "line 5: a blocked fetch fails the outbound check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_OUTBOUND_STATUS=404 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5b"
+assert_in  "outbound 404: reported" "REPORT: FAIL outbound"
+assert_in  "outbound 404: report-only tag" "REPORT: FAIL outbound (report only)"
+assert_in  "outbound 404: wording" "returned HTTP 404"
+kill "$fake_pid" 2>/dev/null
+
+# The model call, with a credential named: completed with the marker and
+# a non-empty proxy log passes; the credential name never appears in the
+# output (it is only a name, but the assertion keeps it that way).
+run_case "line 5: model-call pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5c"
+assert_in  "model: pass reported" "REPORT: PASS model-call"
+assert_in  "model: wording" "through the Gate (run result and proxy log agree)"
+assert_in  "model: dispatched" '"event": "agent-run", "agent": "alcove-suite-model-fixture"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# An empty proxy log with a completed run means the call bypassed the
+# Gate: exactly what the check exists to catch.
+run_case "line 5: an empty proxy log fails the model check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d"
+assert_in  "model empty log: reported" "REPORT: FAIL model-call"
+assert_in  "model empty log: report-only tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model empty log: wording" "proxy log of"
+kill "$fake_pid" 2>/dev/null
+
+# A model answer without the marker line fails the check.
+run_case "line 5: a missing marker fails the model check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_MODEL_TRANSCRIPT=no-marker \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5e"
+assert_in  "model no marker: reported" "REPORT: FAIL model-call"
+assert_in  "model no marker: report-only tag" "REPORT: FAIL model-call (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# Off the list the same empty proxy log decides: exit 1, no tag.
+run_case "line 5 off the list: an empty proxy log decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_REPORT_ONLY="" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
+assert_in  "model off list: reported" "REPORT: FAIL model-call"
+assert_not_in "model off list: no tag" "REPORT: FAIL model-call (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------

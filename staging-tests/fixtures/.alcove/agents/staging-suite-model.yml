@@ -1,0 +1,18 @@
+# Staging-suite fixture agent (goal: staging tests cover real team usage,
+# line 5: a model call routed through the Gate proxy in monitor mode). Test
+# data only; it lives on the throwaway fixture branch of the public alcove
+# repository. A prompt agent with no dev container and no repo group, so a
+# dispatch is exactly one model call through the Gate and nothing else. It
+# needs a model provider credential at run time (provisioned separately,
+# goal line 4); the definition itself is inert until the suite dispatches
+# it, and the suite's check SKIPs while the credential is unset.
+name: alcove-suite-model-fixture
+description: >-
+  Staging-suite fixture: minimal prompt agent whose single model call goes
+  through the Gate proxy in monitor mode. Test data for the staging suite;
+  not a real agent.
+prompt: |
+  You are staging-suite test data. Make no tool calls and touch nothing.
+  Print exactly this line and stop:
+  ALCOVE-SUITE-MODEL-FIXTURE done
+timeout: 300
