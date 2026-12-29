@@ -1090,8 +1090,10 @@ kill "$fake_pid" 2>/dev/null
 # agent comes from the same fixture repository). The model-call check also
 # needs ALCOVE_SUITE_MODEL_CREDENTIAL to name a provisioned credential
 # (goal line 4); without it the check SKIPs, which the schedule cases
-# above already assert. Both are report only by default, so their
-# failures below exit 0 and carry the tag.
+# above already assert. The outbound check decides from the DRILL change
+# (it passed on the real staging in the v0.63.30 run and the drill rides
+# its first deciding release), so its failure below exits 1 with no tag;
+# the model-call check stays report only by default.
 
 run_case "line 5: outbound pass (decide)" 0 \
   "${SCHED_ENV[@]}" \
@@ -1099,19 +1101,20 @@ run_case "line 5: outbound pass (decide)" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5a"
 assert_in  "outbound: pass reported" "REPORT: PASS outbound"
-assert_in  "outbound: wording" "fetched a public endpoint (200)"
+assert_in  "outbound: wording" "fetched a public endpoint (299)"
 assert_in  "outbound: dispatched" '"event": "agent-run", "agent": "alcove-suite-outbound-fixture"' "$events"
 assert_in  "outbound: deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
-# A non-2xx/3xx status from the fetch fails the check, report only.
-run_case "line 5: a blocked fetch fails the outbound check" 0 \
+# A status the DRILL does not accept fails the check, and the check now
+# decides: exit 1, no report-only tag.
+run_case "line 5: a blocked fetch fails the outbound check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_OUTBOUND_STATUS=404 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5b"
 assert_in  "outbound 404: reported" "REPORT: FAIL outbound"
-assert_in  "outbound 404: report-only tag" "REPORT: FAIL outbound (report only)"
+assert_not_in "outbound 404: no report-only tag" "REPORT: FAIL outbound (report only)"
 assert_in  "outbound 404: wording" "returned HTTP 404"
 kill "$fake_pid" 2>/dev/null
 
