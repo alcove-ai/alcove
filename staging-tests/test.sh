@@ -912,6 +912,14 @@ assert_in  "exec wrong state: reported" "REPORT: FAIL executable-run"
 assert_in  "exec wrong state: report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec wrong state: wording" "recorded 'error', want 'completed'"
 assert_in  "exec wrong state: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+# The failure detail: the recorded state and exit code, plus the transcript
+# and proxy-log tails, all printed before finish() deletes the failed run.
+assert_in  "exec wrong state: recorded state in detail" "FAIL-DETAIL executable-run: session"
+assert_in  "exec wrong state: state and exit code" "\"status\":\"error\" \"exit_code\":0"
+assert_in  "exec wrong state: transcript tail in detail" "FAIL-DETAIL executable-run: transcript tail of"
+assert_in  "exec wrong state: transcript tail content" "ALCOVE-SUITE-EXEC-FIXTURE"
+assert_in  "exec wrong state: proxy-log tail in detail" "FAIL-DETAIL executable-run: proxy-log tail of"
+assert_in  "exec wrong state: proxy-log tail content" "proxy saw one request from"
 kill "$fake_pid" 2>/dev/null
 
 run_case "line 3: transcript without the args fails" 0 \
