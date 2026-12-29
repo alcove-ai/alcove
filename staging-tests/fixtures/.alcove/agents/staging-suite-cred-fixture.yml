@@ -24,6 +24,6 @@ executable:
     - ALCOVE-SUITE-EXEC-FIXTURE
     - cred-run
 credentials:
-  ALCOVE_SUITE_STORED_CRED: alcove-suite-cred-fixture
+  ALCOVE_SUITE_STORED_CREDENTIAL: alcove-suite-cred-fixture
 direct_outbound: true
 timeout: 300

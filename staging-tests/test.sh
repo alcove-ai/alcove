@@ -92,10 +92,15 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 7 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 12 skipped"
+assert_in  "pass: line 6 skipped" "REPORT: SKIP gitlab-publish"
+assert_in  "pass: line 7 skipped" "REPORT: SKIP workflow-run"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
 assert_in  "pass: line 4a skipped" "REPORT: SKIP credential-run"
 assert_in  "pass: line 4b skipped" "REPORT: SKIP k8s-cred-run"
+assert_in  "pass: line 5 outbound skipped" "REPORT: SKIP outbound"
+assert_in  "pass: line 5 model-call skipped" "REPORT: SKIP model-call"
+assert_in  "pass: line 8 skipped" "REPORT: SKIP dev-container-run"
 assert_in  "pass: line 9 skipped" "REPORT: SKIP timeout-failure"
 assert_in  "pass: line 10 skipped" "REPORT: SKIP transcripts"
 assert_in  "pass: schedule checks skipped" "REPORT: SKIP schedule-fires"
@@ -268,11 +273,14 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 12 passed, 0 failed, 1 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 5 skipped"
 assert_in  "schedule: cred check passed" "REPORT: PASS credential-run"
 assert_in  "schedule: cred created" '"event": "cred-create"' "$events"
 assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
 assert_in  "schedule: k8s check skipped" "REPORT: SKIP k8s-cred-run"
+assert_in  "schedule: outbound passed with the fixture repo" "REPORT: PASS outbound"
+assert_in  "schedule: model-call skipped without a credential" "REPORT: SKIP model-call"
+assert_in  "schedule: dev-container-run skipped without a credential" "REPORT: SKIP dev-container-run"
 assert_in  "schedule: repos put" '"event": "repos-put"' "$events"
 assert_in  "schedule: fixture entry name" '"alcove-suite-fixture"' "$events"
 if grep -q '^checked_until=' "$sdir/state-a" && grep -q '^version=9.9.9$' "$sdir/state-a"; then
@@ -634,7 +642,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 11 passed, 0 failed, 2 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 12 passed, 0 failed, 6 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -909,15 +917,14 @@ kill "$fake_pid" 2>/dev/null
 # that never saw its args, one that never saw its env, and the check
 # coming off the list.
 
-run_case "line 3: exec run recorded as error fails" 0 \
+run_case "line 3: exec run recorded as error fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_RECORDS=error \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3a"
 assert_in  "exec wrong state: reported" "REPORT: FAIL executable-run"
-assert_in  "exec wrong state: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec wrong state: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec wrong state: wording" "recorded 'error', want 'completed'"
-assert_in  "exec wrong state: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 # The failure detail: the recorded state and exit code, plus the transcript
 # and proxy-log tails, all printed before finish() deletes the failed run.
 assert_in  "exec wrong state: recorded state in detail" "FAIL-DETAIL executable-run: session"
@@ -928,51 +935,49 @@ assert_in  "exec wrong state: proxy-log tail in detail" "FAIL-DETAIL executable-
 assert_in  "exec wrong state: proxy-log tail content" "proxy saw one request from"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 3: transcript without the args fails" 0 \
+run_case "line 3: transcript without the args fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-args \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3b"
 assert_in  "no args: reported" "REPORT: FAIL executable-run"
-assert_in  "no args: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "no args: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "no args: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE arg: --marker'"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 3: transcript without the env fails" 0 \
+run_case "line 3: transcript without the env fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_TRANSCRIPT=no-env \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3c"
 assert_in  "no env: reported" "REPORT: FAIL executable-run"
-assert_in  "no env: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "no env: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "no env: wording" "lacks 'ALCOVE-SUITE-EXEC-FIXTURE env: ALCOVE_SUITE_FIXTURE_ENV=alcove-suite-exec-env-marker'"
 kill "$fake_pid" 2>/dev/null
 
 # A completed run that records a non-zero exit code fails the check the
-# same report-only way: the fake serves "completed" with exit code 9.
-run_case "line 3: exec run completed with exit code 9 fails" 0 \
+# same deciding way: the fake serves "completed" with exit code 9.
+run_case "line 3: exec run completed with exit code 9 fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_EXIT=9 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3e"
 assert_in  "exec exit code: reported" "REPORT: FAIL executable-run"
-assert_in  "exec exit code: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec exit code: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec exit code: wording" "exit code \"exit_code\":9, want 0"
-assert_in  "exec exit code: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 kill "$fake_pid" 2>/dev/null
 
 # A detail that 404s after the run finished: the wait saw the terminal
 # state once, then the verify read is refused, and the check fails.
-run_case "line 3: detail gone after the run finished fails" 0 \
+run_case "line 3: detail gone after the run finished fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_EXEC_DETAIL=gone \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l3f"
 assert_in  "exec detail gone: reported" "REPORT: FAIL executable-run"
-assert_in  "exec detail gone: report-only tag" "REPORT: FAIL executable-run (report only)"
+assert_not_in "exec detail gone: no report-only tag" "REPORT: FAIL executable-run (report only)"
 assert_in  "exec detail gone: helper wording" "detail of"
 assert_in  "exec detail gone: helper wording 2" "returned 404: {\"error\":\"session not found\"}"
-assert_in  "exec detail gone: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
 kill "$fake_pid" 2>/dev/null
 
 # Off the list the same wrong state decides: exit 1, no report-only tag
@@ -994,30 +999,31 @@ kill "$fake_pid" 2>/dev/null
 #
 # The stored-credential check creates its dummy credential through the
 # API before dispatching, so a refused create, a transcript without the
-# value, a leftover credential from a failed pass, and the check coming
-# off the list are all provable red. The k8s-secret variant runs only
+# value, a leftover credential from a failed pass, and the check being
+# off the list are all provable red. The check decides (it passed on the
+# real staging), so its failures exit 1 with no report-only tag. The k8s-secret variant runs only
 # with the runner's settings, and a wrong value in the key fails it.
 
-run_case "line 4: refused credential create fails" 0 \
+run_case "line 4: refused credential create fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_CRED_CREATE_FAIL=500 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4a"
 assert_in  "cred create fail: reported" "REPORT: FAIL credential-run"
-assert_in  "cred create fail: report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_not_in "cred create fail: no report-only tag" "REPORT: FAIL credential-run (report only)"
 assert_in  "cred create fail: wording" "creating the test credential returned 500"
-assert_in  "cred create fail: report-only summary" "REPORT: staging-work report-only checks: 1 failed"
+assert_not_in "cred create fail: no report-only summary" "report-only checks: 1 failed"
 assert_not_in "cred create fail: no run dispatched" '"event": "agent-run", "agent": "alcove-suite-cred-fixture"' "$events"
 kill "$fake_pid" 2>/dev/null
 
-run_case "line 4: transcript without the credential value fails" 0 \
+run_case "line 4: transcript without the credential value fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_CRED_TRANSCRIPT=no-cred \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4b"
 assert_in  "no cred value: reported" "REPORT: FAIL credential-run"
-assert_in  "no cred value: report-only tag" "REPORT: FAIL credential-run (report only)"
-assert_in  "no cred value: wording" "env: ALCOVE_SUITE_STORED_CRED=alcove-suite-cred-"
+assert_not_in "no cred value: no report-only tag" "REPORT: FAIL credential-run (report only)"
+assert_in  "no cred value: wording" "env: ALCOVE_SUITE_STORED_CREDENTIAL=alcove-suite-cred-"
 assert_in  "no cred value: wording 2" "(the stored credential did not reach the run)"
 assert_in  "no cred value: cred still cleaned up" '"event": "cred-delete"' "$events"
 kill "$fake_pid" 2>/dev/null
@@ -1055,11 +1061,11 @@ run_case "line 4: k8s-secret credential reaches the run" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
-  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="alcove-suite-k8s-expected" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
 assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
-assert_in  "k8s: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 0 skipped"
+assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 4 skipped"
 assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
@@ -1069,13 +1075,317 @@ run_case "line 4: wrong k8s-secret value fails" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_K8S_CRED_TRANSCRIPT=wrong \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
-  ALCOVE_SUITE_K8S_CRED_VALUE="alcove-suite-k8s-expected" \
+  ALCOVE_SUITE_K8S_CREDENTIAL_VALUE="alcove-suite-k8s-expected" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4f"
 assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
 assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
-assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CRED=alcove-suite-k8s-expected"
+assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CREDENTIAL=alcove-suite-k8s-expected"
 assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 5: direct_outbound and a model call through the Gate -------------
+#
+# Both new checks ride the SCHED_ENV fixture-repo settings (the outbound
+# agent comes from the same fixture repository). The model-call check also
+# needs ALCOVE_SUITE_MODEL_CREDENTIAL to name a provisioned credential
+# (goal line 4); without it the check SKIPs, which the schedule cases
+# above already assert. Both are report only by default, so their
+# failures below exit 0 and carry the tag.
+
+run_case "line 5: outbound pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5a"
+assert_in  "outbound: pass reported" "REPORT: PASS outbound"
+assert_in  "outbound: wording" "fetched a public endpoint (200)"
+assert_in  "outbound: dispatched" '"event": "agent-run", "agent": "alcove-suite-outbound-fixture"' "$events"
+assert_in  "outbound: deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# A non-2xx/3xx status from the fetch fails the check, report only.
+run_case "line 5: a blocked fetch fails the outbound check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_OUTBOUND_STATUS=404 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5b"
+assert_in  "outbound 404: reported" "REPORT: FAIL outbound"
+assert_in  "outbound 404: report-only tag" "REPORT: FAIL outbound (report only)"
+assert_in  "outbound 404: wording" "returned HTTP 404"
+kill "$fake_pid" 2>/dev/null
+
+# The model call, with a credential named: completed with the marker and
+# a non-empty proxy log passes; the credential name never appears in the
+# output (it is only a name, but the assertion keeps it that way).
+run_case "line 5: model-call pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5c"
+assert_in  "model: pass reported" "REPORT: PASS model-call"
+assert_in  "model: wording" "through the Gate (run result and proxy log agree)"
+assert_in  "model: dispatched" '"event": "agent-run", "agent": "alcove-suite-model-fixture"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# An empty proxy log with a completed run means the call bypassed the
+# Gate: exactly what the check exists to catch.
+run_case "line 5: an empty proxy log fails the model check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d"
+assert_in  "model empty log: reported" "REPORT: FAIL model-call"
+assert_in  "model empty log: report-only tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model empty log: wording" "proxy log of"
+kill "$fake_pid" 2>/dev/null
+
+# A model answer without the marker line fails the check.
+run_case "line 5: a missing marker fails the model check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_MODEL_TRANSCRIPT=no-marker \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5e"
+assert_in  "model no marker: reported" "REPORT: FAIL model-call"
+assert_in  "model no marker: report-only tag" "REPORT: FAIL model-call (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# Off the list the same empty proxy log decides: exit 1, no tag.
+run_case "line 5 off the list: an empty proxy log decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_REPORT_ONLY="" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
+assert_in  "model off list: reported" "REPORT: FAIL model-call"
+assert_not_in "model off list: no tag" "REPORT: FAIL model-call (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 8: a prompt agent in a dev container with a repo group ------------
+#
+# The prompt fixture's answer must carry the start/done markers, the
+# group repo's README head (the checkout proof) and the python line
+# (the dev-container proof). It needs the model credential like the
+# model-call check, and is report only by default.
+
+run_case "line 8: dev-container-run pass (decide)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8a"
+assert_in  "prompt: pass reported" "REPORT: PASS dev-container-run"
+assert_in  "prompt: wording" "ran in its dev container with the repo group's repository"
+assert_in  "prompt: dispatched" '"event": "agent-run", "agent": "alcove-suite-prompt-fixture"' "$events"
+assert_in  "prompt: deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# An answer without the README line means the repo group never reached
+# the run; the check fails, report only.
+run_case "line 8: a missing repo proof fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-repo \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8b"
+assert_in  "prompt no repo: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt no repo: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_in  "prompt no repo: wording" "dev-container and repo-group proofs"
+kill "$fake_pid" 2>/dev/null
+
+# An answer without the python line means the run happened outside the
+# dev container image.
+run_case "line 8: a missing dev-container proof fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-python \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8c"
+assert_in  "prompt no python: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt no python: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# A run recorded as an error fails the check.
+run_case "line 8: an error status fails the check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_RECORDS=error \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8d"
+assert_in  "prompt error: reported" "REPORT: FAIL dev-container-run"
+assert_in  "prompt error: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# --- lines 6 and 7: GitLab publish and the workflow with a bridge action ----
+#
+# Both checks need the throwaway GitLab test project, so each case starts
+# a fake GitLab (fake_gitlab.py) next to the fake Bridge and hands both
+# of them the same URL, token and project the suite gets: the fake
+# Bridge's fixture run and workflow simulation publish through the same
+# API the real ones use, so the suite's read-back and cleanup logic runs
+# end to end. Both checks SKIP without the settings, which the pass route
+# above already asserts.
+
+# run_gl_case NAME EXPECTED_EXIT [extra env assignments...] — run_case
+# plus a fake GitLab. The GitLab's event log lands in $glevents.
+run_gl_case() {
+  local name="$1" want="$2"
+  shift 2
+  work="$(mktemp -d)"
+  out="$work/out"
+  events="$work/events"
+  glevents="$work/glevents"
+  : > "$events"
+  : > "$glevents"
+  port_file="$work/port"
+  gl_port_file="$work/glport"
+  env FAKE_STATE_FILE="$glevents" FAKE_PORT=0 "$@" \
+    python3 "$here/fake_gitlab.py" > "$gl_port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$gl_port_file" ] && break
+    sleep 0.1
+  done
+  glport="$(cat "$gl_port_file")"
+  env FAKE_STATE_FILE="$events" FAKE_PORT=0 \
+      FAKE_GITLAB_URL="http://127.0.0.1:$glport" \
+      "${SCHED_ENV[@]}" "$@" \
+    python3 "$here/fake_bridge.py" > "$port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$port_file" ] && break
+    sleep 0.1
+  done
+  port="$(cat "$port_file")"
+  env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+      ALCOVE_EXPECTED_VERSION="9.9.9" \
+      ALCOVE_STAGING_TEST_USERNAME="suite" \
+      ALCOVE_STAGING_TEST_PASSWORD="s3cret-p4ssw0rd" \
+      ALCOVE_SUITE_LOGIN_TIMEOUT=5 \
+      ALCOVE_SUITE_REQUEST_TIMEOUT=5 \
+      ALCOVE_SUITE_TASK_TIMEOUT=2 \
+      ALCOVE_SUITE_WAIT_TIMEOUT=3 \
+      ALCOVE_SUITE_POLL_INTERVAL=0.2 \
+      ALCOVE_SUITE_GITLAB_URL="http://127.0.0.1:$glport" \
+      ALCOVE_SUITE_GITLAB_TOKEN="alcove-suite-gitlab-test-token" \
+      ALCOVE_SUITE_GITLAB_PROJECT="alcove-suite/throwaway" \
+      ALCOVE_SUITE_GITLAB_RUN_WAIT=6 \
+      "${SCHED_ENV[@]}" \
+      "$@" \
+      bash "$here/run.sh" > "$out" 2>&1
+  got=$?
+  if [ "$got" != "$want" ]; then
+    bad "$name: run.sh exited $got, want $want"
+    sed 's/^/    /' "$out"
+  else
+    ok "$name (exit $got)"
+  fi
+}
+
+run_gl_case "line 6: gitlab publish pass (decide)" 0 \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l6a"
+assert_in  "line 6: pass reported" "REPORT: PASS gitlab-publish"
+assert_in  "line 6: wording" "read back, branch deleted"
+assert_in  "line 6: fixture dispatched" '"event": "agent-run", "agent": "alcove-suite-gitlab-fixture"' "$events"
+assert_in  "line 6: commit landed" '"event": "commit"' "$glevents"
+assert_in  "line 6: branch deleted" '"event": "branch-delete"' "$glevents"
+assert_in  "line 6: run deleted" '"event": "delete"' "$events"
+assert_not_in "line 6: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# A refused push makes the run record error 9: report only, and the
+# branch cleanup is skipped (there is no branch).
+run_gl_case "line 6: a refused push fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_GITLAB_MODE=push-refused \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l6b"
+assert_in  "line 6 refused: reported" "REPORT: FAIL gitlab-publish"
+assert_in  "line 6 refused: report-only tag" "REPORT: FAIL gitlab-publish (report only)"
+assert_in  "line 6 refused: wording" "returned HTTP 400"
+kill "$fake_pid" 2>/dev/null
+
+run_gl_case "line 7: workflow pass (decide)" 0 \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7a"
+assert_in  "line 7: pass reported" "REPORT: PASS workflow-run"
+assert_in  "line 7: wording" "the output reached the bridge step"
+assert_in  "line 7: run started" '"event": "workflow-run"' "$events"
+assert_in  "line 7: agent step published" '"event": "workflow-publish"' "$events"
+assert_in  "line 7: bridge action opened the MR" '"event": "workflow-open-mr", "branch": "alcove-suite-gitlab-' "$events"
+assert_in  "line 7: MR in the project" '"event": "merge-request"' "$glevents"
+assert_in  "line 7: MR closed, never deleted" '"event": "merge-request-close"' "$glevents"
+assert_not_in "line 7: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
+assert_in  "line 7: branch deleted" '"event": "branch-delete"' "$glevents"
+assert_not_in "line 7: token never in output" "alcove-suite-gitlab-test-token"
+# The agent step's own session is deleted by the step's session_id, the
+# engine dispatched it, so the cleanup must reach it (the bridge step
+# opens no session).
+psid="$(grep -o '"event": "workflow-run", "id": "[^"]*", "publish_session": "[^"]*"' "$events" | head -1 | sed 's/.*"publish_session": "//;s/"$//')"
+if [ -z "$psid" ] || ! grep -q "\"event\": \"delete\", \"id\": \"$psid\"" "$events"; then
+  bad "line 7: the agent step's session $psid was not deleted"
+else
+  ok "line 7: agent step session deleted"
+fi
+kill "$fake_pid" 2>/dev/null
+
+# A leftover marker merge request from an earlier run is closed by the
+# sweep; an unrelated open merge request is left alone. Seeded before
+# the run, so the sweep proves it closes everything it matches.
+run_gl_case "line 7: the sweep closes leftover marker merge requests" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_GITLAB_SEED_LEFTOVER=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7e"
+assert_in  "line 7 leftover: pass reported" "REPORT: PASS workflow-run"
+assert_in  "line 7 leftover: leftover closed" '"event": "merge-request-close", "iid": 1,' "$glevents"
+assert_in  "line 7 leftover: run's own MR closed" '"event": "merge-request-close", "iid": 3,' "$glevents"
+assert_not_in "line 7 leftover: unrelated MR untouched" '"event": "merge-request-close", "iid": 2,' "$glevents"
+assert_not_in "line 7 leftover: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
+assert_not_in "line 7 leftover: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# The bridge action failing (no MR) fails the check even though the
+# workflow run itself completed.
+run_gl_case "line 7: a failed bridge action fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-mr \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7b"
+assert_in  "line 7 no-mr: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 no-mr: report-only tag" "REPORT: FAIL workflow-run (report only)"
+assert_in  "line 7 no-mr: wording" "the bridge step did not succeed"
+kill "$fake_pid" 2>/dev/null
+
+# An agent step that produces no outputs means the bridge step consumed
+# nothing: the check fails on the missing branch output.
+run_gl_case "line 7: no outputs passed on fails the check" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-output \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7c"
+assert_in  "line 7 no-output: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 no-output: wording" "produced no branch output"
+kill "$fake_pid" 2>/dev/null
+
+# A run that never ends is cancelled by the check, then fails.
+run_gl_case "line 7: a stuck run is cancelled and fails" 0 \
+  FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_HANG=1 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l7d"
+assert_in  "line 7 stuck: reported" "REPORT: FAIL workflow-run"
+assert_in  "line 7 stuck: wording" "ended as 'stuck'"
+assert_in  "line 7 stuck: cancelled" '"event": "workflow-cancel"' "$events"
+# The cancel route deletes the agent step's session too.
+psid="$(grep -o '"event": "workflow-run", "id": "[^"]*", "publish_session": "[^"]*"' "$events" | head -1 | sed 's/.*"publish_session": "//;s/"$//')"
+if [ -z "$psid" ] || ! grep -q "\"event\": \"delete\", \"id\": \"$psid\"" "$events"; then
+  bad "line 7 stuck: the agent step's session $psid was not deleted"
+else
+  ok "line 7 stuck: agent step session deleted"
+fi
 kill "$fake_pid" 2>/dev/null
 
 # --- a final sanity check on the unreachable case --------------------------

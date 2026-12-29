@@ -2,7 +2,12 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestCategorize(t *testing.T) {
@@ -163,5 +168,51 @@ func TestCheckInstallationInsideSkiff(t *testing.T) {
 	}
 	if len(report.MCPServers) != 1 {
 		t.Errorf("expected 1 MCP server, got %d", len(report.MCPServers))
+	}
+}
+
+// Every credential variable the staging fixtures map must be classified
+// as sensitive. The names are read from the fixtures, so a new one is
+// covered when it lands.
+func TestStagingFixtureCredentialVarsAreSensitive(t *testing.T) {
+	fixtureRoot := filepath.Join("..", "..", "staging-tests", "fixtures", ".alcove")
+
+	// Every credentials: key in every fixture agent definition.
+	entries, err := os.ReadDir(filepath.Join(fixtureRoot, "agents"))
+	if err != nil {
+		t.Fatalf("reading fixture agents: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml")) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(fixtureRoot, "agents", e.Name()))
+		if err != nil {
+			t.Fatalf("reading fixture agent %s: %v", e.Name(), err)
+		}
+		var def struct {
+			Credentials map[string]string `yaml:"credentials"`
+		}
+		if err := yaml.Unmarshal(data, &def); err != nil {
+			t.Fatalf("parsing fixture agent %s: %v", e.Name(), err)
+		}
+		for name := range def.Credentials {
+			if got := classify(name, "sample-value"); got != "sensitive" {
+				t.Errorf("fixture agent %s maps credential env %q, but classify says %q: the value would not be masked", e.Name(), name, got)
+			}
+		}
+	}
+
+	// Every credential variable the fixture executable echoes: the
+	// receiver prints the values its run received, so each name must
+	// classify as sensitive too.
+	script, err := os.ReadFile(filepath.Join(fixtureRoot, "executables", "receiver.sh"))
+	if err != nil {
+		t.Fatalf("reading receiver.sh: %v", err)
+	}
+	for _, m := range regexp.MustCompile(`ALCOVE_SUITE_[A-Z0-9_]*CREDENTIAL[A-Z0-9_]*`).FindAll(script, -1) {
+		if got := classify(string(m), "sample-value"); got != "sensitive" {
+			t.Errorf("receiver.sh echoes credential env %q, but classify says %q: the value would not be masked", m, got)
+		}
 	}
 }

@@ -40,7 +40,7 @@
 #                                mounted into the Bridge pod, for the
 #                                k8s-secret credential check (optional;
 #                                the check SKIPs without it)
-#   ALCOVE_SUITE_K8S_CRED_VALUE  the dummy value that key must carry
+#   ALCOVE_SUITE_K8S_CREDENTIAL_VALUE  the dummy value that key must carry
 # Exit 0 = pass, 1 = fail. Only bash, curl and coreutils are needed, so the
 # runner image stays small.
 #
@@ -158,7 +158,7 @@ exec_run_wait="${ALCOVE_SUITE_EXEC_RUN_WAIT:-600}"
 # runner is told the reference and the expected value:
 # ALCOVE_SUITE_K8S_SECRET_REF is the "<secret-name>/<key>" the fixture
 # agent's k8s-secret: credential reference names, and
-# ALCOVE_SUITE_K8S_CRED_VALUE the dummy value the key must carry. The
+# ALCOVE_SUITE_K8S_CREDENTIAL_VALUE the dummy value the key must carry. The
 # third line-4 run (a model provider call) needs a working model
 # credential on staging and rides the same provisioning question as the
 # line-8 prompt fixture, so it is not part of this check yet.
@@ -166,18 +166,66 @@ cred_agent="alcove-suite-cred-fixture"          # the stored-credential fixture 
 cred_name="alcove-suite-cred-fixture"           # the dummy credential's fixed name
 k8s_agent="alcove-suite-k8scred-fixture"        # the k8s-secret fixture agent
 k8s_secret_ref="${ALCOVE_SUITE_K8S_SECRET_REF:-}"
-k8s_cred_value="${ALCOVE_SUITE_K8S_CRED_VALUE:-}"
+k8s_cred_value="${ALCOVE_SUITE_K8S_CREDENTIAL_VALUE:-}"
 cred_run_wait="${ALCOVE_SUITE_CRED_RUN_WAIT:-600}"
 k8s_run_wait="${ALCOVE_SUITE_K8S_RUN_WAIT:-600}"
+
+# Line-5 settings. The outbound fixture (a direct_outbound executable
+# fetching a public file) comes from the same fixture repository, so it
+# is gated on the same settings and SKIPs when they are unset. The
+# model-call fixture is a minimal prompt agent: one model call through
+# the Gate proxy in monitor mode and nothing else. It needs a model
+# provider credential provisioned for the test user (goal line 4), so
+# the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none; the
+# name is only used in the skip line, never the credential itself.
+outbound_agent="alcove-suite-outbound-fixture"  # direct_outbound executable run
+model_agent="alcove-suite-model-fixture"        # one model call through the Gate
+outbound_marker="ALCOVE-SUITE-OUTBOUND-FIXTURE" # the outbound fixture prints this
+model_marker="ALCOVE-SUITE-MODEL-FIXTURE"       # the model fixture must print this
+model_credential="${ALCOVE_SUITE_MODEL_CREDENTIAL:-}"
+outbound_run_wait="${ALCOVE_SUITE_OUTBOUND_RUN_WAIT:-600}"
+model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
+
+# Line-8 settings. The prompt fixture is a prompt agent with a public
+# dev container image and the fixture repo group (both already in the
+# fixture repository): its answer must prove the run happened inside
+# the dev container (python, which only the image provides) and that
+# the group's repository was checked out (the repo's README). Like the
+# model fixture it needs the model provider credential (goal line 4),
+# so the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none.
+prompt_agent="alcove-suite-prompt-fixture"     # prompt agent in a dev container
+prompt_marker="ALCOVE-SUITE-PROMPT-FIXTURE"    # the prompt fixture prints this
+prompt_repo_needle="# alcove-tests"            # head of the group repo's README
+prompt_run_wait="${ALCOVE_SUITE_PROMPT_RUN_WAIT:-600}"
+
+# Line-6/7 settings. The GitLab fixture pushes a marker commit to a
+# throwaway test project and the workflow fixture's bridge action opens
+# a draft merge request from the branch it produced. The project's URL,
+# path and token are test data provisioned for the suite (goal: created
+# as test data, deleted afterwards); all three reach the checks only
+# through environment settings, never a fixture file, and the checks
+# SKIP while they are unset. The token travels through files, not curl's
+# argument list, and is masked out of all output like the password.
+gitlab_agent="alcove-suite-gitlab-fixture"    # pushes the marker commit
+gitlab_workflow="alcove-suite-workflow-fixture" # the fixture workflow's name
+gitlab_marker="ALCOVE-SUITE-GITLAB-FIXTURE"   # the fixture prints/commits this
+workflow_marker="ALCOVE-SUITE-WORKFLOW-FIXTURE" # the draft MR title carries this
+gitlab_url="${ALCOVE_SUITE_GITLAB_URL:-}"
+gitlab_token="${ALCOVE_SUITE_GITLAB_TOKEN:-}"
+gitlab_project="${ALCOVE_SUITE_GITLAB_PROJECT:-}"
+gitlab_run_wait="${ALCOVE_SUITE_GITLAB_RUN_WAIT:-600}"
+gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # Checks that report but do not decide yet (see the header). A check
 # comes off this list in a one-line change once it has passed against
 # the real staging. timeout-failure and transcripts came off after
 # v0.63.26 proved them on the real staging (the promoter's staging run
 # of that release: timeout run recorded "timeout" at 182 s end to end,
 # fail run "error" with exit code 7, both transcripts read after a fresh
-# sign-in). ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties
-# it) so the tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-executable-run credential-run k8s-cred-run}"
+# sign-in). executable-run came off after v0.63.28 proved it there (the
+# exec fixture ran as a pod with its args and env in the transcript).
+# ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
+# tests can prove the off-the-list behaviour.
+report_only="${ALCOVE_SUITE_REPORT_ONLY-k8s-cred-run outbound model-call gitlab-publish workflow-run dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -230,6 +278,9 @@ mask() {
   fi
   if [ -n "${token:-}" ]; then
     s="${s//"$token"/**REDACTED**}"
+  fi
+  if [ -n "${gitlab_token:-}" ]; then
+    s="${s//"$gitlab_token"/**REDACTED**}"
   fi
   printf '%s' "$s"
 }
@@ -299,6 +350,7 @@ url="$base/api/v1/health"
 bodyfile="$(mktemp)"
 datafile="$(mktemp)"
 authfile="$(mktemp)"
+gitlabauthfile="$(mktemp)"
 
 code="$(curl -sS --max-time 30 -o "$bodyfile" -w '%{http_code}' "$url")" \
   || fail "health endpoint unreachable: $url"
@@ -793,20 +845,14 @@ finish() {
       if [ "$mode" = decide ]; then rc=1; fi
     fi
     # The line-4 dummy credential: created by the check, removed here
-    # when the check did not reach its own cleanup. The delete failure
-    # follows its check's report-only status, like the fixture runs
-    # above: while credential-run is on the list, a credential left
-    # behind cannot block a release.
+    # when the check did not reach its own cleanup. credential-run is a
+    # deciding check, so a credential left behind is a failure that
+    # blocks the release, like any other leftover.
     if [ -n "$owned_cred_id" ]; then
       request DELETE "/api/v1/credentials/$owned_cred_id" || true
       if [ "$code" != "200" ]; then
-        if is_report_only credential-run; then
-          report FAIL cleanup "the test credential was not removed (report only, like the check that owns it: see log above)"
-          report_only_fail 1
-        else
-          report FAIL cleanup "the test credential was not removed (see log above)"
-          if [ "$mode" = decide ]; then rc=1; fi
-        fi
+        report FAIL cleanup "the test credential was not removed (see log above)"
+        if [ "$mode" = decide ]; then rc=1; fi
       fi
     fi
     # The Bridge has no token-revocation endpoint; the token expires on its
@@ -814,7 +860,7 @@ finish() {
     # output by mask() anyway.
     token=""
   fi
-  rm -f "$bodyfile" "$datafile" "$authfile"
+  rm -f "$bodyfile" "$datafile" "$authfile" "$gitlabauthfile"
   echo "REPORT: staging-work checks: $(( ${work_total:-0} - work_failures - work_skips - ${report_only_failures:-0} )) passed, $work_failures failed, $work_skips skipped"
   if [ "${report_only_failures:-0}" -gt 0 ]; then
     echo "REPORT: staging-work report-only checks: $report_only_failures failed (report only: a check not yet proven on the real staging decides nothing yet)"
@@ -1585,8 +1631,8 @@ fi
 # executable echoed into the transcript is exactly the one stored. The
 # run's state must be "completed" with exit code 0. Credential and
 # session are both deleted on the pass route; finish() covers a failed
-# run. Report only for now: it starts on the list and comes off once it
-# has passed on the real staging.
+# run. Deciding: it passed on the real staging and is off the
+# report-only list.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP credential-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1635,8 +1681,8 @@ else
           report FAIL credential-run "detail of $cred_session returned $code: $body"
           line4a_ok=0
         elif ! printf '%s' "$body" | grep -qF \
-          "$exec_marker env: ALCOVE_SUITE_STORED_CRED=$cred_value"; then
-          report FAIL credential-run "transcript of $cred_session lacks '$exec_marker env: ALCOVE_SUITE_STORED_CRED=$cred_value' (the stored credential did not reach the run)"
+          "$exec_marker env: ALCOVE_SUITE_STORED_CREDENTIAL=$cred_value"; then
+          report FAIL credential-run "transcript of $cred_session lacks '$exec_marker env: ALCOVE_SUITE_STORED_CREDENTIAL=$cred_value' (the stored credential did not reach the run)"
           line4a_ok=0
         fi
       else
@@ -1679,7 +1725,7 @@ fi
 # second variant). Not self-service: it needs a test key in a Secret the
 # Bridge pod already reads, so the check SKIPs until the runner passes
 # the reference and the expected value (ALCOVE_SUITE_K8S_SECRET_REF /
-# ALCOVE_SUITE_K8S_CRED_VALUE) and the k8s fixture agent's definition
+# ALCOVE_SUITE_K8S_CREDENTIAL_VALUE) and the k8s fixture agent's definition
 # lands on the fixture branch naming that reference. With them, the
 # check dispatches the fixture and asserts the key's value reached the
 # run's environment, exactly like check 12. Report only for now.
@@ -1688,7 +1734,7 @@ if [ -z "$fixture_repo_url" ]; then
   report SKIP k8s-cred-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
   work_skips=$(( work_skips + 1 ))
 elif [ -z "$k8s_secret_ref" ] || [ -z "$k8s_cred_value" ]; then
-  report SKIP k8s-cred-run "no k8s-secret test key configured (ALCOVE_SUITE_K8S_SECRET_REF / ALCOVE_SUITE_K8S_CRED_VALUE unset)"
+  report SKIP k8s-cred-run "no k8s-secret test key configured (ALCOVE_SUITE_K8S_SECRET_REF / ALCOVE_SUITE_K8S_CREDENTIAL_VALUE unset)"
   work_skips=$(( work_skips + 1 ))
 else
   line4b_ok=1
@@ -1704,8 +1750,8 @@ else
         report FAIL k8s-cred-run "detail of $k8s_session returned $code: $body"
         line4b_ok=0
       elif ! printf '%s' "$body" | grep -qF \
-        "$exec_marker env: ALCOVE_SUITE_K8S_CRED=$k8s_cred_value"; then
-        report FAIL k8s-cred-run "transcript of $k8s_session lacks '$exec_marker env: ALCOVE_SUITE_K8S_CRED=$k8s_cred_value' (the secret key did not reach the run)"
+        "$exec_marker env: ALCOVE_SUITE_K8S_CREDENTIAL=$k8s_cred_value"; then
+        report FAIL k8s-cred-run "transcript of $k8s_session lacks '$exec_marker env: ALCOVE_SUITE_K8S_CREDENTIAL=$k8s_cred_value' (the secret key did not reach the run)"
         line4b_ok=0
       fi
     else
@@ -1732,6 +1778,502 @@ else
     report PASS k8s-cred-run "the k8s-secret test key reached the run verbatim, then the run deleted"
   else
     check_failed k8s-cred-run
+  fi
+fi
+
+# 14. A direct_outbound run reaches an external endpoint directly (goal
+# line 5). The outbound fixture sets direct_outbound: true (its download
+# cannot pass the Gate's allowlist either), fetches a public file and
+# prints the HTTP status. The check asserts the run recorded completed
+# with exit code 0 and its transcript carries the status line (a 2xx or
+# 3xx proves the request left the pod and came back) plus the
+# pod-hostname proof. Report only for now: it starts on the list and
+# comes off once it has passed on the real staging.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP outbound "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line5out_ok=1
+  outbound_session=""
+  if outbound_session="$(agent_run outbound "$outbound_agent")"; then
+    owned_agent_ids="$owned_agent_ids $outbound_session:outbound"
+    if agent_wait_terminal outbound "$outbound_session" "$outbound_run_wait" && \
+       verify_session_state outbound "$outbound_session" completed "$outbound_marker start" 0; then
+      if ! request GET "/api/v1/sessions/$outbound_session"; then
+        report FAIL outbound "detail of $outbound_session unreachable: see above"
+        line5out_ok=0
+      elif [ "$code" != "200" ]; then
+        report FAIL outbound "detail of $outbound_session returned $code: $body"
+        line5out_ok=0
+      else
+        status_line="$(printf '%s' "$body" | grep -o "$outbound_marker status=[0-9]*" | head -1)"
+        status="${status_line##*status=}"
+        case "$status" in
+          2*|3*) ;;
+          "")
+            report FAIL outbound "transcript of $outbound_session carries no $outbound_marker status= line (the request never returned)"
+            line5out_ok=0
+            ;;
+          *)
+            report FAIL outbound "the outbound fetch returned HTTP $status, want 2xx or 3xx"
+            line5out_ok=0
+            ;;
+        esac
+      fi
+    else
+      report FAIL outbound "the outbound run did not record completed: see above"
+      line5out_ok=0
+    fi
+  else
+    report FAIL outbound "could not dispatch the outbound fixture: see above"
+    line5out_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line5out_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$outbound_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL outbound "delete of $outbound_session returned $code: $body"
+      line5out_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $outbound_session:outbound/}"
+      owned_agent_ids="${owned_agent_ids/$outbound_session:outbound/}"
+    fi
+  fi
+  if [ "$line5out_ok" = 1 ]; then
+    report PASS outbound "the direct_outbound fixture fetched a public endpoint ($status) from a pod, then deleted"
+  else
+    check_failed outbound
+  fi
+fi
+
+# 15. A model call through the Gate proxy in monitor mode (goal line 5).
+# The model fixture is a minimal prompt agent: its dispatch is exactly
+# one model call, and monitor mode means the Gate logs the call without
+# enforcing anything. Two assertions: the run's result (completed, exit
+# code 0, the marker line the model was told to print) and the proxy log
+# (the session's proxy-log endpoint answers with at least one event, so
+# the call really went through the Gate). SKIPs while no model provider
+# credential is provisioned for the test user (goal line 4). Report only
+# for now: it starts on the list and comes off once it has passed on the
+# real staging.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP model-call "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$model_credential" ]; then
+  report SKIP model-call "no model provider credential configured (ALCOVE_SUITE_MODEL_CREDENTIAL unset; goal line 4)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line5mod_ok=1
+  model_session=""
+  if model_session="$(agent_run model-call "$model_agent")"; then
+    owned_agent_ids="$owned_agent_ids $model_session:model-call"
+    # The run's result: completed with exit code 0 and the marker line the
+    # model was told to print. No pod-hostname proof here: a prompt run's
+    # transcript is the model's answer, and the model cannot be told to
+    # know the pod's name; the marker line is the whole assertion.
+    if agent_wait_terminal model-call "$model_session" "$model_run_wait" && \
+       request GET "/api/v1/sessions/$model_session" && [ "$code" = "200" ] && \
+       printf '%s' "$body" | grep -q '"status":"completed"' && \
+       printf '%s' "$body" | grep -q "\"exit_code\":0" && \
+       printf '%s' "$body" | grep -qF "$model_marker done"; then
+      # The proxy log is the Gate-side proof: at least one event for this
+      # session means the model call was routed and logged (monitor mode
+      # logs everything and blocks nothing). An empty log with a completed
+      # run means the call bypassed the Gate, which is exactly what this
+      # check exists to catch.
+      if ! request GET "/api/v1/sessions/$model_session/proxy-log"; then
+        report FAIL model-call "proxy log of $model_session unreachable: see above"
+        line5mod_ok=0
+      elif [ "$code" != "200" ]; then
+        report FAIL model-call "proxy log of $model_session returned $code: $body"
+        line5mod_ok=0
+      elif ! printf '%s' "$body" | grep -q '"type"'; then
+        report FAIL model-call "proxy log of $model_session is empty (no Gate event for the model call)"
+        line5mod_ok=0
+      fi
+    else
+      report FAIL model-call "the model run did not record completed with its marker: see above"
+      line5mod_ok=0
+    fi
+  else
+    report FAIL model-call "could not dispatch the model fixture: see above"
+    line5mod_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line5mod_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$model_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL model-call "delete of $model_session returned $code: $body"
+      line5mod_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $model_session:model-call/}"
+      owned_agent_ids="${owned_agent_ids/$model_session:model-call/}"
+    fi
+  fi
+  if [ "$line5mod_ok" = 1 ]; then
+    report PASS model-call "the model fixture completed through the Gate (run result and proxy log agree), then deleted"
+  else
+    check_failed model-call
+  fi
+fi
+
+# gitlab_request METHOD PATH [DATA] -> like request(), but against the
+# throwaway GitLab test project, authenticated with the test token from
+# a header file (never curl's argument list). Sets code, body.
+gitlab_request() {
+  local method="$1" path="$2" data="${3:-}"
+  printf 'PRIVATE-TOKEN: %s' "$gitlab_token" > "$gitlabauthfile"
+  if [ -n "$data" ]; then
+    code="$(curl -sS --max-time "$req_timeout" -o "$bodyfile" -w '%{http_code}' \
+      -X "$method" -H @"$gitlabauthfile" -H 'Content-Type: application/json' \
+      --data "$data" "$gitlab_url$path")" || return 1
+  else
+    code="$(curl -sS --max-time "$req_timeout" -o "$bodyfile" -w '%{http_code}' \
+      -X "$method" -H @"$gitlabauthfile" "$gitlab_url$path")" || return 1
+  fi
+  body="$(cat "$bodyfile")"
+  return 0
+}
+
+# 16. A run publishes a commit to the throwaway GitLab project (goal
+# line 6). The gitlab fixture pushes a marker commit to a marker-named
+# branch through the API (no git, no release machinery) and echoes the
+# branch and code into its transcript. The check asserts the run
+# completed with exit code 0, the transcript shows a 2xx push, and — the
+# read-back that makes this a publish check — the project really carries
+# the marker commit on that branch. The branch is deleted afterwards;
+# nothing on the team's real repositories is ever touched. SKIPs while
+# the GitLab test data is unset. Report only for now.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP gitlab-publish "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$gitlab_url" ] || [ -z "$gitlab_token" ] || [ -z "$gitlab_project" ]; then
+  report SKIP gitlab-publish "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line6_ok=1
+  gitlab_session=""
+  gitlab_branch=""
+  if gitlab_session="$(agent_run gitlab-publish "$gitlab_agent")"; then
+    owned_agent_ids="$owned_agent_ids $gitlab_session:gitlab-publish"
+    if ! agent_wait_terminal gitlab-publish "$gitlab_session" "$gitlab_run_wait"; then
+      report FAIL gitlab-publish "the gitlab run did not reach a terminal state: see above"
+      line6_ok=0
+    elif ! request GET "/api/v1/sessions/$gitlab_session"; then
+      report FAIL gitlab-publish "detail of $gitlab_session unreachable: see above"
+      line6_ok=0
+    elif [ "$code" != "200" ]; then
+      report FAIL gitlab-publish "detail of $gitlab_session returned $code: $body"
+      line6_ok=0
+    else
+      # The transcript arrives JSON-escaped, so the branch is matched by its
+      # known shape, never up to the next quote (which would eat the \n
+      # escape and the rest of the line after it).
+      push_code="$(printf '%s' "$body" | grep -o "$gitlab_marker push code=[0-9]*" | head -1 | grep -o '[0-9]*$')"
+      gitlab_branch="$(printf '%s' "$body" | grep -o "branch=alcove-suite-gitlab-[a-f0-9]*" | head -1 | cut -d= -f2)"
+      encoded_project="${gitlab_project//\//%2F}"
+      case "$push_code" in
+        2*) ;;
+        *)
+          # A refused push is the run's own failure; report it before the
+          # state check so the message names the HTTP code the fixture saw.
+          report FAIL gitlab-publish "the fixture's push returned HTTP ${push_code:-none} (see transcript above)"
+          line6_ok=0
+          ;;
+      esac
+      if [ "$line6_ok" = 1 ] && \
+         ! verify_session_state gitlab-publish "$gitlab_session" completed "$gitlab_marker start" 0; then
+        line6_ok=0
+      fi
+      if [ "$line6_ok" = 1 ]; then
+        # The read-back: the project carries the marker commit on the
+        # branch the run said it pushed.
+        if ! gitlab_request GET "/api/v4/projects/$encoded_project/repository/commits?ref_name=$gitlab_branch"; then
+          report FAIL gitlab-publish "the GitLab project is unreachable: see above"
+          line6_ok=0
+        elif [ "$code" != "200" ]; then
+          report FAIL gitlab-publish "reading the project's commits returned $code: $body"
+          line6_ok=0
+        elif ! printf '%s' "$body" | grep -qF "$gitlab_marker"; then
+          report FAIL gitlab-publish "no $gitlab_marker commit on branch $gitlab_branch: $body"
+          line6_ok=0
+        fi
+      fi
+    fi
+  else
+    report FAIL gitlab-publish "could not dispatch the gitlab fixture: see above"
+    line6_ok=0
+  fi
+  # Clean up the branch the run created (the throwaway project is the
+  # suite's own test data; the commit goes with it).
+  if [ -n "$gitlab_branch" ]; then
+    gitlab_request DELETE "/api/v4/projects/$encoded_project/repository/branches/$gitlab_branch"
+    if [ "$code" != "204" ] && [ "$code" != "200" ]; then
+      report FAIL gitlab-publish "delete of branch $gitlab_branch returned $code: $body"
+      line6_ok=0
+    fi
+  fi
+  # The session is this suite's own; deleted here so the check proves the
+  # delete path on its pass route (finish() covers a failed run).
+  if [ "$line6_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$gitlab_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL gitlab-publish "delete of $gitlab_session returned $code: $body"
+      line6_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $gitlab_session:gitlab-publish/}"
+      owned_agent_ids="${owned_agent_ids/$gitlab_session:gitlab-publish/}"
+    fi
+  fi
+  if [ "$line6_ok" = 1 ]; then
+    report PASS gitlab-publish "the fixture pushed a marker commit to the throwaway project (branch $gitlab_branch), read back, branch deleted, run deleted"
+  else
+    check_failed gitlab-publish
+  fi
+fi
+
+# 17. A workflow with an agent step, outputs passed on, and a bridge
+# action (goal line 7). The suite starts the fixture workflow with a
+# direct workflow run: its agent step is the line-6 fixture (publishes
+# the marker branch, produces branch and project as outputs) and its
+# bridge step opens a draft merge request from that branch, consuming a
+# real produced output. The check asserts the run completed, the agent
+# step's outputs carried the branch, the bridge step succeeded, and —
+# the read-back — the project really carries an open draft merge request
+# from that branch with the marker title. Afterwards the merge request is
+# closed, never deleted (deleting one needs more than the Developer role
+# the test token carries), and the sweep closes any open leftovers from
+# earlier runs matched by the same marker; this run's branch is deleted.
+# The label-trigger path stays untested (an open
+# access question in the goal). SKIPs with the GitLab test data unset.
+# Report only for now.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP workflow-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$gitlab_url" ] || [ -z "$gitlab_token" ] || [ -z "$gitlab_project" ]; then
+  report SKIP workflow-run "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line7_ok=1
+  workflow_run_id=""
+  workflow_branch=""
+  publish_session=""
+  # Find the fixture workflow's id by name.
+  if ! request GET "/api/v1/workflows"; then
+    report FAIL workflow-run "the workflow list is unreachable: see above"
+    line7_ok=0
+  elif [ "$code" != "200" ]; then
+    report FAIL workflow-run "the workflow list returned $code: $body"
+    line7_ok=0
+  else
+    # The stored definition embeds the whole workflow between "name"
+    # and "id", so the two are never adjacent in the real JSON (the
+    # step ids inside are short names, not uuids). Take the first uuid
+    # id after the workflow's own name instead; the Go drift test pins
+    # that shape against the real type.
+    workflow_id="$(printf '%s' "$body" | grep -o '"name":"'"$gitlab_workflow"'".*' | grep -o '"id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
+    if [ -z "$workflow_id" ]; then
+      report FAIL workflow-run "the $gitlab_workflow workflow is not in the workflow list (is the fixture repository synced?)"
+      line7_ok=0
+    fi
+  fi
+  if [ "$line7_ok" = 1 ]; then
+    if ! request POST "/api/v1/workflow-runs" "{\"workflow_id\":\"$workflow_id\",\"trigger_type\":\"manual\"}" "$req_timeout"; then
+      report FAIL workflow-run "starting the workflow run is unreachable: see above"
+      line7_ok=0
+    elif [ "$code" != "201" ]; then
+      report FAIL workflow-run "starting the workflow run returned $code: $body"
+      line7_ok=0
+    else
+      workflow_run_id="$(printf '%s' "$body" | grep -o '"id":"[0-9a-f-]\{36\}"' | head -1 | cut -d'"' -f4)"
+      if [ -z "$workflow_run_id" ]; then
+        report FAIL workflow-run "the started run carried no id: $body"
+        line7_ok=0
+      fi
+    fi
+  fi
+  if [ "$line7_ok" = 1 ]; then
+    # Poll the run to a terminal state.
+    wr_deadline=$(( SECONDS + gitlab_run_wait ))
+    wr_status=""
+    while :; do
+      if ! request GET "/api/v1/workflow-runs/$workflow_run_id"; then
+        report FAIL workflow-run "the run detail is unreachable: see above"
+        line7_ok=0
+        break
+      fi
+      if [ "$code" != "200" ]; then
+        report FAIL workflow-run "the run detail returned $code: $body"
+        line7_ok=0
+        break
+      fi
+      # The run detail serves "steps" before "workflow_run" (Go marshals
+      # the response map with sorted keys), so the run's status is read
+      # from inside the workflow_run object, never off the first
+      # status-looking hit in the body (which is a step's).
+      wr_status="$(printf '%s' "$body" | grep -o '"workflow_run": *{[^}]*}' | grep -o '"status":"[a-z_]*"' | head -1 | cut -d'"' -f4)"
+      # The agent step's session (the bridge step has none: session_id
+      # is omitempty for it). Captured on every poll so it is known on
+      # the fail and cancel routes too, where the run's last body has
+      # already been overwritten.
+      publish_session="$(printf '%s' "$body" | grep -o '"step_id":"publish","session_id":"[0-9a-f-]\{36\}"' | head -1 | grep -o '[0-9a-f-]\{36\}')"
+      [ "$wr_status" != "running" ] && [ "$wr_status" != "pending" ] && break
+      if [ "$SECONDS" -ge "$wr_deadline" ]; then
+        wr_status="stuck"
+        break
+      fi
+      sleep "$gitlab_poll_interval"
+    done
+    if [ "$wr_status" != "completed" ]; then
+      report FAIL workflow-run "the workflow run ended as '$wr_status', want completed: $(printf '%s' "$body" | head -c 400)"
+      line7_ok=0
+      # Cancel what is left of a stuck run, so nothing keeps running.
+      request POST "/api/v1/workflow-runs/$workflow_run_id/cancel" "" || true
+    else
+      # The agent step's outputs carried the branch; the bridge step
+      # consumed it and succeeded.
+      # The branch comes from the agent step's outputs — the "outputs passed
+      # on" half of the line-7 claim — not from any run-level convenience
+      # field.
+      workflow_branch="$(printf '%s' "$body" | grep -o '"outputs":{"branch":"alcove-suite-gitlab-[a-f0-9]*"' | head -1 | grep -o 'alcove-suite-gitlab-[a-f0-9]*')"
+      if [ -z "$workflow_branch" ]; then
+        report FAIL workflow-run "the agent step produced no branch output (outputs were not passed on): $(printf '%s' "$body" | head -c 400)"
+        line7_ok=0
+      fi
+      if ! printf '%s' "$body" | grep -q '"step_id":"open-mr","status":"completed"'; then
+        report FAIL workflow-run "the bridge step did not succeed: $(printf '%s' "$body" | head -c 400)"
+        line7_ok=0
+      fi
+      if [ "$line7_ok" = 1 ]; then
+        # The read-back: an open merge request from that branch with the
+        # marker title exists in the project.
+        encoded_project="${gitlab_project//\//%2F}"
+        if ! gitlab_request GET "/api/v4/projects/$encoded_project/merge_requests?source_branch=$workflow_branch"; then
+          report FAIL workflow-run "the GitLab project is unreachable: see above"
+          line7_ok=0
+        elif [ "$code" != "200" ]; then
+          report FAIL workflow-run "reading the project's merge requests returned $code: $body"
+          line7_ok=0
+        elif ! printf '%s' "$body" | grep -qF "$workflow_marker"; then
+          report FAIL workflow-run "no $workflow_marker merge request from branch $workflow_branch: $body"
+          line7_ok=0
+        fi
+      fi
+    fi
+  fi
+  # The agent step's session is this suite's own, on every route: the
+  # engine dispatched a real session for the publish step, so it is
+  # deleted by the step's session_id whether the run completed, failed
+  # or was cancelled (the bridge step opens no session to clean up).
+  if [ -n "$publish_session" ]; then
+    request DELETE "/api/v1/sessions/$publish_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL workflow-run "delete of the agent step's session $publish_session returned $code: $body"
+      line7_ok=0
+    fi
+  fi
+  # Clean up: close the merge request this run opened, plus any open
+  # leftovers from earlier runs, matched by the fixed marker in the
+  # title. A merge request is never deleted: deleting one needs more
+  # than the Developer role the test token carries, and closing is
+  # enough for throwaway data. This run's branch is deleted; the
+  # branches of earlier runs outlive their closed merge requests
+  # harmlessly.
+  encoded_project="${gitlab_project//\//%2F}"
+  if ! gitlab_request GET "/api/v4/projects/$encoded_project/merge_requests?state=opened&per_page=100"; then
+    report FAIL workflow-run "the GitLab project is unreachable while sweeping merge requests: see above"
+    line7_ok=0
+  elif [ "$code" != "200" ]; then
+    report FAIL workflow-run "listing the project's merge requests returned $code: $body"
+    line7_ok=0
+  else
+    for mr_iid in $(printf '%s' "$body" | tr '}' '\n' | grep -F "$workflow_marker" | grep -o '"iid": *[0-9]*' | grep -o '[0-9]*'); do
+      gitlab_request PUT "/api/v4/projects/$encoded_project/merge_requests/$mr_iid" '{"state_event":"close"}'
+      if [ "$code" != "200" ]; then
+        report FAIL workflow-run "closing merge request !$mr_iid returned $code: $body"
+        line7_ok=0
+      fi
+    done
+  fi
+  if [ -n "$workflow_branch" ]; then
+    gitlab_request DELETE "/api/v4/projects/$encoded_project/repository/branches/$workflow_branch"
+    if [ "$code" != "204" ] && [ "$code" != "200" ]; then
+      report FAIL workflow-run "delete of branch $workflow_branch returned $code: $body"
+      line7_ok=0
+    fi
+  fi
+  if [ "$line7_ok" = 1 ]; then
+    report PASS workflow-run "the workflow ran end to end: agent step published $workflow_branch, the output reached the bridge step, the draft merge request was read back, then cleaned up"
+  else
+    check_failed workflow-run
+  fi
+fi
+
+# 18. A prompt agent with a dev container and a repo group (goal line
+# 8). The prompt fixture runs in a public dev container image with the
+# fixture repo group checked out. Four assertions on its answer: the
+# start and done markers, the head of the group repository's README
+# (the repo arrived) and the python line (only the dev container image
+# provides python, so the run happened inside it). No pod-hostname
+# proof: a prompt run's transcript is the model's answer, which cannot
+# be told to know the pod's name (see check 13). SKIPs while no model
+# provider credential is provisioned (goal line 4). Report only from
+# the start.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP dev-container-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$model_credential" ]; then
+  report SKIP dev-container-run "no model provider credential configured (ALCOVE_SUITE_MODEL_CREDENTIAL unset; goal line 4)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line8_ok=1
+  prompt_session=""
+  if prompt_session="$(agent_run dev-container-run "$prompt_agent")"; then
+    owned_agent_ids="$owned_agent_ids $prompt_session:dev-container-run"
+    # The run's result: completed with exit code 0 and all four proofs
+    # in the answer. The repo needle is the group repository's README
+    # title: the fixture is told to print its first lines, so its
+    # presence proves the checkout, not a memorized string.
+    if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait" && \
+       request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ] && \
+       printf '%s' "$body" | grep -q '"status":"completed"' && \
+       printf '%s' "$body" | grep -q '"exit_code":0' && \
+       printf '%s' "$body" | grep -qF "$prompt_marker start" && \
+       printf '%s' "$body" | grep -qF "$prompt_repo_needle" && \
+       printf '%s' "$body" | grep -qF "$prompt_marker dev-container=python" && \
+       printf '%s' "$body" | grep -qF "$prompt_marker done"; then
+      :
+    else
+      report FAIL dev-container-run "the prompt run did not record completed with the dev-container and repo-group proofs: see above"
+      line8_ok=0
+    fi
+  else
+    report FAIL dev-container-run "could not dispatch the prompt fixture: see above"
+    line8_ok=0
+  fi
+  # The session is this suite's own; deleted here so the check proves
+  # the delete path on its pass route (finish() covers a failed run).
+  if [ "$line8_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$prompt_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL dev-container-run "delete of $prompt_session returned $code: $body"
+      line8_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $prompt_session:dev-container-run/}"
+      owned_agent_ids="${owned_agent_ids/$prompt_session:dev-container-run/}"
+    fi
+  fi
+  if [ "$line8_ok" = 1 ]; then
+    report PASS dev-container-run "the prompt fixture ran in its dev container with the repo group's repository, then deleted"
+  else
+    check_failed dev-container-run
   fi
 fi
 
