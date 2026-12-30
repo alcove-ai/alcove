@@ -243,5 +243,12 @@ if env("FAKE_GITLAB_SEED_LEFTOVER"):
         "state": "opened"})
     server.next_iid = 3
 server.branches = lambda: sorted({c["branch"] for c in server.commits})
+# FAKE_GITLAB_SEED_BRANCH seeds the canary's branch sweep: one commit on
+# a marker-prefixed branch from an earlier cut-off run, which the
+# canary's leftover sweep must delete (the staging suite never sweeps
+# branches; its cut-off runs' branches outlive harmlessly).
+if env("FAKE_GITLAB_SEED_BRANCH"):
+    server.commits.append({"branch": "alcove-suite-gitlab-leftover",
+                           "message": "ALCOVE-SUITE-GITLAB-FIXTURE leftover"})
 print(server.server_address[1], flush=True)
 server.serve_forever()

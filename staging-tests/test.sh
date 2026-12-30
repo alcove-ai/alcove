@@ -1392,6 +1392,120 @@ else
 fi
 kill "$fake_pid" 2>/dev/null
 
+# --- the production canary (canary.sh) ---------------------------------------
+#
+# The canary runs the same shared GitLab bodies (lib/gitlab.sh) against
+# the same fake Bridge and fake GitLab, but always decides: a failed
+# check exits 1 with no report-only tag, and a missing login or missing
+# settings SKIP visibly without holding anything.
+
+# run_canary_case NAME EXPECTED_EXIT [extra env assignments...] — the
+# run_gl_case shape, but invoking canary.sh.
+run_canary_case() {
+  local name="$1" want="$2"
+  shift 2
+  work="$(mktemp -d)"
+  out="$work/out"
+  events="$work/events"
+  glevents="$work/glevents"
+  : > "$events"
+  : > "$glevents"
+  port_file="$work/port"
+  gl_port_file="$work/glport"
+  env FAKE_STATE_FILE="$glevents" FAKE_PORT=0 "$@" \
+    python3 "$here/fake_gitlab.py" > "$gl_port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$gl_port_file" ] && break
+    sleep 0.1
+  done
+  glport="$(cat "$gl_port_file")"
+  env FAKE_STATE_FILE="$events" FAKE_PORT=0 \
+      FAKE_GITLAB_URL="http://127.0.0.1:$glport" \
+      FAKE_SCHEDULE_MODE=once "$@" \
+    python3 "$here/fake_bridge.py" > "$port_file" &
+  fake_pids+=("$!")
+  for _ in $(seq 1 50); do
+    [ -s "$port_file" ] && break
+    sleep 0.1
+  done
+  port="$(cat "$port_file")"
+  env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+      ALCOVE_EXPECTED_VERSION="9.9.9" \
+      ALCOVE_STAGING_TEST_USERNAME="suite" \
+      ALCOVE_STAGING_TEST_PASSWORD="s3cret-p4ssw0rd" \
+      ALCOVE_SUITE_LOGIN_TIMEOUT=5 \
+      ALCOVE_SUITE_REQUEST_TIMEOUT=5 \
+      ALCOVE_SUITE_POLL_INTERVAL=0.2 \
+      ALCOVE_SUITE_GITLAB_URL="http://127.0.0.1:$glport" \
+      ALCOVE_SUITE_GITLAB_TOKEN="alcove-suite-gitlab-test-token" \
+      ALCOVE_SUITE_GITLAB_PROJECT="alcove-suite/throwaway" \
+      ALCOVE_SUITE_GITLAB_RUN_WAIT=6 \
+      ALCOVE_SUITE_FIXTURE_REPO_URL="https://example.invalid/fixture-repo" \
+      "$@" \
+      bash "$here/canary.sh" > "$out" 2>&1
+  got=$?
+  if [ "$got" != "$want" ]; then
+    bad "$name: canary.sh exited $got, want $want"
+    sed 's/^/    /' "$out"
+  else
+    ok "$name (exit $got)"
+  fi
+}
+
+run_canary_case "canary: pass (decide)" 0
+assert_in  "canary: gitlab-publish passed" "REPORT: PASS gitlab-publish"
+assert_in  "canary: workflow-run passed" "REPORT: PASS workflow-run"
+assert_in  "canary: sign-in passed" "REPORT: PASS canary-sign-in"
+assert_in  "canary: summary" "REPORT: canary checks: 3 passed, 0 failed, 0 skipped"
+assert_not_in "canary: no report-only tag anywhere" "(report only)"
+assert_not_in "canary: token never in output" "alcove-suite-gitlab-test-token"
+kill "$fake_pid" 2>/dev/null
+
+# A refused push fails the check, and because the canary has no
+# report-only list the failure decides: exit 1, no tag.
+run_canary_case "canary: a failed check decides" 1 FAKE_GITLAB_MODE=push-refused
+assert_in  "canary refused: reported" "REPORT: FAIL gitlab-publish"
+assert_not_in "canary refused: no report-only tag" "REPORT: FAIL gitlab-publish (report only)"
+assert_in  "canary refused: summary counts the failure" "1 failed"
+assert_in  "canary refused: run deleted anyway" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# The leftover sweep: a marker branch and a marker merge request from an
+# earlier cut-off run are cleaned up before the checks; an unrelated
+# merge request is left alone.
+run_canary_case "canary: the sweep cleans earlier runs' leftovers" 0 \
+  FAKE_GITLAB_SEED_LEFTOVER=1 FAKE_GITLAB_SEED_BRANCH=1
+assert_in  "canary sweep: leftover branch deleted" '"event": "branch-delete", "branch": "alcove-suite-gitlab-leftover"' "$glevents"
+assert_in  "canary sweep: leftover MR closed" '"event": "merge-request-close", "iid": 1,' "$glevents"
+assert_not_in "canary sweep: unrelated MR untouched" '"event": "merge-request-close", "iid": 2,' "$glevents"
+assert_not_in "canary sweep: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
+kill "$fake_pid" 2>/dev/null
+
+# Without the canary login the run SKIPs visibly and holds nothing.
+work="$(mktemp -d)"
+out="$work/out"
+events="$work/events"
+: > "$events"
+port_file="$work/port"
+env FAKE_STATE_FILE="$events" FAKE_PORT=0 \
+  python3 "$here/fake_bridge.py" > "$port_file" &
+fake_pids+=("$!")
+for _ in $(seq 1 50); do
+  [ -s "$port_file" ] && break
+  sleep 0.1
+done
+port="$(cat "$port_file")"
+env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+    ALCOVE_EXPECTED_VERSION="9.9.9" \
+    bash "$here/canary.sh" > "$out" 2>&1 \
+  && ok "canary: no login exits 0" \
+  || { bad "canary: no login exited non-zero"; sed 's/^/    /' "$out"; }
+assert_in  "canary: no login skips visibly" "REPORT: SKIP canary: no canary test login configured"
+assert_in  "canary: no login summary" "REPORT: canary checks: 0 passed, 0 failed, 1 skipped"
+assert_in  "canary: health still ran" "PASS: healthy on 9.9.9"
+kill "$fake_pid" 2>/dev/null
+
 # --- a final sanity check on the unreachable case --------------------------
 
 work="$(mktemp -d)"
