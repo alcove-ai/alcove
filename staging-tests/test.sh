@@ -1482,6 +1482,52 @@ assert_not_in "canary sweep: unrelated MR untouched" '"event": "merge-request-cl
 assert_not_in "canary sweep: no delete of a merge request" '"event": "merge-request-delete"' "$glevents"
 kill "$fake_pid" 2>/dev/null
 
+# A sweep failure must decide the exit even when every check after it
+# passes: the leftover branch delete is refused, both checks go green,
+# and the run still ends 1 with the sweep failure counted (review
+# 2026-12-30: a failed sweep could end green before).
+run_canary_case "canary: a failed sweep decides the exit" 1 \
+  FAKE_GITLAB_MODE=sweep-refused FAKE_GITLAB_SEED_LEFTOVER=1 FAKE_GITLAB_SEED_BRANCH=1
+assert_in  "canary sweep-refused: reported" "REPORT: FAIL canary-sweep"
+assert_in  "canary sweep-refused: checks still ran" "REPORT: PASS gitlab-publish"
+assert_in  "canary sweep-refused: summary counts it" "REPORT: canary checks: 2 passed, 1 failed, 0 skipped"
+kill "$fake_pid" 2>/dev/null
+
+# Unreachable or non-200 listings are reported, never skipped silently.
+run_canary_case "canary: a down listing is reported" 1 \
+  FAKE_GITLAB_MODE=listings-down
+assert_in  "canary listings-down: branch listing reported" "REPORT: FAIL canary-sweep: branch listing returned 500"
+assert_in  "canary listings-down: MR listing reported" "REPORT: FAIL canary-sweep: merge request listing returned 500"
+kill "$fake_pid" 2>/dev/null
+
+# canary_required (the promoter setting) turns every SKIP into a failure:
+# a missing login or a missing key can never make a set-up canary look
+# green.
+work="$(mktemp -d)"
+out="$work/out"
+: > "$out"
+port_file="$work/port"
+env FAKE_PORT=0 python3 "$here/fake_bridge.py" > "$port_file" &
+fake_pids+=("$!")
+for _ in $(seq 1 50); do [ -s "$port_file" ] && break; sleep 0.1; done
+port="$(cat "$port_file")"
+env ALCOVE_TARGET_URL="http://127.0.0.1:$port" \
+    ALCOVE_EXPECTED_VERSION="9.9.9" \
+    ALCOVE_CANARY_REQUIRED=1 \
+    bash "$here/canary.sh" > "$out" 2>&1 \
+  && { bad "canary: required with no login exited 0"; sed 's/^/    /' "$out"; } \
+  || ok "canary: required with no login exits 1"
+assert_in  "canary required: no-login failure named" "REPORT: FAIL canary: no canary test login configured"
+kill "$fake_pid" 2>/dev/null
+
+run_canary_case "canary: required with no GitLab settings fails" 1 \
+  ALCOVE_CANARY_REQUIRED=1 ALCOVE_SUITE_GITLAB_URL= ALCOVE_SUITE_GITLAB_TOKEN= ALCOVE_SUITE_GITLAB_PROJECT=
+assert_in  "canary required no-gitlab: publish fails not skips" "REPORT: FAIL gitlab-publish: no GitLab test project configured"
+assert_in  "canary required no-gitlab: workflow fails not skips" "REPORT: FAIL workflow-run: no GitLab test project configured"
+assert_not_in "canary required no-gitlab: no SKIP line" "REPORT: SKIP"
+assert_not_in "canary required no-gitlab: summary has no skips" ", 1 skipped" "$out"
+kill "$fake_pid" 2>/dev/null
+
 # Without the canary login the run SKIPs visibly and holds nothing.
 work="$(mktemp -d)"
 out="$work/out"

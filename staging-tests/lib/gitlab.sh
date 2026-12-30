@@ -21,6 +21,20 @@
 # (run.sh also provides report_only_fail; the canary never fails a
 # report-only check because its list is empty.)
 
+# skip_gate CHECK MESSAGE -> a missing setting SKIPs while the canary is
+# being set up, and counts as a failure once the promoter's
+# canary_required setting is on (ALCOVE_CANARY_REQUIRED set by its
+# runner): a missing key must never make a set-up canary look green.
+skip_gate() { # check-name message
+  if [ -n "${ALCOVE_CANARY_REQUIRED:-}" ]; then
+    report FAIL "$1" "$2"
+    work_failures=$(( work_failures + 1 ))
+  else
+    report SKIP "$1" "$2"
+    work_skips=$(( work_skips + 1 ))
+  fi
+}
+
 # gitlab_request METHOD PATH [DATA] -> like request(), but against the
 # throwaway GitLab test project, authenticated with the test token from
 # a header file (never curl's argument list). Sets code, body.
@@ -48,14 +62,13 @@ check_gitlab_publish() {
 # read-back that makes this a publish check — the project really carries
 # the marker commit on that branch. The branch is deleted afterwards;
 # nothing on the team's real repositories is ever touched. SKIPs while
-# the GitLab test data is unset. Report only for now.
+# the GitLab test data is unset; the staging suite keeps these
+# report-only, the canary decides everything that runs.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
-  report SKIP gitlab-publish "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
-  work_skips=$(( work_skips + 1 ))
+  skip_gate gitlab-publish "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
 elif [ -z "$gitlab_url" ] || [ -z "$gitlab_token" ] || [ -z "$gitlab_project" ]; then
-  report SKIP gitlab-publish "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
-  work_skips=$(( work_skips + 1 ))
+  skip_gate gitlab-publish "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
 else
   line6_ok=1
   gitlab_session=""
@@ -153,15 +166,14 @@ check_workflow_run() {
 # the test token carries), and the sweep closes any open leftovers from
 # earlier runs matched by the same marker; this run's branch is deleted.
 # The label-trigger path stays untested (an open
-# access question in the goal). SKIPs with the GitLab test data unset.
-# Report only for now.
+# access question in the goal). SKIPs with the GitLab test data unset;
+# the staging suite keeps these report-only, the canary decides
+# everything that runs.
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
-  report SKIP workflow-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
-  work_skips=$(( work_skips + 1 ))
+  skip_gate workflow-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
 elif [ -z "$gitlab_url" ] || [ -z "$gitlab_token" ] || [ -z "$gitlab_project" ]; then
-  report SKIP workflow-run "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
-  work_skips=$(( work_skips + 1 ))
+  skip_gate workflow-run "no GitLab test project configured (ALCOVE_SUITE_GITLAB_URL/TOKEN/PROJECT unset; goal lines 6 and 7)"
 else
   line7_ok=1
   workflow_run_id=""

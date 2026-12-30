@@ -307,6 +307,15 @@ echo "PASS: healthy on $ALCOVE_EXPECTED_VERSION"
 # --- sign in, or SKIP visibly (an unset canary login holds nothing) --------
 
 if [ -z "$user" ] || [ -z "$pass" ]; then
+  # canary_required (the promoter's public setting): once the canary is
+  # set up, a missing login is a failure, never a silent SKIP that makes
+  # every release look fine.
+  if [ -n "${ALCOVE_CANARY_REQUIRED:-}" ]; then
+    report FAIL canary "no canary test login configured (ALCOVE_STAGING_TEST_USERNAME/PASSWORD unset); canary_required is on"
+    work_total=1
+    work_failures=1
+    work_exit
+  fi
   report SKIP canary "no canary test login configured (ALCOVE_STAGING_TEST_USERNAME/PASSWORD unset); only health and version ran"
   work_skips=1
   work_total=1
@@ -351,7 +360,13 @@ if [ -n "$gitlab_url" ] && [ -n "$gitlab_token" ] && [ -n "$gitlab_project" ]; t
           work_failures=$(( work_failures + 1 ))
         fi
       done
+    else
+      report FAIL canary-sweep "branch listing returned $code: $body"
+      work_failures=$(( work_failures + 1 ))
     fi
+  else
+    report FAIL canary-sweep "branch listing unreachable: see above"
+    work_failures=$(( work_failures + 1 ))
   fi
   # Merge requests: close every open MR whose title carries the marker.
   if gitlab_request GET "/api/v4/projects/$encoded_project/merge_requests?state=opened&per_page=100"; then
@@ -363,7 +378,13 @@ if [ -n "$gitlab_url" ] && [ -n "$gitlab_token" ] && [ -n "$gitlab_project" ]; t
           work_failures=$(( work_failures + 1 ))
         fi
       done
+    else
+      report FAIL canary-sweep "merge request listing returned $code: $body"
+      work_failures=$(( work_failures + 1 ))
     fi
+  else
+    report FAIL canary-sweep "merge request listing unreachable: see above"
+    work_failures=$(( work_failures + 1 ))
   fi
 fi
 
@@ -375,3 +396,10 @@ fi
 check_gitlab_publish
 
 check_workflow_run
+
+# Every failure counted anywhere in the run decides the exit: a failed
+# sweep must not be waved through by a passing check after it.
+if [ "$work_failures" -gt 0 ]; then
+  work_exit
+fi
+exit 0
