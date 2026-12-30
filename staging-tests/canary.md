@@ -58,3 +58,28 @@ A failed check is a production hold through the promoter's existing
 machinery: the release status names the failed check, the next release
 waits behind the hold, and the fix goes forward through the normal review
 path. Nothing rolls back by itself.
+
+## The hold and the fix
+
+A canary hold must let the fix through, or it can never be lifted: if a
+release really broke publishing, the canary can only turn green once the
+fix is live, and the fix is itself the next release. So the hold uses the
+promoter's existing one-line unhold: it names the fix release, that
+release alone is let through (once it is green on staging, like every
+release), its own canary runs as part of its promotion, and a green
+canary clears the hold. Every other release keeps waiting and follows
+once the hold is gone. The unhold line is a promoter change like any
+other and carries an approver's line.
+
+The `canary_rerun` line covers the other case: re-running the canary for
+a release that is already live (an outage, not a broken release), so a
+hold from a blip clears without cutting a new version.
+
+## A restart in the middle
+
+The canary's result is written to the release state only when a run
+finishes: a pass is recorded when the canary exits 0, a failure after its
+one retry. A promoter restart during the canary run or during the retry
+pause finds no recorded result and starts the canary again from the
+beginning; it is never taken as passed or failed from a partial run, the
+same rule the staging suite already follows after a restart.
