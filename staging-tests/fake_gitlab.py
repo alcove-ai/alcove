@@ -120,9 +120,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, commits)
             return
         if rest == "repository/branches":
+            if env("FAKE_GITLAB_MODE") == "listings-down":
+                self._json(500, {"error": "down by test"})
+                return
             self._json(200, [{"name": b} for b in self.server.branches()])
             return
         if rest == "merge_requests":
+            if env("FAKE_GITLAB_MODE") == "listings-down":
+                self._json(500, {"error": "down by test"})
+                return
             src = (q.get("source_branch") or [""])[0]
             state = (q.get("state") or [""])[0]
             mrs = [m for m in self.server.merge_requests
@@ -209,6 +215,10 @@ class Handler(BaseHTTPRequestHandler):
         if parts[0] == "repository" and parts[1] == "branches" \
                 and len(parts) == 3:
             branch = parts[2]
+            if env("FAKE_GITLAB_MODE") == "sweep-refused" \
+                    and "leftover" in branch:
+                self._json(400, {"error": "refused by test"})
+                return
             before = len(self.server.commits)
             self.server.commits = [c for c in self.server.commits
                                    if c["branch"] != branch]
@@ -243,5 +253,12 @@ if env("FAKE_GITLAB_SEED_LEFTOVER"):
         "state": "opened"})
     server.next_iid = 3
 server.branches = lambda: sorted({c["branch"] for c in server.commits})
+# FAKE_GITLAB_SEED_BRANCH seeds the canary's branch sweep: one commit on
+# a marker-prefixed branch from an earlier cut-off run, which the
+# canary's leftover sweep must delete (the staging suite never sweeps
+# branches; its cut-off runs' branches outlive harmlessly).
+if env("FAKE_GITLAB_SEED_BRANCH"):
+    server.commits.append({"branch": "alcove-suite-gitlab-leftover",
+                           "message": "ALCOVE-SUITE-GITLAB-FIXTURE leftover"})
 print(server.server_address[1], flush=True)
 server.serve_forever()

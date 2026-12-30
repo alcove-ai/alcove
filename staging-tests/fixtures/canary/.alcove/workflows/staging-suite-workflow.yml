@@ -1,0 +1,28 @@
+# Staging-suite fixture workflow (goal: staging tests cover real team
+# usage, line 7: a workflow with an agent step, outputs passed on, and a
+# bridge action). Test data only; it lives on the throwaway fixture branch
+# of the public alcove repository.
+#
+# The agent step runs the GitLab fixture above, which pushes a marker
+# branch to the throwaway GitLab test project and produces the branch and
+# project as its outputs. The bridge step consumes a real produced output
+# (the branch name) and opens a draft merge request from that branch. The
+# suite starts this workflow with a direct workflow run and asserts the
+# output was passed on and the action happened; nothing here carries a
+# host, a project path or a secret. The label-trigger path stays
+# untested on staging (an open access question in the goal).
+name: alcove-suite-workflow-fixture
+workflow:
+  - id: publish
+    agent: alcove-suite-gitlab-fixture
+    outputs: [branch, project]
+  - id: open-mr
+    type: bridge
+    action: create-merge-request
+    depends: "publish.Succeeded"
+    inputs:
+      project: "{{steps.publish.outputs.project}}"
+      source_branch: "{{steps.publish.outputs.branch}}"
+      target_branch: main
+      title: "ALCOVE-SUITE-WORKFLOW-FIXTURE draft merge request"
+      draft: true
