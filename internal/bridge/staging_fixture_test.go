@@ -426,3 +426,52 @@ func TestStagingSuiteJSONDrift(t *testing.T) {
 		t.Errorf("the first id-shaped field after the workflow's name is %q, not the stored definition's id", firstID)
 	}
 }
+
+// TestCanaryFixtureIsStagingSubset pins the production canary fixture set
+// (goal 11 criterion 8): every file under fixtures/canary/.alcove must be
+// byte-identical to its staging counterpart, and the set must contain
+// exactly the GitLab agent, its workflow and the repo group — no schedules,
+// no other fixtures — so syncing it to the production install brings only
+// the canary's own definitions and never drifts from the staging copies.
+func TestCanaryFixtureIsStagingSubset(t *testing.T) {
+	want := map[string]bool{
+		"agents/staging-suite-gitlab.yml":             true,
+		"workflows/staging-suite-workflow.yml":        true,
+		"repo-groups/staging-suite-fixture-group.yml": true,
+	}
+	const canaryRoot = "../../staging-tests/fixtures/canary/.alcove"
+	for dir := range map[string]bool{"agents": true, "workflows": true, "repo-groups": true} {
+		entries, err := os.ReadDir(filepath.Join(canaryRoot, dir))
+		if err != nil {
+			t.Fatalf("reading canary fixture dir %s: %v", dir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			rel := dir + "/" + e.Name()
+			if !want[rel] {
+				t.Errorf("canary fixture %s is not part of the canary set", rel)
+				continue
+			}
+			want[rel] = false
+		}
+	}
+	for rel, missing := range want {
+		if missing {
+			t.Errorf("canary fixture %s is missing", rel)
+			continue
+		}
+		staging, err := os.ReadFile(filepath.Join(fixtureRoot, rel))
+		if err != nil {
+			t.Fatalf("reading staging fixture %s: %v", rel, err)
+		}
+		canary, err := os.ReadFile(filepath.Join(canaryRoot, rel))
+		if err != nil {
+			t.Fatalf("reading canary fixture %s: %v", rel, err)
+		}
+		if string(staging) != string(canary) {
+			t.Errorf("canary fixture %s differs from the staging copy; copy it again", rel)
+		}
+	}
+}
