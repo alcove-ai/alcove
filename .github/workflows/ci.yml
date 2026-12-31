@@ -777,6 +777,10 @@ jobs:
             echo "FAIL: no command lines found in the fixture prompt block"
             exit 1
           fi
+          if [ "$(wc -l < /tmp/fixture-cmds)" -lt 2 ]; then
+            echo "FAIL: fewer than two command lines in the fixture prompt block; a reworded prompt must not skip one"
+            exit 1
+          fi
           export DEV_CONTAINER_HOST=localhost:19090 DEV_TOKEN=ci-test-token
           expected_readme="$(head -1 README.md)"
           # Every extracted line must be valid shell and must run; the
