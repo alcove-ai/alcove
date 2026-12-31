@@ -223,9 +223,16 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # fail run "error" with exit code 7, both transcripts read after a fresh
 # sign-in). executable-run came off after v0.63.28 proved it there (the
 # exec fixture ran as a pod with its args and env in the transcript).
+# gitlab-publish and workflow-run came off after v0.63.34 proved them
+# there (13 passed, 0 failed: both checks ran for real and passed).
+# k8s-cred-run came off with them per the goal 11/15 split: it SKIPs
+# while its settings are unset, so it holds nothing until goal 15 turns
+# it on, and then it decides from its first run. model-call and
+# dev-container-run stay on the list until they pass against the real
+# staging with their settings; they SKIP without them.
 # ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
 # tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-k8s-cred-run model-call gitlab-publish workflow-run dev-container-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-model-call dev-container-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and

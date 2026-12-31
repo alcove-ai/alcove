@@ -1070,8 +1070,10 @@ assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # A secret key holding something else than the runner was told: the
-# transcript's value does not match and the check fails, report only.
-run_case "line 4: wrong k8s-secret value fails" 0 \
+# transcript's value does not match and the check fails. k8s-cred-run
+# came off the report-only default with the goal 11/15 split (it SKIPs
+# while its settings are unset), so its failures decide: exit 1, no tag.
+run_case "line 4: wrong k8s-secret value fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_K8S_CRED_TRANSCRIPT=wrong \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
@@ -1079,7 +1081,7 @@ run_case "line 4: wrong k8s-secret value fails" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4f"
 assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
-assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
+assert_not_in "k8s wrong value: no report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
 assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CREDENTIAL=alcove-suite-k8s-expected"
 assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
 kill "$fake_pid" 2>/dev/null
@@ -1232,7 +1234,8 @@ kill "$fake_pid" 2>/dev/null
 # Bridge's fixture run and workflow simulation publish through the same
 # API the real ones use, so the suite's read-back and cleanup logic runs
 # end to end. Both checks SKIP without the settings, which the pass route
-# above already asserts.
+# above already asserts. Both decide (v0.63.34 proved them on the real
+# staging), so a failing case below exits 1 with no report-only tag.
 
 # run_gl_case NAME EXPECTED_EXIT [extra env assignments...] — run_case
 # plus a fake GitLab. The GitLab's event log lands in $glevents.
@@ -1303,14 +1306,16 @@ assert_in  "line 6: run deleted" '"event": "delete"' "$events"
 assert_not_in "line 6: token never in output" "alcove-suite-gitlab-test-token"
 kill "$fake_pid" 2>/dev/null
 
-# A refused push makes the run record error 9: report only, and the
-# branch cleanup is skipped (there is no branch).
-run_gl_case "line 6: a refused push fails the check" 0 \
+# A refused push makes the run record error 9: the check decides
+# (gitlab-publish came off the report-only default after v0.63.34
+# proved it on the real staging), so exit 1, no tag. The branch
+# cleanup is skipped (there is no branch).
+run_gl_case "line 6: a refused push fails the check" 1 \
   FAKE_SCHEDULE_MODE=once FAKE_GITLAB_MODE=push-refused \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l6b"
 assert_in  "line 6 refused: reported" "REPORT: FAIL gitlab-publish"
-assert_in  "line 6 refused: report-only tag" "REPORT: FAIL gitlab-publish (report only)"
+assert_not_in "line 6 refused: no report-only tag" "REPORT: FAIL gitlab-publish (report only)"
 assert_in  "line 6 refused: wording" "returned HTTP 400"
 kill "$fake_pid" 2>/dev/null
 
@@ -1355,19 +1360,20 @@ assert_not_in "line 7 leftover: token never in output" "alcove-suite-gitlab-test
 kill "$fake_pid" 2>/dev/null
 
 # The bridge action failing (no MR) fails the check even though the
-# workflow run itself completed.
-run_gl_case "line 7: a failed bridge action fails the check" 0 \
+# workflow run itself completed. workflow-run came off the report-only
+# default with v0.63.34, so the failure decides: exit 1, no tag.
+run_gl_case "line 7: a failed bridge action fails the check" 1 \
   FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-mr \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l7b"
 assert_in  "line 7 no-mr: reported" "REPORT: FAIL workflow-run"
-assert_in  "line 7 no-mr: report-only tag" "REPORT: FAIL workflow-run (report only)"
+assert_not_in "line 7 no-mr: no report-only tag" "REPORT: FAIL workflow-run (report only)"
 assert_in  "line 7 no-mr: wording" "the bridge step did not succeed"
 kill "$fake_pid" 2>/dev/null
 
 # An agent step that produces no outputs means the bridge step consumed
-# nothing: the check fails on the missing branch output.
-run_gl_case "line 7: no outputs passed on fails the check" 0 \
+# nothing: the check fails on the missing branch output, and decides.
+run_gl_case "line 7: no outputs passed on fails the check" 1 \
   FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_MODE=no-output \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l7c"
@@ -1375,8 +1381,8 @@ assert_in  "line 7 no-output: reported" "REPORT: FAIL workflow-run"
 assert_in  "line 7 no-output: wording" "produced no branch output"
 kill "$fake_pid" 2>/dev/null
 
-# A run that never ends is cancelled by the check, then fails.
-run_gl_case "line 7: a stuck run is cancelled and fails" 0 \
+# A run that never ends is cancelled by the check, then fails, deciding.
+run_gl_case "line 7: a stuck run is cancelled and fails" 1 \
   FAKE_SCHEDULE_MODE=once FAKE_WORKFLOW_HANG=1 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l7d"
