@@ -32,6 +32,15 @@ prompt: |
 # Pinned for the same reason as the model fixture: the fallback model
 # name is undated and Vertex rejects it.
 model: claude-haiku-4-5@20251001
+# monitor mode: without it the Gate enforces, and the fixture carries no
+# github scope (the dispatcher adds a service to the scope only when a
+# team credential for it resolves, and this fixture has none), so
+# github.com is neither a MITM domain nor on the proxy's domain
+# allowlist and the run's own repository clone is denied with 403 —
+# skiff-init logs the failure and the run still finishes, so the check
+# would fail on the missing README proof with no trace of why. Monitor
+# mode passes the clone through and logs it, like the model fixture.
+enforcement_mode: monitor
 repo_group: alcove-suite-fixture-group
 dev_container:
   image: ghcr.io/alcove-ai/alcove-dev:latest
