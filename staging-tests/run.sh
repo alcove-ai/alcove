@@ -41,6 +41,9 @@
 #                                k8s-secret credential check (optional;
 #                                the check SKIPs without it)
 #   ALCOVE_SUITE_K8S_CREDENTIAL_VALUE  the dummy value that key must carry
+#   ALCOVE_SUITE_MODEL_LOG_WAIT  seconds the model-call check polls the
+#                                proxy log for the model call's entry
+#                                (default 60; the Gate flushes every 5 s)
 # Exit 0 = pass, 1 = fail. Only bash, curl and coreutils are needed, so the
 # runner image stays small.
 #
@@ -185,17 +188,29 @@ model_marker="ALCOVE-SUITE-MODEL-FIXTURE"       # the model fixture must print t
 model_credential="${ALCOVE_SUITE_MODEL_CREDENTIAL:-}"
 outbound_run_wait="${ALCOVE_SUITE_OUTBOUND_RUN_WAIT:-600}"
 model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
+# The Gate flushes its proxy log to the Ledger every 5 s, so the model
+# call's entry can land a few reads after the run finishes; the check
+# polls for it this long before failing. 60 s covers several flush
+# cycles plus a slow write.
+model_log_wait="${ALCOVE_SUITE_MODEL_LOG_WAIT:-60}"
 
 # Line-8 settings. The prompt fixture is a prompt agent with a public
-# dev container image and the fixture repo group (both already in the
-# fixture repository): its answer must prove the run happened inside
-# the dev container (python, which only the image provides) and that
-# the group's repository was checked out (the repo's README). Like the
+# dev container image (the project's own dev image, whose base is
+# Debian while the task image is ubi9) and the fixture repo group (both
+# already in the fixture repository): its answer must prove the run
+# happened inside the dev container (the /etc/os-release ID line the
+# image answers with — a value the prompt never names and the task
+# image cannot produce, so a model that only echoes its prompt cannot
+# fake it; only the ID, not the VERSION_ID, because the image floats
+# with latest and a newer Debian must not stop a release) and that the
+# group's repository was checked out (the repo's README). Like the
 # model fixture it needs the model provider credential (goal line 4),
 # so the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none.
 prompt_agent="alcove-suite-prompt-fixture"     # prompt agent in a dev container
 prompt_marker="ALCOVE-SUITE-PROMPT-FIXTURE"    # the prompt fixture prints this
 prompt_repo_needle="# alcove-tests"            # head of the group repo's README
+prompt_os_id="ID=debian"                       # /etc/os-release ID in the dev image
+prompt_transcript_file="$(mktemp)"             # the transcript answer, grepped needle by needle
 prompt_run_wait="${ALCOVE_SUITE_PROMPT_RUN_WAIT:-600}"
 
 # Line-6/7 settings. The GitLab fixture pushes a marker commit to a
@@ -574,6 +589,54 @@ transcript_readable() {
   return 0
 }
 
+# transcript_of TAG ID -> prints the transcript-only endpoint's body, or
+# returns 1 with a REPORT line. The session-detail body embeds the run's
+# prompt, so any grep over it can match text the model never said; this
+# endpoint answers with only the session id and the transcript, which is
+# why the model-answer checks read their markers here.
+transcript_of() {
+  local tag="$1" id="$2"
+  request GET "/api/v1/sessions/$id/transcript" || return 1
+  if [ "$code" != "200" ]; then
+    report FAIL "$tag" "transcript of $id returned $code: $body" >&2
+    return 1
+  fi
+  printf '%s' "$body"
+}
+
+# proxy_log_model_entry TAG ID -> 0 once the proxy log carries the model
+# call's own entry, 1 after MODEL_LOG_WAIT seconds without one. The Gate
+# flushes its log every 5 s, so a completed run's entry can arrive a few
+# reads late: the endpoint is polled instead of read once. The entry must
+# be the model call's own ("service":"llm" with "decision":"allow" in one
+# proxy_log object): an unrelated entry (a GitHub fetch, a deny) does not
+# pass. On failure the message says how long it waited and prints the
+# masked body, so "no entry at all" and "entries of the wrong shape" can
+# be told apart. Bypassing the Gate (an empty log on a completed run) is
+# exactly what this exists to catch.
+proxy_log_model_entry() {
+  local tag="$1" id="$2" start=$SECONDS waited=0
+  while :; do
+    if ! request GET "/api/v1/sessions/$id/proxy-log"; then
+      report FAIL "$tag" "proxy log of $id unreachable: see above" >&2
+      return 1
+    fi
+    if [ "$code" != "200" ]; then
+      report FAIL "$tag" "proxy log of $id returned $code: $body" >&2
+      return 1
+    fi
+    if printf '%s' "$body" | grep -qE '\{[^}]*"service":"llm"[^}]*"decision":"allow"[^}]*\}'; then
+      return 0
+    fi
+    waited=$(( SECONDS - start ))
+    if [ "$waited" -ge "$model_log_wait" ]; then
+      report FAIL "$tag" "proxy log of $id has no model-call entry (\"service\":\"llm\" with \"decision\":\"allow\" in one proxy_log object) after ${waited}s: $(mask "$body")" >&2
+      return 1
+    fi
+    sleep "$poll_interval"
+  done
+}
+
 # --- schedule-check helpers -------------------------------------------------
 #
 # The fixture schedule's runs are dispatched by the Bridge's scheduler, not
@@ -869,7 +932,7 @@ finish() {
     # output by mask() anyway.
     token=""
   fi
-  rm -f "$bodyfile" "$datafile" "$authfile" "$gitlabauthfile"
+  rm -f "$bodyfile" "$datafile" "$authfile" "$gitlabauthfile" "$prompt_transcript_file"
   echo "REPORT: staging-work checks: $(( ${work_total:-0} - work_failures - work_skips - ${report_only_failures:-0} )) passed, $work_failures failed, $work_skips skipped"
   if [ "${report_only_failures:-0}" -gt 0 ]; then
     echo "REPORT: staging-work report-only checks: $report_only_failures failed (report only: a check not yet proven on the real staging decides nothing yet)"
@@ -1860,13 +1923,17 @@ fi
 # 15. A model call through the Gate proxy in monitor mode (goal line 5).
 # The model fixture is a minimal prompt agent: its dispatch is exactly
 # one model call, and monitor mode means the Gate logs the call without
-# enforcing anything. Two assertions: the run's result (completed, exit
-# code 0, the marker line the model was told to print) and the proxy log
-# (the session's proxy-log endpoint answers with at least one event, so
-# the call really went through the Gate). SKIPs while no model provider
-# credential is provisioned for the test user (goal line 4). Report only
-# for now: it starts on the list and comes off once it has passed on the
-# real staging.
+# enforcing anything. Three assertions: the run's recorded state
+# (completed, exit code 0), the marker line the model was told to print
+# (read from the transcript endpoint, never the session-detail body —
+# the detail embeds the prompt, which already contains the marker, so a
+# run that printed nothing would still match it), and the proxy log (the
+# session's proxy-log endpoint carries the model call's own entry: a
+# "service":"llm" object with "decision":"allow". The Gate flushes its
+# log every 5 s, so the endpoint is polled for up to
+# ALCOVE_SUITE_MODEL_LOG_WAIT seconds instead of read once). SKIPs while
+# no model provider credential is provisioned for the test user (goal
+# line 4).
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP model-call "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1879,32 +1946,26 @@ else
   model_session=""
   if model_session="$(agent_run model-call "$model_agent")"; then
     owned_agent_ids="$owned_agent_ids $model_session:model-call"
-    # The run's result: completed with exit code 0 and the marker line the
-    # model was told to print. No pod-hostname proof here: a prompt run's
-    # transcript is the model's answer, and the model cannot be told to
-    # know the pod's name; the marker line is the whole assertion.
+    # The run's recorded state comes from the session detail; the marker
+    # line comes from the transcript endpoint. No pod-hostname proof
+    # here: a prompt run's transcript is the model's answer, and the
+    # model cannot be told to know the pod's name; the marker line is
+    # the whole answer-side assertion.
     if agent_wait_terminal model-call "$model_session" "$model_run_wait" && \
        request GET "/api/v1/sessions/$model_session" && [ "$code" = "200" ] && \
        printf '%s' "$body" | grep -q '"status":"completed"' && \
        printf '%s' "$body" | grep -q "\"exit_code\":0" && \
-       printf '%s' "$body" | grep -qF "$model_marker done"; then
-      # The proxy log is the Gate-side proof: at least one event for this
-      # session means the model call was routed and logged (monitor mode
-      # logs everything and blocks nothing). An empty log with a completed
-      # run means the call bypassed the Gate, which is exactly what this
-      # check exists to catch.
-      if ! request GET "/api/v1/sessions/$model_session/proxy-log"; then
-        report FAIL model-call "proxy log of $model_session unreachable: see above"
-        line5mod_ok=0
-      elif [ "$code" != "200" ]; then
-        report FAIL model-call "proxy log of $model_session returned $code: $body"
-        line5mod_ok=0
-      elif ! printf '%s' "$body" | grep -q '"type"'; then
-        report FAIL model-call "proxy log of $model_session is empty (no Gate event for the model call)"
+       transcript_of model-call "$model_session" | grep -qF "$model_marker done"; then
+      # The proxy log is the Gate-side proof: the model call's own entry
+      # means the call was routed and logged (monitor mode logs
+      # everything and blocks nothing). An empty log — or one with only
+      # unrelated entries — on a completed run means the call bypassed
+      # the Gate, which is exactly what this check exists to catch.
+      if ! proxy_log_model_entry model-call "$model_session"; then
         line5mod_ok=0
       fi
     else
-      report FAIL model-call "the model run did not record completed with its marker: see above"
+      report FAIL model-call "the model run did not record completed with its marker in the transcript: see above"
       line5mod_ok=0
     fi
   else
@@ -1942,15 +2003,24 @@ check_gitlab_publish
 check_workflow_run
 
 # 18. A prompt agent with a dev container and a repo group (goal line
-# 8). The prompt fixture runs in a public dev container image with the
-# fixture repo group checked out. Four assertions on its answer: the
-# start and done markers, the head of the group repository's README
-# (the repo arrived) and the python line (only the dev container image
-# provides python, so the run happened inside it). No pod-hostname
-# proof: a prompt run's transcript is the model's answer, which cannot
-# be told to know the pod's name (see check 13). SKIPs while no model
-# provider credential is provisioned (goal line 4). Report only from
-# the start.
+# 8). The prompt fixture runs in the project's own public dev container
+# image (the shim is baked into that image; an arbitrary public image
+# has no exec endpoint to reach) with the fixture repo group checked
+# out, and reaches the dev container through the exec endpoint its shim
+# exposes (the same route any prompt agent uses: POST
+# http://$DEV_CONTAINER_HOST/exec with the run's DEV_TOKEN). Assertions
+# on its answer: completed with exit code 0, the start and done
+# markers, the head of the group repository's README (the repo
+# arrived) and the /etc/os-release ID line the dev image answers with —
+# a value the prompt never names and the task image (ubi9) cannot
+# produce, so the run provably happened inside the dev container. The
+# marker and README assertions read the transcript endpoint, never the
+# session-detail body: the detail embeds the prompt, which already
+# contains every marker, so a whole-body grep would pass on a run that
+# printed nothing. No pod-hostname proof: a prompt run's transcript is
+# the model's answer, which cannot be told to know the pod's name (see
+# check 13). SKIPs while no model provider credential is provisioned
+# (goal line 4).
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP dev-container-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -1963,21 +2033,24 @@ else
   prompt_session=""
   if prompt_session="$(agent_run dev-container-run "$prompt_agent")"; then
     owned_agent_ids="$owned_agent_ids $prompt_session:dev-container-run"
-    # The run's result: completed with exit code 0 and all four proofs
-    # in the answer. The repo needle is the group repository's README
-    # title: the fixture is told to print its first lines, so its
-    # presence proves the checkout, not a memorized string.
+    # The run's recorded state comes from the session detail; every
+    # answer-side proof comes from the transcript endpoint. The repo
+    # needle is the group repository's README title: the fixture is told
+    # to print its first lines, so its presence proves the checkout. The
+    # os-release ID is a value the prompt never names: only the dev
+    # container image can print it.
     if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait" && \
        request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ] && \
        printf '%s' "$body" | grep -q '"status":"completed"' && \
        printf '%s' "$body" | grep -q '"exit_code":0' && \
-       printf '%s' "$body" | grep -qF "$prompt_marker start" && \
-       printf '%s' "$body" | grep -qF "$prompt_repo_needle" && \
-       printf '%s' "$body" | grep -qF "$prompt_marker dev-container=python" && \
-       printf '%s' "$body" | grep -qF "$prompt_marker done"; then
+       transcript_of dev-container-run "$prompt_session" > "$prompt_transcript_file" && \
+       grep -qF "$prompt_marker start" "$prompt_transcript_file" && \
+       grep -qF "$prompt_repo_needle" "$prompt_transcript_file" && \
+       grep -qF "$prompt_os_id" "$prompt_transcript_file" && \
+       grep -qF "$prompt_marker done" "$prompt_transcript_file"; then
       :
     else
-      report FAIL dev-container-run "the prompt run did not record completed with the dev-container and repo-group proofs: see above"
+      report FAIL dev-container-run "the prompt run did not record completed with the dev-container and repo-group proofs in the transcript: see above"
       line8_ok=0
     fi
   else
