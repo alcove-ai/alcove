@@ -219,8 +219,33 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if a.DevContainer == nil || a.DevContainer.Image == "" {
 				t.Errorf("prompt fixture must use a dev container")
 			}
+			// The shim is baked into the project's own dev image, never
+			// injected: an arbitrary public image has no exec endpoint on
+			// 9090, so the fixture must use this one.
+			if a.DevContainer.Image != "ghcr.io/alcove-ai/alcove-dev:latest" {
+				t.Errorf("prompt fixture must use the project's dev image (the shim is baked into it), got %q", a.DevContainer.Image)
+			}
 			if strings.Contains(a.Prompt, "ALCOVE-SUITE-PROMPT-FIXTURE") == false {
 				t.Errorf("prompt fixture prompt must carry the suite marker")
+			}
+			// The prompt must wait for the shim's healthz (the image
+			// starts PostgreSQL before the shim) and reach the dev
+			// container through the exec endpoint, the route every
+			// prompt agent uses.
+			if !strings.Contains(a.Prompt, "$DEV_CONTAINER_HOST") ||
+				!strings.Contains(a.Prompt, "/healthz") ||
+				!strings.Contains(a.Prompt, "/exec") ||
+				!strings.Contains(a.Prompt, "/workspace/README.md") {
+				t.Errorf("prompt fixture must wait for healthz and run its proofs through the exec endpoint")
+			}
+			// The os-release ID is the dev-container proof, so the prompt
+			// must never name it; and the image floats with latest, so no
+			// VERSION_ID may be asserted anywhere.
+			if strings.Contains(a.Prompt, "ID=debian") {
+				t.Errorf("prompt fixture prompt must not name the os-release ID the suite checks for")
+			}
+			if strings.Contains(a.Prompt, "VERSION_ID") {
+				t.Errorf("prompt fixture must not assert VERSION_ID: the dev image floats with latest and a newer Debian must not stop a release")
 			}
 			if a.Model != "claude-haiku-4-5@20251001" {
 				t.Errorf("prompt fixture must pin a dated model name (the dispatcher fallback is undated and Vertex rejects it), got %q", a.Model)

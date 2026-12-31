@@ -1217,12 +1217,30 @@ kill "$fake_pid" 2>/dev/null
 
 # --- line 8: a prompt agent in a dev container with a repo group ------------
 #
+# The fixture's command lines must be valid shell before anything else
+# runs them: bash -n every command line in the prompt block. The CI
+# dev-container job runs the exec command unchanged against the real
+# dev image; here only the syntax is proven, cheaply, on every run.
+fixture_cmds="$(awk '/^prompt: \|/ {f=1; next} f && /^[^ ]/ {exit} f && /^ +(curl|for) /' \
+  "$here/fixtures/.alcove/agents/staging-suite-prompt.yml" | sed 's/^ *//')"
+if [ -z "$fixture_cmds" ]; then
+  bad "fixture commands: none found in the prompt fixture's prompt block"
+else
+  while IFS= read -r c; do
+    if bash -n <<< "$c" 2>/dev/null; then
+      ok "fixture command is valid shell: ${c%% *}"
+    else
+      bad "fixture command is not valid shell: $c"
+    fi
+  done <<< "$fixture_cmds"
+fi
+
 # The prompt fixture's answer must carry the start/done markers, the
 # group repo's README head (the checkout proof) and the dev container's
-# os-release ID and VERSION_ID lines (the dev-container proof: values
-# the prompt never names). It needs the model credential like the
-# model-call check, and decides like it: it runs for real with the
-# model settings, from its first release, per the goal's criterion 1.
+# os-release ID line (the dev-container proof: a value the prompt never
+# names). It needs the model credential like the model-call check, and
+# decides like it: it runs for real with the model settings, from its
+# first release, per the goal's criterion 1.
 
 run_case "line 8: dev-container-run pass (decide)" 0 \
   "${SCHED_ENV[@]}" \

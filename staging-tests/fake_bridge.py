@@ -199,28 +199,43 @@ PROMPT_AGENT = "alcove-suite-prompt-fixture"
 PROMPT_MARKER = "ALCOVE-SUITE-PROMPT-FIXTURE"
 PROMPT_REPO_NEEDLE = "# alcove-tests"
 PROMPT_OS_ID = "ID=debian"
-PROMPT_OS_VERSION = "VERSION_ID=13"
 
-# The prompts the real fixture agents carry, verbatim from their
-# definitions: the dispatched runs serve them in their session detail,
-# like the real Bridge (whose session detail embeds the session's
-# prompt). The prompt holds every marker line, so a check that greps the
-# whole detail body instead of the transcript would pass a run that
-# printed nothing — which is exactly what the red cases prove it does
-# not do. The os-release values are deliberately absent: the prompt
-# never names them.
-MODEL_PROMPT = ("Print exactly this line and stop: %s done" % MODEL_MARKER)
-PROMPT_PROMPT = """You are staging-suite test data. Do exactly this and nothing else:
-1. Print the line %s start.
-2. Run this one command (it reaches the dev container through its exec
-   endpoint; $DEV_CONTAINER_HOST and $DEV_TOKEN are already set in your
-   environment):
-   curl -s -X POST "http://$DEV_CONTAINER_HOST/exec" -H "Authorization: Bearer $DEV_TOKEN" -H "Content-Type: application/json" -d '{"cmd":"head -3 /workspace/README.md; grep -h -E \\"^(ID|VERSION_ID)=\\" /etc/os-release | tr -d '\\"","timeout":60}'
-   The endpoint answers with one JSON object per line. Print, verbatim,
-   everything the stdout and exit lines carry (the "data" fields and the
-   exit code) — nothing else.
-3. Print %s done. Then stop.
-""" % (PROMPT_MARKER, PROMPT_MARKER)
+# The prompts the real fixture agents carry are read from the fixture
+# files themselves, so the fake's answers and the fixtures cannot drift
+# apart: the dispatched runs serve the definition's own prompt in their
+# session detail, like the real Bridge (whose session detail embeds the
+# session's prompt). The prompt holds every marker line, so a check that
+# greps the whole detail body instead of the transcript would pass a run
+# that printed nothing — which is exactly what the red cases prove it
+# does not do. The dev container's os-release ID is deliberately absent:
+# the prompt never names it.
+
+
+def fixture_prompt(fixture_file):
+    """The `prompt: |` block of a fixture agent definition, read from
+    staging-tests/fixtures/.alcove/agents/<file> beside this file, so
+    the fake's answers and the fixtures cannot drift apart."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "fixtures", ".alcove", "agents", fixture_file)
+    lines = []
+    with open(path) as f:
+        in_block = False
+        indent = 0
+        for line in f.read().splitlines():
+            if not in_block:
+                if line.startswith("prompt: |"):
+                    in_block = True
+                continue
+            # The block ends at the first line back at column 0 (the
+            # next key or a comment).
+            if line.strip() and not line.startswith(" "):
+                break
+            if not lines:
+                indent = len(line) - len(line.lstrip())
+            lines.append(line[indent:] if len(line) > indent else "")
+    if not lines:
+        raise ValueError("no prompt block in " + path)
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def agent_prompt(kind):
@@ -229,9 +244,9 @@ def agent_prompt(kind):
     the definition's own prompt for the prompt agents, the placeholder
     the real Bridge records for executable ones."""
     if kind == "model":
-        return MODEL_PROMPT
+        return fixture_prompt("staging-suite-model.yml")
     if kind == "prompt":
-        return PROMPT_PROMPT
+        return fixture_prompt("staging-suite-prompt.yml")
     return "Executable agent: /bin/sh"
 GITLAB_AGENT = "alcove-suite-gitlab-fixture"
 GITLAB_MARKER = "ALCOVE-SUITE-GITLAB-FIXTURE"
@@ -265,20 +280,20 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
     if kind == "prompt":
         # The lines the real fixture is told to print: the start marker,
         # the group repo's README head (the checkout proof), the dev
-        # container's os-release ID and VERSION_ID lines (the
-        # dev-container proof: values the prompt never names) and the
-        # done marker. The modes drop one proof each, or all markers,
-        # like a model that did not follow instructions.
+        # container's os-release ID line (the dev-container proof: a
+        # value the prompt never names) and the done marker. The modes
+        # drop one proof each, or all markers, like a model that did not
+        # follow instructions.
         mode = env("FAKE_PROMPT_TRANSCRIPT")
         if mode == "no-marker":
             return "I forgot the lines I was told to print."
         lines = ["%s start" % PROMPT_MARKER, PROMPT_REPO_NEEDLE,
-                 PROMPT_OS_ID, PROMPT_OS_VERSION,
+                 PROMPT_OS_ID,
                  "%s done" % PROMPT_MARKER]
         if mode == "no-repo":
             lines.pop(1)
         elif mode == "no-os-release":
-            del lines[2:4]
+            lines.pop(2)
         return "\n".join(lines)
     if kind == "gitlab":
         # The push happened when the run turned terminal; the lines carry

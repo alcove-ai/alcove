@@ -195,19 +195,21 @@ model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
 model_log_wait="${ALCOVE_SUITE_MODEL_LOG_WAIT:-60}"
 
 # Line-8 settings. The prompt fixture is a prompt agent with a public
-# dev container image and the fixture repo group (both already in the
-# fixture repository): its answer must prove the run happened inside
-# the dev container (the /etc/os-release ID and VERSION_ID lines the
-# pinned image answers with — values the prompt never names, so a model
-# that only echoes its prompt cannot produce them) and that the group's
-# repository was checked out (the repo's README). Like the model
-# fixture it needs the model provider credential (goal line 4), so the
-# check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none.
+# dev container image (the project's own dev image, whose base is
+# Debian while the task image is ubi9) and the fixture repo group (both
+# already in the fixture repository): its answer must prove the run
+# happened inside the dev container (the /etc/os-release ID line the
+# image answers with — a value the prompt never names and the task
+# image cannot produce, so a model that only echoes its prompt cannot
+# fake it; only the ID, not the VERSION_ID, because the image floats
+# with latest and a newer Debian must not stop a release) and that the
+# group's repository was checked out (the repo's README). Like the
+# model fixture it needs the model provider credential (goal line 4),
+# so the check SKIPs while ALCOVE_SUITE_MODEL_CREDENTIAL names none.
 prompt_agent="alcove-suite-prompt-fixture"     # prompt agent in a dev container
 prompt_marker="ALCOVE-SUITE-PROMPT-FIXTURE"    # the prompt fixture prints this
 prompt_repo_needle="# alcove-tests"            # head of the group repo's README
-prompt_os_id="ID=debian"                       # /etc/os-release ID in the pinned image
-prompt_os_version="VERSION_ID=13"              # /etc/os-release VERSION_ID ditto
+prompt_os_id="ID=debian"                       # /etc/os-release ID in the dev image
 prompt_transcript_file="$(mktemp)"             # the transcript answer, grepped needle by needle
 prompt_run_wait="${ALCOVE_SUITE_PROMPT_RUN_WAIT:-600}"
 
@@ -930,7 +932,7 @@ finish() {
     # output by mask() anyway.
     token=""
   fi
-  rm -f "$bodyfile" "$datafile" "$authfile" "$gitlabauthfile"
+  rm -f "$bodyfile" "$datafile" "$authfile" "$gitlabauthfile" "$prompt_transcript_file"
   echo "REPORT: staging-work checks: $(( ${work_total:-0} - work_failures - work_skips - ${report_only_failures:-0} )) passed, $work_failures failed, $work_skips skipped"
   if [ "${report_only_failures:-0}" -gt 0 ]; then
     echo "REPORT: staging-work report-only checks: $report_only_failures failed (report only: a check not yet proven on the real staging decides nothing yet)"
@@ -2001,22 +2003,24 @@ check_gitlab_publish
 check_workflow_run
 
 # 18. A prompt agent with a dev container and a repo group (goal line
-# 8). The prompt fixture runs in a public dev container image with the
-# fixture repo group checked out, and reaches the dev container through
-# the exec endpoint its shim exposes (the same route any prompt agent
-# uses: POST http://$DEV_CONTAINER_HOST/exec with the run's DEV_TOKEN).
-# Assertions on its answer: completed with exit code 0, the start and
-# done markers, the head of the group repository's README (the repo
-# arrived) and the /etc/os-release ID and VERSION_ID lines the pinned
-# dev container image answers with — values the prompt never names and
-# the normal task image cannot produce, so the run provably happened
-# inside the dev container. The marker and README assertions read the
-# transcript endpoint, never the session-detail body: the detail embeds
-# the prompt, which already contains every marker, so a whole-body grep
-# would pass on a run that printed nothing. No pod-hostname proof: a
-# prompt run's transcript is the model's answer, which cannot be told
-# to know the pod's name (see check 13). SKIPs while no model provider
-# credential is provisioned (goal line 4).
+# 8). The prompt fixture runs in the project's own public dev container
+# image (the shim is baked into that image; an arbitrary public image
+# has no exec endpoint to reach) with the fixture repo group checked
+# out, and reaches the dev container through the exec endpoint its shim
+# exposes (the same route any prompt agent uses: POST
+# http://$DEV_CONTAINER_HOST/exec with the run's DEV_TOKEN). Assertions
+# on its answer: completed with exit code 0, the start and done
+# markers, the head of the group repository's README (the repo
+# arrived) and the /etc/os-release ID line the dev image answers with —
+# a value the prompt never names and the task image (ubi9) cannot
+# produce, so the run provably happened inside the dev container. The
+# marker and README assertions read the transcript endpoint, never the
+# session-detail body: the detail embeds the prompt, which already
+# contains every marker, so a whole-body grep would pass on a run that
+# printed nothing. No pod-hostname proof: a prompt run's transcript is
+# the model's answer, which cannot be told to know the pod's name (see
+# check 13). SKIPs while no model provider credential is provisioned
+# (goal line 4).
 work_total=$(( work_total + 1 ))
 if [ -z "$fixture_repo_url" ]; then
   report SKIP dev-container-run "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
@@ -2033,8 +2037,8 @@ else
     # answer-side proof comes from the transcript endpoint. The repo
     # needle is the group repository's README title: the fixture is told
     # to print its first lines, so its presence proves the checkout. The
-    # os-release needles are values the prompt never names: only the
-    # pinned dev container image can print them.
+    # os-release ID is a value the prompt never names: only the dev
+    # container image can print it.
     if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait" && \
        request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ] && \
        printf '%s' "$body" | grep -q '"status":"completed"' && \
@@ -2043,7 +2047,6 @@ else
        grep -qF "$prompt_marker start" "$prompt_transcript_file" && \
        grep -qF "$prompt_repo_needle" "$prompt_transcript_file" && \
        grep -qF "$prompt_os_id" "$prompt_transcript_file" && \
-       grep -qF "$prompt_os_version" "$prompt_transcript_file" && \
        grep -qF "$prompt_marker done" "$prompt_transcript_file"; then
       :
     else
