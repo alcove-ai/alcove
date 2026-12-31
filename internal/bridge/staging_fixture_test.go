@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/alcove-ai/alcove/internal"
 )
 
 // The staging-suite fixtures (staging-tests/fixtures/.alcove/) are the test
@@ -497,5 +499,81 @@ func TestCanaryFixtureIsStagingSubset(t *testing.T) {
 		if string(staging) != string(canary) {
 			t.Errorf("canary fixture %s differs from the staging copy; copy it again", rel)
 		}
+	}
+}
+
+// The staging suite's model-call check finds the model call's own proxy-log
+// entry with the shell pattern proxy_log_model_entry greps for
+// (staging-tests/run.sh):
+//
+//	\{[^}]*"service":"llm"[^}]*"decision":"allow"[^}]*\}
+//
+// The Gate writes internal.ProxyLogEntry rows and the Bridge's proxy-log
+// endpoint serves them as {"session_id", "proxy_log"}. This test marshals a
+// real entry the way that endpoint answers and matches the suite's pattern
+// against the exact bytes the check reads, so the pattern cannot drift from
+// the entry shape again (it once grepped for a "type" field the entry never
+// had, and could never pass on the real staging). Entries the model call did
+// not make must not match: that is the "own entry" half of the check.
+func TestStagingSuiteModelCallProxyLogPattern(t *testing.T) {
+	pattern := regexp.MustCompile(`\{[^}]*"service":"llm"[^}]*"decision":"allow"[^}]*\}`)
+
+	proxyLogBody := func(entries ...internal.ProxyLogEntry) []byte {
+		t.Helper()
+		rows := make([]json.RawMessage, 0, len(entries))
+		for _, e := range entries {
+			row, err := json.Marshal(e)
+			if err != nil {
+				t.Fatalf("marshaling ProxyLogEntry: %v", err)
+			}
+			rows = append(rows, row)
+		}
+		body, err := json.Marshal(struct {
+			SessionID string            `json:"session_id"`
+			ProxyLog  []json.RawMessage `json:"proxy_log"`
+		}{SessionID: "528a5f8f-4606-40bd-94e0-bbc30a285d73", ProxyLog: rows})
+		if err != nil {
+			t.Fatalf("marshaling proxy-log body: %v", err)
+		}
+		return body
+	}
+
+	modelCall := internal.ProxyLogEntry{
+		Timestamp:  time.Date(2026, 12, 28, 19, 49, 0, 0, time.UTC),
+		Method:     "POST",
+		URL:        "https://model.provider.invalid/v1/messages",
+		Service:    "llm",
+		Operation:  "v1/messages",
+		Decision:   "allow",
+		StatusCode: 200,
+		SessionID:  "528a5f8f-4606-40bd-94e0-bbc30a285d73",
+	}
+
+	if !pattern.Match(proxyLogBody(modelCall)) {
+		t.Errorf("the suite's pattern does not match the body the proxy-log endpoint serves for a real allowed model call")
+	}
+
+	// An unrelated entry in the same log must not pass the check: only
+	// entries that are the model call's own (service llm, decision allow)
+	// count.
+	unrelated := modelCall
+	unrelated.URL = "https://github.com/alcove-ai/alcove-tests.git/git-upload-pack"
+	unrelated.Service = "github"
+	unrelated.Operation = "git"
+	if pattern.Match(proxyLogBody(unrelated)) {
+		t.Errorf("the suite's pattern matches an unrelated (github) entry; the check must look for the model call's own entry")
+	}
+
+	// A model call the Gate denied is not an allowed model call either.
+	denied := modelCall
+	denied.Decision = "deny"
+	if pattern.Match(proxyLogBody(denied)) {
+		t.Errorf("the suite's pattern matches a denied model call; only decision allow passes")
+	}
+
+	// The late-arrival case: the check polls, so an empty log followed by
+	// the entry is the pass route; an empty log alone never matches.
+	if pattern.Match(proxyLogBody()) {
+		t.Errorf("the suite's pattern matches an empty proxy log")
 	}
 }

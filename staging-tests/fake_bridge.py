@@ -90,11 +90,21 @@ FAKE_PROMPT_RECORDS  status the prompt fixture run records instead of
                       "completed"
 FAKE_PROMPT_TRANSCRIPT what the prompt fixture's answer misses:
                       "no-repo" (no README line, the repo group never
-                      reached the run), "no-python" (no dev-container
-                      line, the run happened outside the dev container),
-                      "no-marker" (no marker lines at all)
-FAKE_PROXY_LOG       "empty" to answer the proxy-log endpoint with no
-                      events (the call bypassed the Gate)
+                      reached the run), "no-os-release" (no os-release
+                      lines, the run happened outside the dev container),
+                      "no-marker" (no marker lines at all). The run's
+                      prompt always carries the marker lines (like the
+                      real Bridge's detail), so these modes prove the
+                      checks read the transcript, never the prompt.
+FAKE_PROXY_LOG       what the proxy-log endpoint answers (the entries
+                      are the real ProxyLogEntry shape, like the real
+                      Bridge): "" (default, the model call's own entry:
+                      service llm, decision allow), "late" (the entry
+                      appears only after a few reads, like the Gate's
+                      5 s flush landing after the run finished), "empty"
+                      (no entries at all: the call bypassed the Gate),
+                      "unrelated" (only an entry the model call did not
+                      make, which must not pass the check)
 FAKE_GITLAB_URL      base URL of the fake GitLab (fake_gitlab.py) the
                       gitlab fixture run and the workflow simulation
                       publish to; without it both record the failure the
@@ -188,6 +198,41 @@ MODEL_MARKER = "ALCOVE-SUITE-MODEL-FIXTURE"
 PROMPT_AGENT = "alcove-suite-prompt-fixture"
 PROMPT_MARKER = "ALCOVE-SUITE-PROMPT-FIXTURE"
 PROMPT_REPO_NEEDLE = "# alcove-tests"
+PROMPT_OS_ID = "ID=debian"
+PROMPT_OS_VERSION = "VERSION_ID=13"
+
+# The prompts the real fixture agents carry, verbatim from their
+# definitions: the dispatched runs serve them in their session detail,
+# like the real Bridge (whose session detail embeds the session's
+# prompt). The prompt holds every marker line, so a check that greps the
+# whole detail body instead of the transcript would pass a run that
+# printed nothing — which is exactly what the red cases prove it does
+# not do. The os-release values are deliberately absent: the prompt
+# never names them.
+MODEL_PROMPT = ("Print exactly this line and stop: %s done" % MODEL_MARKER)
+PROMPT_PROMPT = """You are staging-suite test data. Do exactly this and nothing else:
+1. Print the line %s start.
+2. Run this one command (it reaches the dev container through its exec
+   endpoint; $DEV_CONTAINER_HOST and $DEV_TOKEN are already set in your
+   environment):
+   curl -s -X POST "http://$DEV_CONTAINER_HOST/exec" -H "Authorization: Bearer $DEV_TOKEN" -H "Content-Type: application/json" -d '{"cmd":"head -3 /workspace/README.md; grep -h -E \\"^(ID|VERSION_ID)=\\" /etc/os-release | tr -d '\\"","timeout":60}'
+   The endpoint answers with one JSON object per line. Print, verbatim,
+   everything the stdout and exit lines carry (the "data" fields and the
+   exit code) — nothing else.
+3. Print %s done. Then stop.
+""" % (PROMPT_MARKER, PROMPT_MARKER)
+
+
+def agent_prompt(kind):
+    """The prompt a dispatched fixture run's session detail serves, like
+    the real Bridge (whose session detail embeds the session's prompt):
+    the definition's own prompt for the prompt agents, the placeholder
+    the real Bridge records for executable ones."""
+    if kind == "model":
+        return MODEL_PROMPT
+    if kind == "prompt":
+        return PROMPT_PROMPT
+    return "Executable agent: /bin/sh"
 GITLAB_AGENT = "alcove-suite-gitlab-fixture"
 GITLAB_MARKER = "ALCOVE-SUITE-GITLAB-FIXTURE"
 WORKFLOW_NAME = "alcove-suite-workflow-fixture"
@@ -219,20 +264,21 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
         return answer
     if kind == "prompt":
         # The lines the real fixture is told to print: the start marker,
-        # the group repo's README head (the checkout proof), the python
-        # line (the dev-container proof) and the done marker. The modes
-        # drop one proof each, or all markers, like a model that did not
-        # follow instructions.
+        # the group repo's README head (the checkout proof), the dev
+        # container's os-release ID and VERSION_ID lines (the
+        # dev-container proof: values the prompt never names) and the
+        # done marker. The modes drop one proof each, or all markers,
+        # like a model that did not follow instructions.
         mode = env("FAKE_PROMPT_TRANSCRIPT")
         if mode == "no-marker":
             return "I forgot the lines I was told to print."
         lines = ["%s start" % PROMPT_MARKER, PROMPT_REPO_NEEDLE,
-                 "%s dev-container=python" % PROMPT_MARKER,
+                 PROMPT_OS_ID, PROMPT_OS_VERSION,
                  "%s done" % PROMPT_MARKER]
         if mode == "no-repo":
             lines.pop(1)
-        elif mode == "no-python":
-            lines.pop(2)
+        elif mode == "no-os-release":
+            del lines[2:4]
         return "\n".join(lines)
     if kind == "gitlab":
         # The push happened when the run turned terminal; the lines carry
@@ -340,6 +386,39 @@ def materialize_agent_run(sess):
         out["exit_code"] = int(env("FAKE_FAIL_EXIT", "7") or 7)
     out["finished_at"] = iso(time.time())
     return out
+
+
+def proxy_log_entries(sess):
+    """The proxy-log entries a dispatched run's endpoint answers with,
+    in the real ProxyLogEntry shape the Gate writes and the real
+    Bridge's proxy-log endpoint serves (no "events" key: the real
+    answer is only session_id and proxy_log). FAKE_PROXY_LOG picks the
+    case: "" (default) the model call's own entry, "late" the same entry
+    arriving a few reads after the run finished (the Gate flushes every
+    5 s, so a read can land before the write), "empty" nothing at all
+    (the call bypassed the Gate), "unrelated" only an entry the model
+    call did not make (a GitHub fetch), which must not pass the check."""
+    mode = env("FAKE_PROXY_LOG")
+    if mode == "empty":
+        return []
+    entry = {"timestamp": sess["started_at"], "method": "POST",
+             "url": "https://model.provider.invalid/v1/messages",
+             "service": "llm", "operation": "v1/messages",
+             "decision": "allow", "status_code": 200,
+             "session_id": sess["id"]}
+    if mode == "unrelated":
+        return [{"timestamp": sess["started_at"], "method": "POST",
+                 "url": "https://github.com/alcove-ai/alcove-tests.git"
+                        "/git-upload-pack",
+                 "service": "github", "operation": "git",
+                 "decision": "allow", "status_code": 200,
+                 "session_id": sess["id"]}]
+    if mode == "late":
+        reads = sess.get("proxy_log_reads", 0) + 1
+        sess["proxy_log_reads"] = reads
+        if reads <= 2:
+            return []
+    return [entry]
 
 
 def transcript_hidden(server):
@@ -816,22 +895,8 @@ class Handler(BaseHTTPRequestHandler):
             if sess is None:
                 self._json(404, {"error": "session or proxy log not found"})
                 return
-            # The model-call check (goal line 5) reads the same endpoint
-            # for the Gate-side proof of its model call: an events list,
-            # empty-able through FAKE_PROXY_LOG for its red case. The
-            # proxy_log line keeps the fail_detail tail assertion.
-            events = []
-            if env("FAKE_PROXY_LOG") != "empty":
-                events = [{"type": "http_request", "method": "POST",
-                           "host": "model.provider.invalid",
-                           "path": "/v1/messages", "enforced": False,
-                           "timestamp": sess["started_at"]}]
-            self._json(200, {"session_id": sid, "events": events,
-                             "proxy_log": [
-                {"ts": "2026-12-28T19:49:00Z", "line":
-                 f"proxy saw one request from {sess['task_id']}"}
-            ]})
-            return
+            self._json(200, {"session_id": sid,
+                             "proxy_log": proxy_log_entries(sess)})
             return
         if self.path.startswith("/api/v1/sessions/"):
             sid = self.path.split("/")[4].split("?")[0]
@@ -1111,6 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "running", "started_at": iso(time.time()),
                 "task_name": name, "kind": kind, "polls": 0,
             }
+            self.server.agent_runs[sid]["prompt"] = agent_prompt(kind)
             state_line({"event": "agent-run", "agent": name, "id": sid})
             self._json(201, {"session_id": sid, "status": "running",
                              "started_at": self.server.agent_runs[sid]["started_at"]})

@@ -932,7 +932,7 @@ assert_in  "exec wrong state: state and exit code" "\"status\":\"error\" \"exit_
 assert_in  "exec wrong state: transcript tail in detail" "FAIL-DETAIL executable-run: transcript tail of"
 assert_in  "exec wrong state: transcript tail content" "ALCOVE-SUITE-EXEC-FIXTURE"
 assert_in  "exec wrong state: proxy-log tail in detail" "FAIL-DETAIL executable-run: proxy-log tail of"
-assert_in  "exec wrong state: proxy-log tail content" "proxy saw one request from"
+assert_in  "exec wrong state: proxy-log tail content" '"decision":"allow"'
 kill "$fake_pid" 2>/dev/null
 
 run_case "line 3: transcript without the args fails" 1 \
@@ -1123,9 +1123,10 @@ assert_not_in "outbound 404: no report-only tag" "REPORT: FAIL outbound (report 
 assert_in  "outbound 404: wording" "returned HTTP 404"
 kill "$fake_pid" 2>/dev/null
 
-# The model call, with a credential named: completed with the marker and
-# a non-empty proxy log passes; the credential name never appears in the
-# output (it is only a name, but the assertion keeps it that way).
+# The model call, with a credential named: completed with the marker in
+# the transcript and the model call's own proxy-log entry passes; the
+# credential name never appears in the output (it is only a name, but
+# the assertion keeps it that way).
 run_case "line 5: model-call pass (decide)" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once \
@@ -1138,20 +1139,56 @@ assert_in  "model: dispatched" '"event": "agent-run", "agent": "alcove-suite-mod
 kill "$fake_pid" 2>/dev/null
 
 # An empty proxy log with a completed run means the call bypassed the
-# Gate: exactly what the check exists to catch. The check decides, so
-# exit 1, no report-only tag.
+# Gate: exactly what the check exists to catch. The check polls for
+# ALCOVE_SUITE_MODEL_LOG_WAIT seconds (shrunk here), then fails saying
+# how long it waited and printing the masked log, so the empty case and
+# the wrong-shape case below can be told apart. It decides, so exit 1,
+# no report-only tag.
 run_case "line 5: an empty proxy log fails the model check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d"
 assert_in  "model empty log: reported" "REPORT: FAIL model-call"
 assert_not_in "model empty log: no report-only tag" "REPORT: FAIL model-call (report only)"
-assert_in  "model empty log: wording" "proxy log of"
+assert_in  "model empty log: waited said" "after 2s"
+assert_in  "model empty log: what was looked for" "no model-call entry"
+assert_in  "model empty log: masked body printed" 'proxy_log'
 kill "$fake_pid" 2>/dev/null
 
-# A model answer without the marker line fails the check, deciding.
+# A proxy log with only an unrelated entry (a GitHub fetch the run also
+# made) must not pass: the check looks for the model call's own entry.
+run_case "line 5: an unrelated proxy-log entry fails the model check" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=unrelated \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d2"
+assert_in  "model unrelated: reported" "REPORT: FAIL model-call"
+assert_not_in "model unrelated: no report-only tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model unrelated: masked body printed" '"service":"github"'
+kill "$fake_pid" 2>/dev/null
+
+# A late proxy-log entry passes: the Gate flushes every 5 s, so the
+# entry can land a few reads after the run finished, and the check
+# polls instead of reading once.
+run_case "line 5: a late proxy-log entry still passes the model check" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=late \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d3"
+assert_in  "model late entry: pass reported" "REPORT: PASS model-call"
+kill "$fake_pid" 2>/dev/null
+
+# A model answer without the marker line fails the check, deciding. The
+# run's prompt carries the marker (the fake serves the real prompt in
+# the session detail, like the real Bridge), so this case also proves
+# the check reads the transcript endpoint, never the prompt-bearing
+# detail body.
 run_case "line 5: a missing marker fails the model check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_MODEL_TRANSCRIPT=no-marker \
@@ -1169,6 +1206,7 @@ run_case "line 5 back on the list: an empty proxy log reports only" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
   ALCOVE_SUITE_REPORT_ONLY="model-call" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
@@ -1180,8 +1218,9 @@ kill "$fake_pid" 2>/dev/null
 # --- line 8: a prompt agent in a dev container with a repo group ------------
 #
 # The prompt fixture's answer must carry the start/done markers, the
-# group repo's README head (the checkout proof) and the python line
-# (the dev-container proof). It needs the model credential like the
+# group repo's README head (the checkout proof) and the dev container's
+# os-release ID and VERSION_ID lines (the dev-container proof: values
+# the prompt never names). It needs the model credential like the
 # model-call check, and decides like it: it runs for real with the
 # model settings, from its first release, per the goal's criterion 1.
 
@@ -1210,16 +1249,30 @@ assert_not_in "prompt no repo: no report-only tag" "REPORT: FAIL dev-container-r
 assert_in  "prompt no repo: wording" "dev-container and repo-group proofs"
 kill "$fake_pid" 2>/dev/null
 
-# An answer without the python line means the run happened outside the
-# dev container image.
+# An answer without the os-release lines means the run happened outside
+# the dev container image.
 run_case "line 8: a missing dev-container proof fails the check" 1 \
   "${SCHED_ENV[@]}" \
-  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-python \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-os-release \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l8c"
-assert_in  "prompt no python: reported" "REPORT: FAIL dev-container-run"
-assert_not_in "prompt no python: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_in  "prompt no os-release: reported" "REPORT: FAIL dev-container-run"
+assert_not_in "prompt no os-release: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
+kill "$fake_pid" 2>/dev/null
+
+# An answer with no marker lines at all fails even though the session's
+# prompt carries every marker (the fake serves the real prompt in the
+# session detail, like the real Bridge): the check reads the transcript
+# endpoint, never the prompt-bearing detail body.
+run_case "line 8: markers only in the prompt fail the check" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-marker \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l8e"
+assert_in  "prompt no marker: reported" "REPORT: FAIL dev-container-run"
+assert_not_in "prompt no marker: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # A run recorded as an error fails the check, deciding.

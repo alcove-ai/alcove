@@ -7,15 +7,20 @@ description: >-
   Staging-suite fixture: prompt agent in a public dev container image with
   a fixture repo group checked out. Test data for the staging suite; not a
   real agent.
+# The prompt deliberately never names the dev container's os-release
+# values: the suite greps the answer for them, so they must be printable
+# only from inside the pinned image, never echoed from this text.
 prompt: |
   You are staging-suite test data. Do exactly this and nothing else:
   1. Print the line ALCOVE-SUITE-PROMPT-FIXTURE start.
-  2. Print the output of: cat README.md | head -3 (the repo group's
-     repository is checked out in your working directory; this proves it
-     arrived).
-  3. Print the output of: python -c "print('ALCOVE-SUITE-PROMPT-FIXTURE dev-container=python')"
-     (the dev container image provides python; this proves you ran inside it).
-  4. Print ALCOVE-SUITE-PROMPT-FIXTURE done. Then stop.
+  2. Run this one command (it reaches the dev container through its exec
+     endpoint; $DEV_CONTAINER_HOST and $DEV_TOKEN are already set in your
+     environment):
+     curl -s -X POST "http://$DEV_CONTAINER_HOST/exec" -H "Authorization: Bearer $DEV_TOKEN" -H "Content-Type: application/json" -d '{"cmd":"head -3 /workspace/README.md; grep -h -E \"^(ID|VERSION_ID)=\" /etc/os-release | tr -d '\"","timeout":60}'
+     The endpoint answers with one JSON object per line. Print, verbatim,
+     everything the stdout and exit lines carry (the "data" fields and the
+     exit code) — nothing else.
+  3. Print ALCOVE-SUITE-PROMPT-FIXTURE done. Then stop.
 # Pinned for the same reason as the model fixture: the fallback model
 # name is undated and Vertex rejects it.
 model: claude-haiku-4-5@20251001
