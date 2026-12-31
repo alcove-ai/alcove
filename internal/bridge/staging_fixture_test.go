@@ -137,8 +137,13 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 			// The GitLab target reaches the run through one credential
 			// only; the definition must stay free of any host, project
-			// path or secret.
+			// path or secret. The one allowed URL is the pinned CA
+			// bundle on this repository's public raw endpoint, which is
+			// not the GitLab target and carries no secret.
 			joined := strings.Join(a.Executable.Args, " ")
+			joined = strings.ReplaceAll(joined,
+				"https://raw.githubusercontent.com/alcove-ai/alcove/43087964034ba2c90e5b7d2572a8bf4244214a68/build/certs/redhat-internal-ca-bundle.pem",
+				"<pinned-ca-bundle-url>")
 			if strings.Contains(joined, "http://") || strings.Contains(joined, "https://") {
 				t.Errorf("gitlab fixture must not hardcode a URL; the target comes from its credential env")
 			}
@@ -166,6 +171,19 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if strings.Contains(joined, "data-urlencode") {
 				t.Errorf("gitlab fixture must not post form-encoded data")
 			}
+			// The GitLab call verifies TLS against a CA bundle downloaded
+			// from this repository at a pinned commit: certificate checks
+			// stay on, and a failed download reports its own line and
+			// exit code so it is never mistaken for a publishing failure.
+			if !strings.Contains(joined, `--cacert "$ca"`) {
+				t.Errorf("gitlab fixture must pass the downloaded CA bundle with --cacert")
+			}
+			if strings.Contains(joined, " -k ") || strings.HasSuffix(strings.TrimSpace(joined), " -k") {
+				t.Errorf("gitlab fixture must not disable certificate verification")
+			}
+			if !strings.Contains(joined, "fail reason=ca-bundle-download") {
+				t.Errorf("gitlab fixture must report a failed CA bundle download with its own marker line")
+			}
 		},
 		"staging-suite-model.yml": func(a *AgentDefinition) {
 			if a.Prompt == "" || a.Executable != nil {
@@ -181,6 +199,9 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 			if a.EnforcementMode != "monitor" {
 				t.Errorf("model fixture must pin enforcement_mode: monitor (the check asserts the call was routed and logged, not that anything blocked it), got %q", a.EnforcementMode)
+			}
+			if a.Model != "claude-haiku-4-5@20251001" {
+				t.Errorf("model fixture must pin a dated model name (the dispatcher fallback is undated and Vertex rejects it), got %q", a.Model)
 			}
 			if a.Schedule != nil {
 				t.Errorf("model fixture must not carry a schedule: it is dispatched by the suite only")
@@ -198,6 +219,9 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			}
 			if strings.Contains(a.Prompt, "ALCOVE-SUITE-PROMPT-FIXTURE") == false {
 				t.Errorf("prompt fixture prompt must carry the suite marker")
+			}
+			if a.Model != "claude-haiku-4-5@20251001" {
+				t.Errorf("prompt fixture must pin a dated model name (the dispatcher fallback is undated and Vertex rejects it), got %q", a.Model)
 			}
 		},
 	}
