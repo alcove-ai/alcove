@@ -36,8 +36,12 @@ executable:
       rand=$(tr -dc 'a-f0-9' </dev/urandom | head -c 12);
       branch="alcove-suite-gitlab-$rand";
       enc_project=${project//\//%2F};
+      ca=/tmp/alcove-ca-bundle.pem;
+      if ! curl -fsSL -o "$ca" https://raw.githubusercontent.com/alcove-ai/alcove/43087964034ba2c90e5b7d2572a8bf4244214a68/build/certs/redhat-internal-ca-bundle.pem; then
+      echo "ALCOVE-SUITE-GITLAB-FIXTURE fail reason=ca-bundle-download";
+      exit 8; fi;
       echo "ALCOVE-SUITE-GITLAB-FIXTURE start host=$(cat /etc/hostname)";
-      code=$(curl -sS -o /tmp/commit.json -w '%{http_code}' -X POST
+      code=$(curl -sS --cacert "$ca" -o /tmp/commit.json -w '%{http_code}' -X POST
       -H "PRIVATE-TOKEN: $token"
       -H "Content-Type: application/json"
       "$url/api/v4/projects/$enc_project/repository/commits"
