@@ -831,6 +831,69 @@ jobs:
           fi
           echo "PASS: the fixture's commands ran unchanged against the real dev image, both proofs present"
 
+      - name: Clone the fixture repo group through a real Gate
+        run: |
+          # The staging prompt fixture's run clones its repo group's
+          # repository through the Gate sidecar, exactly as skiff-init
+          # does it (HTTPS_PROXY to the Gate, CONNECT to github.com).
+          # Reproduce that here with the fixture's own settings: its
+          # enforcement_mode, and the scope the dispatcher would build
+          # for it (no github service, because a service is added only
+          # when a team credential for it resolves, and none does for
+          # the fixture). A fixture whose own clone the Gate would deny
+          # fails here instead of failing a staging release with no
+          # detail.
+          FIXTURE=staging-tests/fixtures/.alcove/agents/staging-suite-prompt.yml
+          GROUP=staging-tests/fixtures/.alcove/repo-groups/staging-suite-fixture-group.yml
+          mode="$(grep -E '^enforcement_mode:' "$FIXTURE" | awk '{print $2}')"
+          url="$(grep -E '^[[:space:]]+-[[:space:]]+url:' "$GROUP" | head -1 | sed 's/.*url:[[:space:]]*//')"
+          if [ -z "$url" ]; then
+            echo "FAIL: no repo url found in the fixture repo group"
+            exit 1
+          fi
+          echo "fixture enforcement_mode='${mode:-<unset: the Gate enforces>}' clone_url=$url"
+          # Env exactly as the dispatcher sets it for this fixture; an
+          # unset GATE_ENFORCEMENT_MODE is enforce, the dispatcher's
+          # default when the agent definition names no mode.
+          export GATE_SESSION_ID=ci-gate-clone-test
+          export GATE_SCOPE='{"services":{}}'
+          export GATE_CREDENTIALS='{}'
+          export GATE_SESSION_TOKEN=ci-test-token
+          if [ -n "$mode" ]; then
+            export GATE_ENFORCEMENT_MODE="$mode"
+          fi
+          ./bin/gate > /tmp/gate.log 2>&1 &
+          GATE_PID=$!
+          trap 'kill $GATE_PID 2>/dev/null || true' EXIT
+          gate_up=0
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8443/healthz > /dev/null; then
+              gate_up=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$gate_up" != "1" ]; then
+            echo "FAIL: the Gate did not start; log follows"
+            cat /tmp/gate.log
+            exit 1
+          fi
+          rm -rf /tmp/gate-clone-check
+          if HTTPS_PROXY=http://localhost:8443 HTTP_PROXY=http://localhost:8443 \
+             git clone --depth=1 "$url" /tmp/gate-clone-check; then
+            if [ ! -f /tmp/gate-clone-check/README.md ]; then
+              echo "FAIL: the clone succeeded but the repository has no README.md"
+              cat /tmp/gate.log
+              exit 1
+            fi
+            echo "PASS: the fixture's own clone went through the real Gate with the fixture's own settings (enforcement_mode='${mode:-unset}')"
+          else
+            echo "FAIL: the fixture's repository could not be cloned through the Gate with the fixture's own settings (enforcement_mode='${mode:-unset}'); the Gate log follows"
+            cat /tmp/gate.log
+            exit 1
+          fi
+          kill $GATE_PID 2>/dev/null || true
+
       - name: Test shim auth rejection
         run: |
           HTTP_CODE=$(curl -s -w "%{http_code}" -o /dev/null -X POST http://localhost:19090/exec \

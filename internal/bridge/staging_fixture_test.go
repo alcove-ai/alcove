@@ -216,6 +216,16 @@ func TestStagingFixtureAgentsParse(t *testing.T) {
 			if a.RepoGroup == "" {
 				t.Errorf("prompt fixture must reference a repo group")
 			}
+			// The fixture carries no github service scope (the
+			// dispatcher adds a service to the Gate's scope only when
+			// a team credential for it resolves, and none does here),
+			// so in enforce mode the Gate denies the run's own
+			// repository clone; monitor mode lets the clone through
+			// and logs it. The dev-container-tests job proves the
+			// clone itself through a real Gate with these settings.
+			if a.EnforcementMode != "monitor" {
+				t.Errorf("prompt fixture must pin enforcement_mode: monitor (with no github scope, enforce mode denies the run's own repo clone), got %q", a.EnforcementMode)
+			}
 			if a.DevContainer == nil || a.DevContainer.Image == "" {
 				t.Errorf("prompt fixture must use a dev container")
 			}

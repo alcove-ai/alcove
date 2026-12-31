@@ -1197,6 +1197,10 @@ run_case "line 5: a missing marker fails the model check" 1 \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5e"
 assert_in  "model no marker: reported" "REPORT: FAIL model-call"
 assert_not_in "model no marker: no report-only tag" "REPORT: FAIL model-call (report only)"
+# Same rule on the model check: a completed run missing its marker names
+# the missing proof and dumps the masked FAIL-DETAIL before the delete.
+assert_in  "model no marker: missing proofs named" "missing proofs"
+assert_in  "model no marker: detail dumped before delete" "FAIL-DETAIL model-call:"
 kill "$fake_pid" 2>/dev/null
 
 # Back on the list through the override, the same empty proxy log is a
@@ -1264,7 +1268,12 @@ run_case "line 8: a missing repo proof fails the check" 1 \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l8b"
 assert_in  "prompt no repo: reported" "REPORT: FAIL dev-container-run"
 assert_not_in "prompt no repo: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
-assert_in  "prompt no repo: wording" "dev-container and repo-group proofs"
+assert_in  "prompt no repo: wording" "repo-group README proof"
+# A completed run missing a proof names each missing proof and dumps the
+# masked FAIL-DETAIL itself, before the delete makes the run unreadable
+# (finish() prints FAIL-DETAIL only for a status that is not completed).
+assert_in  "prompt no repo: missing proofs named" "missing proofs"
+assert_in  "prompt no repo: detail dumped before delete" "FAIL-DETAIL dev-container-run:"
 kill "$fake_pid" 2>/dev/null
 
 # An answer without the os-release lines means the run happened outside

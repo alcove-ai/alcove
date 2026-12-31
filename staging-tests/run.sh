@@ -1950,22 +1950,40 @@ else
     # line comes from the transcript endpoint. No pod-hostname proof
     # here: a prompt run's transcript is the model's answer, and the
     # model cannot be told to know the pod's name; the marker line is
-    # the whole answer-side assertion.
-    if agent_wait_terminal model-call "$model_session" "$model_run_wait" && \
-       request GET "/api/v1/sessions/$model_session" && [ "$code" = "200" ] && \
-       printf '%s' "$body" | grep -q '"status":"completed"' && \
-       printf '%s' "$body" | grep -q "\"exit_code\":0" && \
-       transcript_of model-call "$model_session" | grep -qF "$model_marker done"; then
-      # The proxy log is the Gate-side proof: the model call's own entry
-      # means the call was routed and logged (monitor mode logs
-      # everything and blocks nothing). An empty log — or one with only
-      # unrelated entries — on a completed run means the call bypassed
-      # the Gate, which is exactly what this check exists to catch.
-      if ! proxy_log_model_entry model-call "$model_session"; then
+    # the whole answer-side assertion. A terminal run that is missing a
+    # proof names each missing proof here and dumps the masked
+    # FAIL-DETAIL itself, before finish() deletes the session: finish()
+    # prints FAIL-DETAIL only for a run whose status is not completed,
+    # so without this a completed run failed with no detail at all —
+    # and once the run is deleted nothing answers these reads.
+    if agent_wait_terminal model-call "$model_session" "$model_run_wait"; then
+      model_missing=""
+      if request GET "/api/v1/sessions/$model_session" && [ "$code" = "200" ]; then
+        printf '%s' "$body" | grep -q '"status":"completed"' || \
+          model_missing="$model_missing; the run's status is not completed"
+        printf '%s' "$body" | grep -q "\"exit_code\":0" || \
+          model_missing="$model_missing; the run's exit code is not 0"
+      else
+        model_missing="$model_missing; the session detail could not be read (returned $code)"
+      fi
+      transcript_of model-call "$model_session" | grep -qF "$model_marker done" || \
+        model_missing="$model_missing; the '$model_marker done' marker is missing from the transcript"
+      if [ -n "$model_missing" ]; then
+        report FAIL model-call "the model run is missing proofs:${model_missing#;} (see above)"
+        fail_detail "$model_session" model-call
+        line5mod_ok=0
+      elif ! proxy_log_model_entry model-call "$model_session"; then
+        # The proxy log is the Gate-side proof: the model call's own
+        # entry means the call was routed and logged (monitor mode logs
+        # everything and blocks nothing). An empty log — or one with
+        # only unrelated entries — on a completed run means the call
+        # bypassed the Gate, which is exactly what this check exists to
+        # catch.
+        fail_detail "$model_session" model-call
         line5mod_ok=0
       fi
     else
-      report FAIL model-call "the model run did not record completed with its marker in the transcript: see above"
+      report FAIL model-call "the model run did not reach a terminal state within ${model_run_wait}s (see above)"
       line5mod_ok=0
     fi
   else
@@ -2039,18 +2057,43 @@ else
     # to print its first lines, so its presence proves the checkout. The
     # os-release ID is a value the prompt never names: only the dev
     # container image can print it.
-    if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait" && \
-       request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ] && \
-       printf '%s' "$body" | grep -q '"status":"completed"' && \
-       printf '%s' "$body" | grep -q '"exit_code":0' && \
-       transcript_of dev-container-run "$prompt_session" > "$prompt_transcript_file" && \
-       grep -qF "$prompt_marker start" "$prompt_transcript_file" && \
-       grep -qF "$prompt_repo_needle" "$prompt_transcript_file" && \
-       grep -qF "$prompt_os_id" "$prompt_transcript_file" && \
-       grep -qF "$prompt_marker done" "$prompt_transcript_file"; then
-      :
+    # A terminal run that is missing a proof names each missing proof
+    # here and dumps the masked FAIL-DETAIL itself, before finish()
+    # deletes the session: finish() prints FAIL-DETAIL only for a run
+    # whose status is not completed, so without this a completed run
+    # failed with no detail at all — exactly how a Gate-denied clone
+    # stayed invisible: the run finishes without its repository, every
+    # answer-side proof is missing, and the run is then deleted with
+    # nothing but a one-line FAIL.
+    if agent_wait_terminal dev-container-run "$prompt_session" "$prompt_run_wait"; then
+      prompt_missing=""
+      if request GET "/api/v1/sessions/$prompt_session" && [ "$code" = "200" ]; then
+        printf '%s' "$body" | grep -q '"status":"completed"' || \
+          prompt_missing="$prompt_missing; the run's status is not completed"
+        printf '%s' "$body" | grep -q "\"exit_code\":0" || \
+          prompt_missing="$prompt_missing; the run's exit code is not 0"
+      else
+        prompt_missing="$prompt_missing; the session detail could not be read (returned $code)"
+      fi
+      if transcript_of dev-container-run "$prompt_session" > "$prompt_transcript_file"; then
+        grep -qF "$prompt_marker start" "$prompt_transcript_file" || \
+          prompt_missing="$prompt_missing; the '$prompt_marker start' marker is missing from the transcript"
+        grep -qF "$prompt_repo_needle" "$prompt_transcript_file" || \
+          prompt_missing="$prompt_missing; the repo-group README proof ('$prompt_repo_needle') is missing from the transcript — a repository the Gate never let the run clone looks exactly like this"
+        grep -qF "$prompt_os_id" "$prompt_transcript_file" || \
+          prompt_missing="$prompt_missing; the dev image's os-release line ('$prompt_os_id') is missing from the transcript"
+        grep -qF "$prompt_marker done" "$prompt_transcript_file" || \
+          prompt_missing="$prompt_missing; the '$prompt_marker done' marker is missing from the transcript"
+      else
+        prompt_missing="$prompt_missing; the transcript could not be read (see above)"
+      fi
+      if [ -n "$prompt_missing" ]; then
+        report FAIL dev-container-run "the prompt run is missing proofs:${prompt_missing#;} (see above)"
+        fail_detail "$prompt_session" dev-container-run
+        line8_ok=0
+      fi
     else
-      report FAIL dev-container-run "the prompt run did not record completed with the dev-container and repo-group proofs in the transcript: see above"
+      report FAIL dev-container-run "the prompt run did not reach a terminal state within ${prompt_run_wait}s (see above)"
       line8_ok=0
     fi
   else
