@@ -779,22 +779,52 @@ jobs:
           fi
           export DEV_CONTAINER_HOST=localhost:19090 DEV_TOKEN=ci-test-token
           expected_readme="$(head -1 README.md)"
+          # Every extracted line must be valid shell and must run; the
+          # healthz poll answers ok without the proofs, so only the
+          # /exec line carries them. The shim streams NDJSON, so decode
+          # the stdout/stderr data fields before asserting.
+          exec_out=""
           while IFS= read -r c; do
             if ! bash -n <<< "$c"; then
               echo "FAIL: fixture command is not valid shell: $c"
               exit 1
             fi
             OUT="$(bash -c "$c")"
-            echo "Fixture command output: $OUT"
-            if ! echo "$OUT" | grep -qF 'ID=debian'; then
-              echo "FAIL: the dev image did not answer its os-release ID=debian line"
-              exit 1
-            fi
-            if ! echo "$OUT" | grep -qF -- "$expected_readme"; then
-              echo "FAIL: the README head did not reach the command output"
-              exit 1
-            fi
+            echo "Fixture command output: $c"
+            echo "=> $OUT"
+            case "$c" in
+              *"/exec"*) exec_out="$exec_out"$'\n'"$OUT" ;;
+            esac
           done < /tmp/fixture-cmds
+          if [ -z "$exec_out" ]; then
+            echo "FAIL: no /exec command found in the fixture prompt block"
+            exit 1
+          fi
+          decoded="$(printf '%s' "$exec_out" | python3 -c '
+            import sys, json
+            out = []
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if d.get("stream") in ("stdout", "stderr"):
+                    out.append(d.get("data", ""))
+            sys.stdout.write("".join(out))
+          ')"
+          echo "Exec output decoded:"
+          echo "$decoded"
+          if ! printf '%s' "$decoded" | grep -qF 'ID=debian'; then
+            echo "FAIL: the dev image did not answer its os-release ID=debian line"
+            exit 1
+          fi
+          if ! printf '%s' "$decoded" | grep -qF -- "$expected_readme"; then
+            echo "FAIL: the README head did not reach the command output"
+            exit 1
+          fi
           echo "PASS: the fixture's commands ran unchanged against the real dev image, both proofs present"
 
       - name: Test shim auth rejection
