@@ -7,19 +7,32 @@ description: >-
   Staging-suite fixture: prompt agent in a public dev container image with
   a fixture repo group checked out. Test data for the staging suite; not a
   real agent.
+# The prompt deliberately never names the dev container's os-release ID:
+# the suite greps the answer for it, so it must be printable only from
+# inside the dev image, never echoed from this text. Only the ID, not
+# the VERSION_ID: the image floats with latest, and a newer Debian must
+# not stop a release for no reason. The image must be one with the shim
+# baked in (the project's own dev image): the shim is not injected, so
+# an arbitrary public image has no exec endpoint to reach.
 prompt: |
   You are staging-suite test data. Do exactly this and nothing else:
   1. Print the line ALCOVE-SUITE-PROMPT-FIXTURE start.
-  2. Print the output of: cat README.md | head -3 (the repo group's
-     repository is checked out in your working directory; this proves it
-     arrived).
-  3. Print the output of: python -c "print('ALCOVE-SUITE-PROMPT-FIXTURE dev-container=python')"
-     (the dev container image provides python; this proves you ran inside it).
+  2. Wait for the dev container to be ready: run this until it prints
+     something, for at most 2 minutes (the image starts PostgreSQL
+     before the exec endpoint):
+     for i in $(seq 1 60); do curl -sf "http://$DEV_CONTAINER_HOST/healthz" && break; sleep 2; done
+  3. Run this one command (it reaches the dev container through its exec
+     endpoint; $DEV_CONTAINER_HOST and $DEV_TOKEN are already set in your
+     environment):
+     curl -s -X POST "http://$DEV_CONTAINER_HOST/exec" -H "Authorization: Bearer $DEV_TOKEN" -H "Content-Type: application/json" -d '{"cmd":"head -3 /workspace/README.md; grep ^ID= /etc/os-release","timeout":60}'
+     The endpoint answers with one JSON object per line. Print, verbatim,
+     everything the stdout and exit lines carry (the "data" fields and the
+     exit code) — nothing else.
   4. Print ALCOVE-SUITE-PROMPT-FIXTURE done. Then stop.
 # Pinned for the same reason as the model fixture: the fallback model
 # name is undated and Vertex rejects it.
 model: claude-haiku-4-5@20251001
 repo_group: alcove-suite-fixture-group
 dev_container:
-  image: docker.io/library/python:3.11-slim
+  image: ghcr.io/alcove-ai/alcove-dev:latest
 timeout: 600
