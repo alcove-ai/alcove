@@ -831,6 +831,117 @@ jobs:
           fi
           echo "PASS: the fixture's commands ran unchanged against the real dev image, both proofs present"
 
+      - name: Clone the fixture repo group through a real Gate
+        run: |
+          # The staging prompt fixture's run clones its repo group's
+          # repository through the Gate sidecar, exactly as skiff-init
+          # does it (HTTPS_PROXY to the Gate, CONNECT to github.com).
+          # Reproduce that here with the fixture's own settings: its
+          # enforcement_mode, and the scope the dispatcher would build
+          # for it (no github service, because a service is added only
+          # when a team credential for it resolves, and none does for
+          # the fixture). A fixture whose own clone the Gate would deny
+          # fails here instead of failing a staging release with no
+          # detail.
+          FIXTURE=staging-tests/fixtures/.alcove/agents/staging-suite-prompt.yml
+          GROUP=staging-tests/fixtures/.alcove/repo-groups/staging-suite-fixture-group.yml
+          mode="$(grep -E '^enforcement_mode:' "$FIXTURE" | awk '{print $2}')"
+          url="$(grep -E '^[[:space:]]+url:[[:space:]]*' "$GROUP" | head -1 | sed 's/.*url:[[:space:]]*//')"
+          ref="$(grep -E '^[[:space:]]+ref:[[:space:]]*' "$GROUP" | head -1 | sed 's/.*ref:[[:space:]]*//')"
+          ref="${ref:-main}"
+          if [ -z "$url" ]; then
+            echo "FAIL: no repo url found in the fixture repo group"
+            exit 1
+          fi
+          echo "fixture enforcement_mode='${mode:-<unset: the Gate enforces>}' clone_url=$url ref=$ref"
+          # Env exactly as the dispatcher sets it for this fixture; an
+          # unset GATE_ENFORCEMENT_MODE is enforce, the dispatcher's
+          # default when the agent definition names no mode.
+          export GATE_SESSION_ID=ci-gate-clone-test
+          export GATE_SCOPE='{"services":{}}'
+          export GATE_CREDENTIALS='{}'
+          export GATE_SESSION_TOKEN=ci-test-token
+          # gate_clone CASE_LABEL MODE -> starts a fresh Gate (MODE empty
+          # means GATE_ENFORCEMENT_MODE unset: enforce), waits for healthz,
+          # clones the group's repository with the group's ref through the
+          # Gate into a fresh directory, and leaves the clone's exit code
+          # in $clone_rc. Each case gets its own Gate process, clone
+          # directory and log.
+          gate_clone() {
+            local label="$1" setmode="$2" pid i up=0
+            rm -f "/tmp/gate-$label.log"
+            (
+              unset GATE_ENFORCEMENT_MODE
+              if [ -n "$setmode" ]; then
+                export GATE_ENFORCEMENT_MODE="$setmode"
+              fi
+              exec ./bin/gate
+            ) > "/tmp/gate-$label.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 30); do
+              if curl -sf http://localhost:8443/healthz > /dev/null; then
+                up=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$up" != "1" ]; then
+              echo "FAIL: the Gate did not start for case '$label'; log follows"
+              cat "/tmp/gate-$label.log"
+              kill "$pid" 2>/dev/null || true
+              exit 1
+            fi
+            rm -rf "/tmp/gate-clone-$label"
+            clone_rc=0
+            # Both letter cases, and no_proxy cleared: libcurl prefers the
+            # lowercase forms, and a leftover no_proxy entry would send the
+            # clone around the Gate.
+            HTTPS_PROXY=http://localhost:8443 HTTP_PROXY=http://localhost:8443 \
+              https_proxy=http://localhost:8443 http_proxy=http://localhost:8443 \
+              NO_PROXY= no_proxy= \
+              git clone --depth=1 --branch "$ref" "$url" "/tmp/gate-clone-$label" \
+              || clone_rc=$?
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+          # Red case first: with the mode unset the Gate enforces, and
+          # with no github service in the scope the clone must be denied,
+          # with the denial visible in the Gate log — today's fixture's
+          # own failure, kept here so it can never come back unnoticed.
+          gate_clone enforce-mode-unset ''
+          if [ "$clone_rc" = "0" ]; then
+            echo "FAIL: the clone succeeded with GATE_ENFORCEMENT_MODE unset; the Gate log follows"
+            cat /tmp/gate-enforce-mode-unset.log
+            exit 1
+          fi
+          if ! grep -q 'DENYING github.com' /tmp/gate-enforce-mode-unset.log; then
+            echo "FAIL: the failed clone was not a Gate denial; the Gate log follows"
+            cat /tmp/gate-enforce-mode-unset.log
+            exit 1
+          fi
+          echo "PASS: with the mode unset the Gate denied the clone (DENYING github.com in the Gate log)"
+          # Green case: the fixture's own mode. A fixture whose own clone
+          # the Gate would deny fails here instead of a staging release.
+          gate_clone fixture-mode "$mode"
+          if [ "$clone_rc" != "0" ]; then
+            echo "FAIL: the fixture's repository could not be cloned through the Gate with the fixture's own settings (enforcement_mode='${mode:-unset}'); the Gate log follows"
+            cat /tmp/gate-fixture-mode.log
+            exit 1
+          fi
+          if [ ! -f "/tmp/gate-clone-fixture-mode/README.md" ]; then
+            echo "FAIL: the clone succeeded but the repository has no README.md"
+            cat /tmp/gate-fixture-mode.log
+            exit 1
+          fi
+          # The Gate log must show the CONNECT to github.com: a clone that
+          # went around the Gate would pass every check above.
+          if ! grep -q 'CONNECT github.com' /tmp/gate-fixture-mode.log; then
+            echo "FAIL: the Gate log shows no CONNECT to github.com, so the clone may not have gone through the Gate; the Gate log follows"
+            cat /tmp/gate-fixture-mode.log
+            exit 1
+          fi
+          echo "PASS: the fixture's own clone went through the real Gate with the fixture's own settings (enforcement_mode='${mode:-unset}')"
+
       - name: Test shim auth rejection
         run: |
           HTTP_CODE=$(curl -s -w "%{http_code}" -o /dev/null -X POST http://localhost:19090/exec \
