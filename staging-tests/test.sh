@@ -1070,8 +1070,10 @@ assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # A secret key holding something else than the runner was told: the
-# transcript's value does not match and the check fails, report only.
-run_case "line 4: wrong k8s-secret value fails" 0 \
+# transcript's value does not match and the check fails. k8s-cred-run
+# came off the report-only default with the goal 11/15 split (it SKIPs
+# while its settings are unset), so its failures decide: exit 1, no tag.
+run_case "line 4: wrong k8s-secret value fails" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_K8S_CRED_TRANSCRIPT=wrong \
   ALCOVE_SUITE_K8S_SECRET_REF="alcove-suite-test-key/alcove-suite-k8s-cred" \
@@ -1079,7 +1081,7 @@ run_case "line 4: wrong k8s-secret value fails" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4f"
 assert_in  "k8s wrong value: reported" "REPORT: FAIL k8s-cred-run"
-assert_in  "k8s wrong value: report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
+assert_not_in "k8s wrong value: no report-only tag" "REPORT: FAIL k8s-cred-run (report only)"
 assert_in  "k8s wrong value: wording" "env: ALCOVE_SUITE_K8S_CREDENTIAL=alcove-suite-k8s-expected"
 assert_in  "k8s wrong value: wording 2" "(the secret key did not reach the run)"
 kill "$fake_pid" 2>/dev/null
@@ -1093,8 +1095,10 @@ kill "$fake_pid" 2>/dev/null
 # above already assert. The outbound check decides (it passed on the
 # real staging in the v0.63.30 run; the deliberate-drill condition was
 # reverted by this pull request and the deciding move stays), so its
-# failure below exits 1 with no tag; the model-call check stays report
-# only by default.
+# failure below exits 1 with no tag; the model-call check decides too
+# (it runs for real with the model settings, from its first release,
+# per the goal's criterion 1), so its failures below also exit 1 with
+# no tag.
 
 run_case "line 5: outbound pass (decide)" 0 \
   "${SCHED_ENV[@]}" \
@@ -1134,39 +1138,43 @@ assert_in  "model: dispatched" '"event": "agent-run", "agent": "alcove-suite-mod
 kill "$fake_pid" 2>/dev/null
 
 # An empty proxy log with a completed run means the call bypassed the
-# Gate: exactly what the check exists to catch.
-run_case "line 5: an empty proxy log fails the model check" 0 \
+# Gate: exactly what the check exists to catch. The check decides, so
+# exit 1, no report-only tag.
+run_case "line 5: an empty proxy log fails the model check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5d"
 assert_in  "model empty log: reported" "REPORT: FAIL model-call"
-assert_in  "model empty log: report-only tag" "REPORT: FAIL model-call (report only)"
+assert_not_in "model empty log: no report-only tag" "REPORT: FAIL model-call (report only)"
 assert_in  "model empty log: wording" "proxy log of"
 kill "$fake_pid" 2>/dev/null
 
-# A model answer without the marker line fails the check.
-run_case "line 5: a missing marker fails the model check" 0 \
+# A model answer without the marker line fails the check, deciding.
+run_case "line 5: a missing marker fails the model check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_MODEL_TRANSCRIPT=no-marker \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5e"
 assert_in  "model no marker: reported" "REPORT: FAIL model-call"
-assert_in  "model no marker: report-only tag" "REPORT: FAIL model-call (report only)"
+assert_not_in "model no marker: no report-only tag" "REPORT: FAIL model-call (report only)"
 kill "$fake_pid" 2>/dev/null
 
-# Off the list the same empty proxy log decides: exit 1, no tag.
-run_case "line 5 off the list: an empty proxy log decides" 1 \
+# Back on the list through the override, the same empty proxy log is a
+# report-only failure again: exit 0, tagged, counted on the report-only
+# summary line.
+run_case "line 5 back on the list: an empty proxy log reports only" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=empty \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
-  ALCOVE_SUITE_REPORT_ONLY="" \
+  ALCOVE_SUITE_REPORT_ONLY="model-call" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5f"
-assert_in  "model off list: reported" "REPORT: FAIL model-call"
-assert_not_in "model off list: no tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model back on list: reported" "REPORT: FAIL model-call"
+assert_in  "model back on list: report-only tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model back on list: report-only summary" "report-only checks: 1 failed"
 kill "$fake_pid" 2>/dev/null
 
 # --- line 8: a prompt agent in a dev container with a repo group ------------
@@ -1174,7 +1182,8 @@ kill "$fake_pid" 2>/dev/null
 # The prompt fixture's answer must carry the start/done markers, the
 # group repo's README head (the checkout proof) and the python line
 # (the dev-container proof). It needs the model credential like the
-# model-call check, and is report only by default.
+# model-call check, and decides like it: it runs for real with the
+# model settings, from its first release, per the goal's criterion 1.
 
 run_case "line 8: dev-container-run pass (decide)" 0 \
   "${SCHED_ENV[@]}" \
@@ -1189,39 +1198,39 @@ assert_in  "prompt: deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # An answer without the README line means the repo group never reached
-# the run; the check fails, report only.
-run_case "line 8: a missing repo proof fails the check" 0 \
+# the run; the check fails and decides.
+run_case "line 8: a missing repo proof fails the check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-repo \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l8b"
 assert_in  "prompt no repo: reported" "REPORT: FAIL dev-container-run"
-assert_in  "prompt no repo: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_not_in "prompt no repo: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
 assert_in  "prompt no repo: wording" "dev-container and repo-group proofs"
 kill "$fake_pid" 2>/dev/null
 
 # An answer without the python line means the run happened outside the
 # dev container image.
-run_case "line 8: a missing dev-container proof fails the check" 0 \
+run_case "line 8: a missing dev-container proof fails the check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROMPT_TRANSCRIPT=no-python \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l8c"
 assert_in  "prompt no python: reported" "REPORT: FAIL dev-container-run"
-assert_in  "prompt no python: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_not_in "prompt no python: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
 kill "$fake_pid" 2>/dev/null
 
-# A run recorded as an error fails the check.
-run_case "line 8: an error status fails the check" 0 \
+# A run recorded as an error fails the check, deciding.
+run_case "line 8: an error status fails the check" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_PROMPT_RECORDS=error \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l8d"
 assert_in  "prompt error: reported" "REPORT: FAIL dev-container-run"
-assert_in  "prompt error: report-only tag" "REPORT: FAIL dev-container-run (report only)"
+assert_not_in "prompt error: no report-only tag" "REPORT: FAIL dev-container-run (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- lines 6 and 7: GitLab publish and the workflow with a bridge action ----
@@ -1232,7 +1241,9 @@ kill "$fake_pid" 2>/dev/null
 # Bridge's fixture run and workflow simulation publish through the same
 # API the real ones use, so the suite's read-back and cleanup logic runs
 # end to end. Both checks SKIP without the settings, which the pass route
-# above already asserts.
+# above already asserts. Both stay report only on staging for good: the
+# production canary proves them (the goal's criterion 8), so their
+# failures below exit 0 with the report-only tag.
 
 # run_gl_case NAME EXPECTED_EXIT [extra env assignments...] — run_case
 # plus a fake GitLab. The GitLab's event log lands in $glevents.
