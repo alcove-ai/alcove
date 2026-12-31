@@ -15,6 +15,10 @@ prompt: |
   You are staging-suite test data. Make no tool calls and touch nothing.
   Print exactly this line and stop:
   ALCOVE-SUITE-MODEL-FIXTURE done
+# The model is pinned because the dispatcher's fallback
+# (internal.DefaultModel) carries no date segment, so Vertex would reject
+# it; this dated name passes through the Gate unchanged.
+model: claude-haiku-4-5@20251001
 # monitor mode: the Gate proxy observes the model call and records it,
 # but enforces nothing, so the check proves the call was routed and
 # logged, not that any policy blocked it.

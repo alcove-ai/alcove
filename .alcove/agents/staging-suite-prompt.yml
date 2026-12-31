@@ -16,6 +16,9 @@ prompt: |
   3. Print the output of: python -c "print('ALCOVE-SUITE-PROMPT-FIXTURE dev-container=python')"
      (the dev container image provides python; this proves you ran inside it).
   4. Print ALCOVE-SUITE-PROMPT-FIXTURE done. Then stop.
+# Pinned for the same reason as the model fixture: the fallback model
+# name is undated and Vertex rejects it.
+model: claude-haiku-4-5@20251001
 repo_group: alcove-suite-fixture-group
 dev_container:
   image: docker.io/library/python:3.11-slim
