@@ -3879,13 +3879,20 @@
             const decision = (e.decision || e.action || '').toLowerCase();
             const decisionClass = decision === 'allow' ? 'decision-allow' : (decision === 'deny' ? 'decision-deny' : '');
             const statusCode = e.status_code !== undefined && e.status_code !== null ? String(e.status_code) : '-';
+            // When Gate saw the provider's response (upstream_status_code
+            // set) the status shown is the provider's own status, so quota
+            // and provider errors (e.g. 429) are visible here instead of
+            // always 200. Entries Gate rejected itself carry no upstream
+            // status and keep showing Gate's own.
+            const upstreamCode = e.upstream_status_code !== undefined && e.upstream_status_code !== null ? String(e.upstream_status_code) : '';
+            const statusCell = upstreamCode || statusCode;
             return '<tr>' +
                 '<td class="mono">' + escapeHtml(formatTime(e.timestamp)) + '</td>' +
                 '<td>' + escapeHtml(e.method || '-') + '</td>' +
                 '<td class="mono truncate">' + escapeHtml(e.url || e.path || '-') + '</td>' +
                 '<td>' + escapeHtml(e.operation || '-') + '</td>' +
                 '<td>' + escapeHtml((e.service || '-').toUpperCase()) + '</td>' +
-                '<td class="mono">' + escapeHtml(statusCode) + '</td>' +
+                '<td class="mono">' + escapeHtml(statusCell) + '</td>' +
                 '<td class="' + decisionClass + '">' + escapeHtml(e.decision || e.action || '-') + '</td>' +
                 '</tr>';
         }).join('');
