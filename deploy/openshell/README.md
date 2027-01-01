@@ -1,8 +1,14 @@
 # OpenShell rendered manifests
 
-Parameterized, pre-rendered OpenShell manifests for platforms that apply
+Parameterized, pre-rendered OpenShell templates for platforms that apply
 plain Kubernetes YAML with textual `${PARAM}` substitution rather than
 installing Helm charts.
+
+Each file is a single OpenShift Template (`template.openshift.io/v1`): the
+rendered objects under `objects`, and every `${...}` placeholder the objects
+use declared under `parameters` as required and without a default. The
+deployer runs `oc process` with values for all of them; an unset parameter
+fails processing instead of deploying a placeholder.
 
 The three files are rendered from the upstream charts
 ([openshell](https://github.com/ai-openshell/openshell), `deploy/helm/openshell`
@@ -14,10 +20,12 @@ and `deploy/helm/openshell-workspace`) at the version pinned in `render.sh`:
 | `openshell-workspace.yaml` | `openshell-workspace` | the sandbox namespace | the sandbox ServiceAccount, Role, RoleBinding and NetworkPolicy |
 | `openshell-credentials.yaml` | `openshell` (credential-secrets RBAC only) | the credentials namespace | the Role/RoleBinding letting the gateway read provider credential Secrets |
 
-## Parameters
+Telemetry is off (`server.telemetryEnabled: false`): no anonymous usage data
+leaves the cluster. The gateway passes the same value to the sandbox
+supervisors it launches, so one switch covers gateway, supervisors and
+sandboxes.
 
-Each `${...}` placeholder in a file is substituted by the deployer before it
-is applied. The namespace a file is applied to is always `${NAMESPACE}`.
+## Parameters
 
 | Parameter | Gateway | Workspace | Credentials |
 |-----------|---------|-----------|-------------|
@@ -29,7 +37,7 @@ is applied. The namespace a file is applied to is always `${NAMESPACE}`.
 
 ## Split ownership
 
-The render deliberately excludes three groups of objects that belong to other
+The render deliberately excludes groups of objects that belong to other
 owners:
 
 - **Cluster-scoped RBAC** (`rbac.clusterScoped.create: false`): the
@@ -46,6 +54,9 @@ owners:
 - **The credentials Namespace object** (`createNamespace: false`): the
   namespace itself is platform-owned; only the Role/RoleBinding inside it are
   rendered here.
+- **The supervisor PodDisruptionBudget**: with one supervisor replica it does
+  nothing, so it is not rendered and the namespace needs no policy
+  permissions.
 
 ## Prerequisites
 
@@ -63,9 +74,10 @@ owners:
 The certgen Job's pod template changes between chart versions and Jobs are
 immutable, so every chart version gets its own Job name:
 `openshell-certgen-<version with dashes>`. A chart upgrade therefore creates a
-new Job instead of failing an in-place update. certgen exits early when its
-Secrets already exist, so only the newest Job does work; completed Jobs from
-prior versions accumulate and can be pruned by a namespace admin.
+new Job instead of failing an in-place update. `ttlSecondsAfterFinished: 300`
+removes a finished Job after five minutes, so nothing accumulates. At the next
+deploy after that, the Job is simply created again — and does nothing, because
+certgen exits early when its Secrets already exist.
 
 ## Re-rendering
 
@@ -74,7 +86,9 @@ prior versions accumulate and can be pruned by a namespace admin.
 ./render.sh --check  # render to a temp dir and diff; exit 1 on any difference
 ```
 
-CI runs `./render.sh --check` on every pull request, so a rendered file can
-never drift from its values overlay and the pinned chart. To upgrade the
-chart: bump `UPSTREAM_COMMIT`, `CHART_VERSION` and `IMAGE_TAG` in
-`render.sh`, run `./render.sh`, and commit the result.
+CI runs `./render.sh --check` as a step of the `check` job whenever a pull
+request (or merge-queue entry) changes `deploy/openshell/`, so a rendered file
+can never drift from its values overlay and the pinned chart, and a
+get.helm.sh outage cannot fail unrelated pull requests. To upgrade the chart:
+bump `UPSTREAM_COMMIT`, `CHART_VERSION` and `IMAGE_TAG` in `render.sh`, run
+`./render.sh`, and commit the result.

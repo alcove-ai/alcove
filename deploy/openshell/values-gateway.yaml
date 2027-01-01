@@ -27,6 +27,12 @@ gatewayConfig:
     supervisor_topology: gateway
 
 server:
+  # Telemetry off: no anonymous usage data may leave the cluster. The chart
+  # default is true. The gateway passes the same value to the sandbox
+  # supervisors it launches (the kubernetes driver copies
+  # OPENSHELL_TELEMETRY_ENABLED into every sandbox pod environment), so one
+  # switch covers gateway, supervisors and sandboxes.
+  telemetryEnabled: false
   # Sandboxes live in a separate namespace, managed by the
   # openshell-workspace chart, not this release.
   sandboxNamespace: "${SANDBOX_NAMESPACE}"
