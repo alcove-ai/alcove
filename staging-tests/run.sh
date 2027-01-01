@@ -186,6 +186,11 @@ model_agent="alcove-suite-model-fixture"        # one model call through the Gat
 outbound_marker="ALCOVE-SUITE-OUTBOUND-FIXTURE" # the outbound fixture prints this
 model_marker="ALCOVE-SUITE-MODEL-FIXTURE"       # the model fixture must print this
 model_credential="${ALCOVE_SUITE_MODEL_CREDENTIAL:-}"
+# The refusal fixture (goal 6) is a prompt agent pinned to a model name
+# no provider serves, so its single model call is refused upstream with
+# the provider's own 404. It rides the same fixture repository, the same
+# credential and the same waits as the model-call fixture.
+model_refusal_agent="alcove-suite-model-refusal-fixture"
 outbound_run_wait="${ALCOVE_SUITE_OUTBOUND_RUN_WAIT:-600}"
 model_run_wait="${ALCOVE_SUITE_MODEL_RUN_WAIT:-600}"
 # The Gate flushes its proxy log to the Ledger every 5 s, so the model
@@ -246,10 +251,13 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # decides from its first run.
 # gitlab-publish and workflow-run stay on the list for good: the
 # production canary proves them (the goal's criterion 8), and on staging
-# they report without deciding.
+# they report without deciding. model-refusal starts on the list (goal 6):
+# its upstream-refusal proxy-log assertion is proven nowhere yet, so its
+# first runs report without deciding; it comes off once a real staging
+# run has passed it.
 # ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
 # tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-gitlab-publish workflow-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-gitlab-publish model-refusal workflow-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
@@ -604,18 +612,23 @@ transcript_of() {
   printf '%s' "$body"
 }
 
-# proxy_log_model_entry TAG ID -> 0 once the proxy log carries the model
-# call's own entry, 1 after MODEL_LOG_WAIT seconds without one. The Gate
-# flushes its log every 5 s, so a completed run's entry can arrive a few
-# reads late: the endpoint is polled instead of read once. The entry must
-# be the model call's own ("service":"llm" with "decision":"allow" in one
-# proxy_log object): an unrelated entry (a GitHub fetch, a deny) does not
-# pass. On failure the message says how long it waited and prints the
-# masked body, so "no entry at all" and "entries of the wrong shape" can
-# be told apart. Bypassing the Gate (an empty log on a completed run) is
-# exactly what this exists to catch.
+# proxy_log_model_entry TAG ID [WANT_UPSTREAM] -> 0 once the proxy log
+# carries the model call's own entry with the upstream response status
+# the call is expected to have produced (default 200, a successful model
+# call; 404 for the refusal fixture), 1 after MODEL_LOG_WAIT seconds
+# without one. The Gate flushes its log every 5 s, so a completed run's
+# entry can arrive a few reads late: the endpoint is polled instead of
+# read once. The entry must be the model call's own ("service":"llm"
+# with "decision":"allow" and "upstream_status_code":WANT_UPSTREAM in
+# one proxy_log object): an unrelated entry (a GitHub fetch, a deny) or
+# one without the upstream status (a Gate that logged only its own
+# answer, the pre-goal-6 behavior) does not pass. On failure the message
+# says how long it waited and prints the masked body, so "no entry at
+# all" and "entries of the wrong shape" can be told apart. Bypassing the
+# Gate (an empty log on a completed run) is exactly what this exists to
+# catch.
 proxy_log_model_entry() {
-  local tag="$1" id="$2" start=$SECONDS waited=0
+  local tag="$1" id="$2" want_upstream="${3:-200}" start=$SECONDS waited=0
   while :; do
     if ! request GET "/api/v1/sessions/$id/proxy-log"; then
       report FAIL "$tag" "proxy log of $id unreachable: see above" >&2
@@ -625,12 +638,12 @@ proxy_log_model_entry() {
       report FAIL "$tag" "proxy log of $id returned $code: $body" >&2
       return 1
     fi
-    if printf '%s' "$body" | grep -qE '\{[^}]*"service":"llm"[^}]*"decision":"allow"[^}]*\}'; then
+    if printf '%s' "$body" | grep -qE "\\{[^}]*\"service\":\"llm\"[^}]*\"decision\":\"allow\"[^}]*\"upstream_status_code\":$want_upstream[^}]*\\}"; then
       return 0
     fi
     waited=$(( SECONDS - start ))
     if [ "$waited" -ge "$model_log_wait" ]; then
-      report FAIL "$tag" "proxy log of $id has no model-call entry (\"service\":\"llm\" with \"decision\":\"allow\" in one proxy_log object) after ${waited}s: $(mask "$body")" >&2
+      report FAIL "$tag" "proxy log of $id has no model-call entry with upstream_status_code $want_upstream (\"service\":\"llm\" with \"decision\":\"allow\" in one proxy_log object) after ${waited}s: $(mask "$body")" >&2
       return 1
     fi
     sleep "$poll_interval"
@@ -1972,13 +1985,15 @@ else
         report FAIL model-call "the model run is missing proofs:${model_missing#;} (see above)"
         fail_detail "$model_session" model-call
         line5mod_ok=0
-      elif ! proxy_log_model_entry model-call "$model_session"; then
+      elif ! proxy_log_model_entry model-call "$model_session" 200; then
         # The proxy log is the Gate-side proof: the model call's own
-        # entry means the call was routed and logged (monitor mode logs
+        # entry with the upstream's 200 means the call was routed,
+        # logged and answered by the provider (monitor mode logs
         # everything and blocks nothing). An empty log — or one with
-        # only unrelated entries — on a completed run means the call
-        # bypassed the Gate, which is exactly what this check exists to
-        # catch.
+        # only unrelated entries, or an entry without the upstream
+        # status — on a completed run means the call bypassed the Gate
+        # or the log lost the provider's answer, which is exactly what
+        # this check exists to catch.
         fail_detail "$model_session" model-call
         line5mod_ok=0
       fi
@@ -2003,14 +2018,86 @@ else
     fi
   fi
   if [ "$line5mod_ok" = 1 ]; then
-    report PASS model-call "the model fixture completed through the Gate (run result and proxy log agree), then deleted"
+    report PASS model-call "the model fixture completed through the Gate (run result and proxy log agree, upstream status 200), then deleted"
   else
     check_failed model-call
   fi
 fi
 
+# 16. An upstream model refusal in the proxy log (goal 6): the proxy log
+# must carry the upstream's own response status, not just the Gate's
+# answer to the client. The refusal fixture is a prompt agent pinned to
+# a model name no provider serves, so its single model call is refused
+# upstream with the provider's 404 (model not found) and the run fails.
+# Two assertions: the run did not complete (the provider really refused
+# it), and the proxy-log entry carries upstream_status_code 404 on the
+# model call's own entry (service llm, decision allow — monitor mode
+# logs the call without blocking anything). A Gate that logged its own
+# blanket 200, the pre-goal-6 behavior, fails here. SKIPs on the same
+# settings as the model-call check (fixture repository, model provider
+# credential). Report-only until a real staging run has passed it.
+work_total=$(( work_total + 1 ))
+if [ -z "$fixture_repo_url" ]; then
+  report SKIP model-refusal "no fixture repository configured (ALCOVE_SUITE_FIXTURE_REPO_URL unset)"
+  work_skips=$(( work_skips + 1 ))
+elif [ -z "$model_credential" ]; then
+  report SKIP model-refusal "no model provider credential configured (ALCOVE_SUITE_MODEL_CREDENTIAL unset; goal line 4)"
+  work_skips=$(( work_skips + 1 ))
+else
+  line16ref_ok=1
+  refusal_session=""
+  if refusal_session="$(agent_run model-refusal "$model_refusal_agent")"; then
+    owned_agent_ids="$owned_agent_ids $refusal_session:model-refusal"
+    if agent_wait_terminal model-refusal "$refusal_session" "$model_run_wait"; then
+      refusal_missing=""
+      if request GET "/api/v1/sessions/$refusal_session" && [ "$code" = "200" ]; then
+        if printf '%s' "$body" | grep -q '"status":"completed"'; then
+          refusal_missing="$refusal_missing; the run completed, so the provider never refused the model call"
+        fi
+      else
+        refusal_missing="$refusal_missing; the session detail could not be read (returned $code)"
+      fi
+      if [ -n "$refusal_missing" ]; then
+        report FAIL model-refusal "the refusal run is wrong:${refusal_missing#;}"
+        fail_detail "$refusal_session" model-refusal
+        line16ref_ok=0
+      elif ! proxy_log_model_entry model-refusal "$refusal_session" 404; then
+        # The 404 must come from the upstream: the entry's
+        # upstream_status_code is the provider's own refusal, and a Gate
+        # that never saw the provider (or lost its answer) logs no such
+        # field — the exact regression this check exists to catch.
+        fail_detail "$refusal_session" model-refusal
+        line16ref_ok=0
+      fi
+    else
+      report FAIL model-refusal "the refusal run did not reach a terminal state within ${model_run_wait}s (see above)"
+      line16ref_ok=0
+    fi
+  else
+    report FAIL model-refusal "could not dispatch the refusal fixture: see above"
+    line16ref_ok=0
+  fi
+  # The session is this suite's own; deleted on the pass route like the
+  # model-call session (finish() covers a failed run).
+  if [ "$line16ref_ok" = 1 ]; then
+    request DELETE "/api/v1/sessions/$refusal_session?action=delete"
+    if [ "$code" != "200" ]; then
+      report FAIL model-refusal "delete of $refusal_session returned $code: $body"
+      line16ref_ok=0
+    else
+      owned_agent_ids="${owned_agent_ids// $refusal_session:model-refusal/}"
+      owned_agent_ids="${owned_agent_ids/$refusal_session:model-refusal/}"
+    fi
+  fi
+  if [ "$line16ref_ok" = 1 ]; then
+    report PASS model-refusal "the refusal fixture was refused upstream (the proxy log carries the provider's 404), then deleted"
+  else
+    check_failed model-refusal
+  fi
+fi
+
 # gitlab_request and the gitlab-publish / workflow-run check bodies
-# (checks 16 and 17) live in lib/gitlab.sh, shared with the production
+# (checks 17 and 18) live in lib/gitlab.sh, shared with the production
 # canary (canary.sh) so the two callers cannot drift apart: the staging
 # suite keeps its SKIP gates and report-only behavior exactly as they
 # were, and the canary sources the same bodies with an empty
@@ -2020,7 +2107,7 @@ check_gitlab_publish
 
 check_workflow_run
 
-# 18. A prompt agent with a dev container and a repo group (goal line
+# 19. A prompt agent with a dev container and a repo group (goal line
 # 8). The prompt fixture runs in the project's own public dev container
 # image (the shim is baked into that image; an arbitrary public image
 # has no exec endpoint to reach) with the fixture repo group checked
