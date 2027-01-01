@@ -708,31 +708,56 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().Bool("direct-outbound", false, "Allow direct outbound network connections (bypasses Gate proxy)")
 	cmd.Flags().Bool("triple-team", false, "Enable triple-team mode (3-phase parallel agent approach)")
 	cmd.Flags().String("repo-group", "", "Named repo group for multi-repo sessions")
+	cmd.Flags().String("agent", "", "Start a saved agent definition by name (e.g. my-agent); the prompt is the task text")
 	return cmd
 }
 
 type runRequest struct {
-	Prompt         string  `json:"prompt"`
-	Repo           string  `json:"repo,omitempty"`
-	Provider       string  `json:"provider,omitempty"`
-	Timeout        int     `json:"timeout,omitempty"`
-	Model          string  `json:"model,omitempty"`
-	Budget         float64 `json:"budget_usd,omitempty"`
-	Debug          bool    `json:"debug,omitempty"`
-	DirectOutbound bool    `json:"direct_outbound,omitempty"`
-	TripleTeam     bool    `json:"triple_team,omitempty"`
-	RepoGroup      string  `json:"repo_group,omitempty"`
+	Prompt          string  `json:"prompt"`
+	Repo            string  `json:"repo,omitempty"`
+	Provider        string  `json:"provider,omitempty"`
+	Timeout         int     `json:"timeout,omitempty"`
+	Model           string  `json:"model,omitempty"`
+	Budget          float64 `json:"budget_usd,omitempty"`
+	Debug           bool    `json:"debug,omitempty"`
+	DirectOutbound  bool    `json:"direct_outbound,omitempty"`
+	TripleTeam      bool    `json:"triple_team,omitempty"`
+	RepoGroup       string  `json:"repo_group,omitempty"`
+	AgentDefinition string  `json:"agent_definition,omitempty"`
 }
 
-type runResponse struct {
-	ID        string   `json:"id,omitempty"`
-	SessionID string   `json:"session_id,omitempty"`
-	Status    string   `json:"status"`
-	Warnings  []string `json:"warnings,omitempty"`
+// runAgentOwnedFlags lists the run flags the Bridge ignores when a session
+// starts from an agent definition: with agent_definition set, the definition
+// fixes these and only the prompt is taken from the request.
+var runAgentOwnedFlags = []string{
+	"repo", "repo-group", "provider", "model", "budget", "timeout",
+	"triple-team", "direct-outbound", "debug",
 }
 
-func runRun(cmd *cobra.Command, args []string) error {
-	reqBody := runRequest{Prompt: args[0]}
+// buildRunRequest assembles the POST /api/v1/sessions body from the run
+// command's flags, the positional prompt, and the active profile defaults.
+// With --agent set the definition owns everything except the prompt, so the
+// agent-owned flags are not sent and any the caller set are named in the
+// returned warning.
+func buildRunRequest(cmd *cobra.Command, prompt string) (runRequest, string) {
+	reqBody := runRequest{Prompt: prompt}
+	agent, _ := cmd.Flags().GetString("agent")
+	reqBody.AgentDefinition = agent
+
+	if agent != "" {
+		var changed []string
+		for _, name := range runAgentOwnedFlags {
+			if cmd.Flags().Changed(name) {
+				changed = append(changed, "--"+name)
+			}
+		}
+		warning := ""
+		if len(changed) > 0 {
+			warning = fmt.Sprintf("ignored with --agent (the definition fixes them): %s", strings.Join(changed, ", "))
+		}
+		return reqBody, warning
+	}
+
 	reqBody.Repo, _ = cmd.Flags().GetString("repo")
 	reqBody.Provider, _ = cmd.Flags().GetString("provider")
 	reqBody.Model, _ = cmd.Flags().GetString("model")
@@ -766,6 +791,21 @@ func runRun(cmd *cobra.Command, args []string) error {
 				reqBody.Timeout = int(d.Seconds())
 			}
 		}
+	}
+	return reqBody, ""
+}
+
+type runResponse struct {
+	ID        string   `json:"id,omitempty"`
+	SessionID string   `json:"session_id,omitempty"`
+	Status    string   `json:"status"`
+	Warnings  []string `json:"warnings,omitempty"`
+}
+
+func runRun(cmd *cobra.Command, args []string) error {
+	reqBody, agentWarning := buildRunRequest(cmd, args[0])
+	if agentWarning != "" {
+		fmt.Fprintf(os.Stderr, "⚠ Warning: %s\n", agentWarning)
 	}
 
 	resp, err := apiRequest(cmd, http.MethodPost, "/api/v1/sessions", reqBody)
