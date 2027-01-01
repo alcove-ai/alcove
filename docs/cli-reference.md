@@ -336,6 +336,7 @@ alcove run [prompt] [flags]
 | `--timeout` | duration | Session timeout (e.g., `30m`, `1h`) |
 | `--watch` | bool | Stream the session transcript via SSE after dispatch |
 | `--debug` | bool | Keep containers after exit for log inspection |
+| `--agent` | string | Start a saved agent definition by name (e.g., `my-agent`); the prompt is sent in place of the definition's own prompt, and the definition fixes repositories, provider, model, budget, timeout and the rest |
 
 ### Description
 
@@ -363,6 +364,9 @@ alcove run --budget 2.00 --repo myorg/myapp "Add error handling to the API endpo
 
 # Keep containers for debugging
 alcove run --debug "Investigate the memory leak in the worker pool"
+
+# Start a saved agent definition; the prompt is the task text, the definition owns the rest
+alcove run --agent code-reviewer "Review the authentication module for security issues"
 
 # Get JSON output for scripting
 alcove run --output json "Update the README" | jq -r '.id'

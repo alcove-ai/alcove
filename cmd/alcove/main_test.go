@@ -1302,7 +1302,10 @@ func TestBuildRunRequestWithoutAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
-	reqBody, warning := buildRunRequest(cmd, "do the thing")
+	reqBody, warning, err := buildRunRequest(cmd, "do the thing")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
 	if warning != "" {
 		t.Errorf("warning = %q, expected none without --agent", warning)
 	}
@@ -1327,7 +1330,10 @@ func TestBuildRunRequestWithAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
-	reqBody, warning := buildRunRequest(cmd, "find out why the release failed")
+	reqBody, warning, err := buildRunRequest(cmd, "find out why the release failed")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
 
 	if reqBody.AgentDefinition != "investigator" {
 		t.Errorf("agent_definition = %q, expected investigator", reqBody.AgentDefinition)
@@ -1352,11 +1358,29 @@ func TestBuildRunRequestWithAgentNoOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse flags: %v", err)
 	}
-	reqBody, warning := buildRunRequest(cmd, "read pull request 12")
+	reqBody, warning, err := buildRunRequest(cmd, "read pull request 12")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
 	if reqBody.AgentDefinition != "reviewer" {
 		t.Errorf("agent_definition = %q", reqBody.AgentDefinition)
 	}
 	if warning != "" {
 		t.Errorf("warning = %q, expected none when no agent-owned flag is set", warning)
+	}
+}
+
+func TestBuildRunRequestEmptyAgentIsAnError(t *testing.T) {
+	cmd := newRunCmd()
+	err := cmd.ParseFlags([]string{"--agent", ""})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	_, _, err = buildRunRequest(cmd, "task text")
+	if err == nil {
+		t.Fatal("an explicitly empty --agent must be an error, not a silent free-form run")
+	}
+	if !strings.Contains(err.Error(), "--agent cannot be empty") {
+		t.Errorf("error = %q, expected it to name the empty --agent", err)
 	}
 }

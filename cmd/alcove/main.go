@@ -708,7 +708,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().Bool("direct-outbound", false, "Allow direct outbound network connections (bypasses Gate proxy)")
 	cmd.Flags().Bool("triple-team", false, "Enable triple-team mode (3-phase parallel agent approach)")
 	cmd.Flags().String("repo-group", "", "Named repo group for multi-repo sessions")
-	cmd.Flags().String("agent", "", "Start a saved agent definition by name (e.g. my-agent); the prompt is the task text")
+	cmd.Flags().String("agent", "", "Start a saved agent definition by name (e.g. my-agent); the prompt is sent in place of the definition's own prompt")
 	return cmd
 }
 
@@ -738,13 +738,19 @@ var runAgentOwnedFlags = []string{
 // command's flags, the positional prompt, and the active profile defaults.
 // With --agent set the definition owns everything except the prompt, so the
 // agent-owned flags are not sent and any the caller set are named in the
-// returned warning.
-func buildRunRequest(cmd *cobra.Command, prompt string) (runRequest, string) {
+// returned warning. An explicitly empty --agent is an error rather than a
+// silent fall-through to a free-form run.
+func buildRunRequest(cmd *cobra.Command, prompt string) (runRequest, string, error) {
 	reqBody := runRequest{Prompt: prompt}
 	agent, _ := cmd.Flags().GetString("agent")
-	reqBody.AgentDefinition = agent
+	if cmd.Flags().Changed("agent") {
+		if strings.TrimSpace(agent) == "" {
+			return reqBody, "", fmt.Errorf("--agent cannot be empty: name a saved agent definition, or drop the flag for a free-form run")
+		}
+		reqBody.AgentDefinition = agent
+	}
 
-	if agent != "" {
+	if reqBody.AgentDefinition != "" {
 		var changed []string
 		for _, name := range runAgentOwnedFlags {
 			if cmd.Flags().Changed(name) {
@@ -755,7 +761,7 @@ func buildRunRequest(cmd *cobra.Command, prompt string) (runRequest, string) {
 		if len(changed) > 0 {
 			warning = fmt.Sprintf("ignored with --agent (the definition fixes them): %s", strings.Join(changed, ", "))
 		}
-		return reqBody, warning
+		return reqBody, warning, nil
 	}
 
 	reqBody.Repo, _ = cmd.Flags().GetString("repo")
@@ -792,7 +798,7 @@ func buildRunRequest(cmd *cobra.Command, prompt string) (runRequest, string) {
 			}
 		}
 	}
-	return reqBody, ""
+	return reqBody, "", nil
 }
 
 type runResponse struct {
@@ -803,7 +809,10 @@ type runResponse struct {
 }
 
 func runRun(cmd *cobra.Command, args []string) error {
-	reqBody, agentWarning := buildRunRequest(cmd, args[0])
+	reqBody, agentWarning, err := buildRunRequest(cmd, args[0])
+	if err != nil {
+		return err
+	}
 	if agentWarning != "" {
 		fmt.Fprintf(os.Stderr, "⚠ Warning: %s\n", agentWarning)
 	}
