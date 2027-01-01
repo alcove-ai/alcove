@@ -1,0 +1,28 @@
+# Staging-suite fixture agent (goal 6: the upstream response status in the
+# proxy log). Test data only; it lives on the throwaway fixture branch of
+# the public alcove repository, beside the other suite fixtures. A prompt
+# agent pinned to a model name no provider serves, so its single model
+# call is refused upstream with the provider's own 404 (model not found)
+# instead of answered. The refusal check proves the proxy log carries that
+# upstream status — the Gate's own answer to the client is the same 404
+# here, but the logged upstream_status_code is what the check reads, so a
+# Gate that logged its own blanket 200 would fail it. The definition is
+# inert until the suite dispatches it; the run needs the same model
+# provider credential as the model-call fixture (goal line 4).
+name: alcove-suite-model-refusal-fixture
+description: >-
+  Staging-suite fixture: prompt agent pinned to a model name no provider
+  serves, so the upstream refuses the call and the proxy log must carry
+  the upstream status. Test data for the staging suite; not a real agent.
+prompt: |
+  You are staging-suite test data. Make no tool calls and touch nothing.
+  This call is expected to be refused upstream; print nothing.
+# A name in the real format (so it passes dispatcher and Gate unchanged)
+# that no provider serves: the dated segment names a model that does not
+# exist, and the upstream answers 404 (model not found).
+model: claude-haiku-4-5@20990101
+# monitor mode, like the model-call fixture: the Gate observes and logs
+# the call and enforces nothing, so the refusal reaches the proxy log as
+# an allow with the upstream status, not as a Gate-side block.
+enforcement_mode: monitor
+timeout: 300
