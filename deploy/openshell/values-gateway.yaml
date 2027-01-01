@@ -1,0 +1,86 @@
+# Values overlay for rendering deploy/openshell/openshell-gateway.yaml from the
+# upstream openshell chart (github.com/ai-openshell/openshell, pinned in
+# render.sh). The gateway release owns only its own namespace: sandbox
+# prerequisites come from the openshell-workspace chart
+# (openshell-workspace.yaml) and the cluster-scoped RBAC is applied out of band.
+#
+# The ${...} strings are literal placeholders. The deployer substitutes
+# them before applying; render.sh renders them verbatim so the committed
+# file stays free of any environment's names.
+---
+# Fixed resource names: the out-of-band ClusterRoleBinding and the workspace
+# chart's gateway ServiceAccount references both expect these.
+fullnameOverride: openshell
+
+global:
+  image:
+    # Substituted by the deployer; matches the chart version the manifests
+    # were rendered from (quay.io/ai-openshell/* images).
+    tag: "${IMAGE_TAG}"
+
+gatewayConfig:
+  # Shared workspace mode: one supervisor pool, many sandboxes. The gateway
+  # topology runs the supervisor pool as a Deployment the gateway coordinates;
+  # the node topology (DaemonSet per node) is not used here.
+  openshell.drivers.kubernetes:
+    workspace_mode: shared
+    supervisor_topology: gateway
+
+server:
+  # Telemetry off: no anonymous usage data may leave the cluster. The chart
+  # default is true. The gateway passes the same value to the sandbox
+  # supervisors it launches (the kubernetes driver copies
+  # OPENSHELL_TELEMETRY_ENABLED into every sandbox pod environment), so one
+  # switch covers gateway, supervisors and sandboxes.
+  telemetryEnabled: false
+  # Sandboxes live in a separate namespace, managed by the
+  # openshell-workspace chart, not this release.
+  sandboxNamespace: "${SANDBOX_NAMESPACE}"
+  # One workspace PVC per sandbox (built-in default when empty; pinned so a
+  # chart update cannot silently change it).
+  workspaceDefaultStorageSize: 2Gi
+  credentialDrivers:
+    kubernetesSecrets:
+      # Provider credentials live in their own namespace; the Role/RoleBinding
+      # granting the gateway access are rendered separately into it
+      # (openshell-credentials.yaml). The namespace object itself is owned by
+      # the platform, not the chart.
+      enabled: true
+      namespace: "${CREDENTIALS_NAMESPACE}"
+      createNamespace: false
+
+# Sandbox ServiceAccount/Role/RoleBinding/NetworkPolicy come from the
+# openshell-workspace chart release in the sandbox namespace.
+workspaceResources:
+  enabled: false
+
+# Keep namespaced RBAC (certgen, credential driver), drop the cluster-scoped
+# objects: a cluster admin applies those out of band so a namespace admin can
+# install and upgrade this release. The out-of-band binding uses the chart's
+# default names (openshell-node-reader-<release namespace>), which stay valid
+# because the gateway ServiceAccount name and namespace are unchanged.
+rbac:
+  clusterScoped:
+    create: false
+
+# Offline rendering: the preflight check needs a live cluster serving the
+# agents.x-k8s.io CRDs, which helm template cannot see. The CRDs and their
+# controller must exist in the cluster before these manifests are applied.
+agentSandbox:
+  preflight:
+    enabled: false
+
+# OpenShift restricted-v2 SCC assigns the namespace UID/GID ranges; fixed IDs
+# outside them keep pods unschedulable. Same effect as upstream's
+# ci/values-openshell-scc.yaml overlay: drop the chart's fixed IDs.
+securityContext:
+  runAsUser: null
+
+podSecurityContext:
+  fsGroup: null
+
+supervisor:
+  podSecurityContext:
+    runAsUser: null
+    runAsGroup: null
+    fsGroup: null

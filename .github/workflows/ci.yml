@@ -92,6 +92,33 @@ jobs:
       - name: Queue line check self-test
         run: ./scripts/test-line-open-check.sh
 
+      # The rendered OpenShell manifests in deploy/openshell/ must be exactly
+      # what render.sh produces from the pinned upstream chart, so a drifted
+      # render cannot ride along with an unrelated change. It is a step here
+      # (not its own job) so it gates the merge through the same required
+      # check, and it runs only when deploy/openshell/ changed: a get.helm.sh
+      # outage must not break every pull request.
+      - name: OpenShell render check
+        env:
+          EVENT: ${{ github.event_name }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -eu
+          case "$EVENT" in
+            pull_request) BASE="origin/main" ;;
+            merge_group) BASE="$MG_BASE" ;;
+            *)
+              echo "no base to diff against; nothing enters main without the merge queue"
+              exit 0
+              ;;
+          esac
+          files="$(git diff --name-only "$BASE"...HEAD -- deploy/openshell)"
+          if [ -n "$files" ]; then
+            deploy/openshell/render.sh --check
+          else
+            echo "deploy/openshell/ unchanged; skipping render check"
+          fi
+
   # Everything below runs on pushes to main, manual dispatch, and merge
   # queue entries. These are heavier tests that validate the full stack;
   # on pull requests they run only after the merge.
