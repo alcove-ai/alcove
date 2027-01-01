@@ -1275,3 +1275,112 @@ func TestIsTeamID(t *testing.T) {
 		}
 	}
 }
+
+// ---------- run --agent ----------
+
+func TestRunRequestMarshalsAgentDefinition(t *testing.T) {
+	body, err := json.Marshal(runRequest{Prompt: "task text", AgentDefinition: "investigator"})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got, ok := decoded["agent_definition"]; !ok || got != "investigator" {
+		t.Errorf("agent_definition = %v (present: %v), expected investigator", got, ok)
+	}
+	if got, ok := decoded["prompt"]; !ok || got != "task text" {
+		t.Errorf("prompt = %v (present: %v), expected the task text", got, ok)
+	}
+}
+
+func TestBuildRunRequestWithoutAgent(t *testing.T) {
+	cmd := newRunCmd()
+	err := cmd.ParseFlags([]string{
+		"--repo", "org/repo", "--model", "claude-sonnet-4-6", "--budget", "5", "--timeout", "30m"})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	reqBody, warning, err := buildRunRequest(cmd, "do the thing")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
+	if warning != "" {
+		t.Errorf("warning = %q, expected none without --agent", warning)
+	}
+	if reqBody.AgentDefinition != "" {
+		t.Errorf("agent_definition = %q, expected empty without --agent", reqBody.AgentDefinition)
+	}
+	if reqBody.Prompt != "do the thing" {
+		t.Errorf("prompt = %q", reqBody.Prompt)
+	}
+	if reqBody.Repo != "org/repo" || reqBody.Model != "claude-sonnet-4-6" {
+		t.Errorf("repo = %q, model = %q", reqBody.Repo, reqBody.Model)
+	}
+	if reqBody.Budget != 5 || reqBody.Timeout != 1800 {
+		t.Errorf("budget = %v, timeout = %d", reqBody.Budget, reqBody.Timeout)
+	}
+}
+
+func TestBuildRunRequestWithAgent(t *testing.T) {
+	cmd := newRunCmd()
+	err := cmd.ParseFlags([]string{
+		"--agent", "investigator", "--model", "other-model", "--timeout", "10m"})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	reqBody, warning, err := buildRunRequest(cmd, "find out why the release failed")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
+
+	if reqBody.AgentDefinition != "investigator" {
+		t.Errorf("agent_definition = %q, expected investigator", reqBody.AgentDefinition)
+	}
+	if reqBody.Prompt != "find out why the release failed" {
+		t.Errorf("prompt = %q, expected the task text", reqBody.Prompt)
+	}
+	// The definition owns these; the request must not carry overrides.
+	if reqBody.Model != "" || reqBody.Timeout != 0 {
+		t.Errorf("model = %q, timeout = %d, expected both unset", reqBody.Model, reqBody.Timeout)
+	}
+	for _, missing := range []string{"--model", "--timeout"} {
+		if !strings.Contains(warning, missing) {
+			t.Errorf("warning %q does not name %s", warning, missing)
+		}
+	}
+}
+
+func TestBuildRunRequestWithAgentNoOverrides(t *testing.T) {
+	cmd := newRunCmd()
+	err := cmd.ParseFlags([]string{"--agent", "reviewer"})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	reqBody, warning, err := buildRunRequest(cmd, "read pull request 12")
+	if err != nil {
+		t.Fatalf("buildRunRequest: %v", err)
+	}
+	if reqBody.AgentDefinition != "reviewer" {
+		t.Errorf("agent_definition = %q", reqBody.AgentDefinition)
+	}
+	if warning != "" {
+		t.Errorf("warning = %q, expected none when no agent-owned flag is set", warning)
+	}
+}
+
+func TestBuildRunRequestEmptyAgentIsAnError(t *testing.T) {
+	cmd := newRunCmd()
+	err := cmd.ParseFlags([]string{"--agent", ""})
+	if err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	_, _, err = buildRunRequest(cmd, "task text")
+	if err == nil {
+		t.Fatal("an explicitly empty --agent must be an error, not a silent free-form run")
+	}
+	if !strings.Contains(err.Error(), "--agent cannot be empty") {
+		t.Errorf("error = %q, expected it to name the empty --agent", err)
+	}
+}
