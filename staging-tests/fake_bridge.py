@@ -96,15 +96,27 @@ FAKE_PROMPT_TRANSCRIPT what the prompt fixture's answer misses:
                       prompt always carries the marker lines (like the
                       real Bridge's detail), so these modes prove the
                       checks read the transcript, never the prompt.
-FAKE_PROXY_LOG       what the proxy-log endpoint answers (the entries
-                      are the real ProxyLogEntry shape, like the real
-                      Bridge): "" (default, the model call's own entry:
-                      service llm, decision allow), "late" (the entry
-                      appears only after a few reads, like the Gate's
-                      5 s flush landing after the run finished), "empty"
-                      (no entries at all: the call bypassed the Gate),
-                      "unrelated" (only an entry the model call did not
-                      make, which must not pass the check)
+FAKE_PROXY_LOG       what the proxy-log endpoint answers for the model
+                      call's run (the entries are the real
+                      ProxyLogEntry shape, like the real Bridge): ""
+                      (default, the model call's own entry: service llm,
+                      decision allow, upstream_status_code 200), "late"
+                      (the entry appears only after a few reads, like
+                      the Gate's 5 s flush landing after the run
+                      finished), "empty" (no entries at all: the call
+                      bypassed the Gate), "unrelated" (only an entry the
+                      model call did not make, which must not pass the
+                      check), "no-upstream" (the model call's own entry
+                      without upstream_status_code, the pre-goal-6 Gate
+                      that logged only its own answer)
+FAKE_REFUSAL_RECORDS status the refusal run records instead of "error"
+FAKE_REFUSAL_LOG     what the proxy-log endpoint answers for the
+                      refusal run: "" (default, the refused call's own
+                      entry: service llm, decision allow,
+                      status_code 404, upstream_status_code 404),
+                      "no-upstream" (the same entry without
+                      upstream_status_code, the pre-goal-6 Gate),
+                      "empty" (no entries at all)
 FAKE_GITLAB_URL      base URL of the fake GitLab (fake_gitlab.py) the
                       gitlab fixture run and the workflow simulation
                       publish to; without it both record the failure the
@@ -195,6 +207,7 @@ OUTBOUND_AGENT = "alcove-suite-outbound-fixture"
 OUTBOUND_MARKER = "ALCOVE-SUITE-OUTBOUND-FIXTURE"
 MODEL_AGENT = "alcove-suite-model-fixture"
 MODEL_MARKER = "ALCOVE-SUITE-MODEL-FIXTURE"
+REFUSAL_AGENT = "alcove-suite-model-refusal-fixture"
 PROMPT_AGENT = "alcove-suite-prompt-fixture"
 PROMPT_MARKER = "ALCOVE-SUITE-PROMPT-FIXTURE"
 PROMPT_REPO_NEEDLE = "# alcove-tests"
@@ -245,6 +258,8 @@ def agent_prompt(kind):
     the real Bridge records for executable ones."""
     if kind == "model":
         return fixture_prompt("staging-suite-model.yml")
+    if kind == "model-refusal":
+        return fixture_prompt("staging-suite-model-refusal.yml")
     if kind == "prompt":
         return fixture_prompt("staging-suite-prompt.yml")
     return "Executable agent: /bin/sh"
@@ -277,6 +292,12 @@ def agent_run_transcript(kind, task_id, cred_value=None, extra=None):
         if env("FAKE_MODEL_TRANSCRIPT") == "no-marker":
             answer = "I forgot the line I was told to print."
         return answer
+    if kind == "model-refusal":
+        # The provider refused the call before any answer: the run's
+        # transcript is the error the client saw, like the real Bridge
+        # records for a failed model call. The refusal check reads the
+        # proxy log, never this.
+        return "API error: 404 model not found (no such model)"
     if kind == "prompt":
         # The lines the real fixture is told to print: the start marker,
         # the group repo's README head (the checkout proof), the dev
@@ -370,6 +391,9 @@ def materialize_agent_run(sess):
     elif out["kind"] == "model":
         out["status"] = env("FAKE_MODEL_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_MODEL_EXIT", "0") or 0)
+    elif out["kind"] == "model-refusal":
+        out["status"] = env("FAKE_REFUSAL_RECORDS", "error") or "error"
+        out["exit_code"] = int(env("FAKE_REFUSAL_EXIT", "1") or 1)
     elif out["kind"] == "prompt":
         out["status"] = env("FAKE_PROMPT_RECORDS", "completed") or "completed"
         out["exit_code"] = int(env("FAKE_PROMPT_EXIT", "0") or 0)
@@ -407,20 +431,37 @@ def proxy_log_entries(sess):
     """The proxy-log entries a dispatched run's endpoint answers with,
     in the real ProxyLogEntry shape the Gate writes and the real
     Bridge's proxy-log endpoint serves (no "events" key: the real
-    answer is only session_id and proxy_log). FAKE_PROXY_LOG picks the
-    case: "" (default) the model call's own entry, "late" the same entry
-    arriving a few reads after the run finished (the Gate flushes every
-    5 s, so a read can land before the write), "empty" nothing at all
-    (the call bypassed the Gate), "unrelated" only an entry the model
-    call did not make (a GitHub fetch), which must not pass the check."""
-    mode = env("FAKE_PROXY_LOG")
+    answer is only session_id and proxy_log). The model call's entry
+    carries the upstream's response status, like the real Gate since
+    goal 6: 200 for the model fixture, 404 for the refusal fixture (the
+    provider's own model-not-found refusal; the Gate's answer to the
+    client is the same 404 there, but the entry keeps the two statuses
+    in their own fields). FAKE_PROXY_LOG picks the model call's case:
+    "" (default) the call's own entry, "late" the same entry arriving a
+    few reads after the run finished (the Gate flushes every 5 s, so a
+    read can land before the write), "empty" nothing at all (the call
+    bypassed the Gate), "unrelated" only an entry the model call did
+    not make (a GitHub fetch), "no-upstream" the call's own entry
+    without the upstream status (the pre-goal-6 Gate), which must not
+    pass the check. FAKE_REFUSAL_LOG picks the refusal run's case the
+    same way ("" the refused call's own 404 entry, "no-upstream", or
+    "empty")."""
+    if sess["kind"] == "model-refusal":
+        mode = env("FAKE_REFUSAL_LOG")
+        code = 404
+    else:
+        mode = env("FAKE_PROXY_LOG")
+        code = 200
     if mode == "empty":
         return []
     entry = {"timestamp": sess["started_at"], "method": "POST",
              "url": "https://model.provider.invalid/v1/messages",
              "service": "llm", "operation": "v1/messages",
-             "decision": "allow", "status_code": 200,
+             "decision": "allow", "status_code": code,
+             "upstream_status_code": code,
              "session_id": sess["id"]}
+    if mode == "no-upstream":
+        entry.pop("upstream_status_code")
     if mode == "unrelated":
         return [{"timestamp": sess["started_at"], "method": "POST",
                  "url": "https://github.com/alcove-ai/alcove-tests.git"
@@ -1177,7 +1218,8 @@ class Handler(BaseHTTPRequestHandler):
             kind = {TIMEOUT_AGENT: "timeout", FAIL_AGENT: "fail",
                     EXEC_AGENT: "exec", CRED_AGENT: "cred",
                     K8S_AGENT: "k8scred", OUTBOUND_AGENT: "outbound",
-                    MODEL_AGENT: "model", PROMPT_AGENT: "prompt",
+                    MODEL_AGENT: "model", REFUSAL_AGENT: "model-refusal",
+                    PROMPT_AGENT: "prompt",
                     GITLAB_AGENT: "gitlab"}.get(name)
             if env("FAKE_HIDE_AGENT_DEFS"):
                 kind = None

@@ -92,7 +92,7 @@ assert_in  "pass: dispatch reported" "REPORT: PASS dispatch"
 assert_in  "pass: pod hostname proof" "ran as pod alcove-task-"
 assert_in  "pass: delete reported" "REPORT: PASS delete"
 assert_in  "pass: cleanup reported" "REPORT: PASS cleanup"
-assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 12 skipped"
+assert_in  "pass: summary line" "REPORT: staging-work checks: 6 passed, 0 failed, 13 skipped"
 assert_in  "pass: line 6 skipped" "REPORT: SKIP gitlab-publish"
 assert_in  "pass: line 7 skipped" "REPORT: SKIP workflow-run"
 assert_in  "pass: line 3 skipped" "REPORT: SKIP executable-run"
@@ -273,7 +273,7 @@ assert_in  "schedule: fires reported" "REPORT: PASS schedule-fires"
 assert_in  "schedule: fires exactly once" "fired once, on time"
 assert_in  "schedule: survival first observation" "REPORT: PASS schedule-survives"
 assert_in  "schedule: survival first-observation wording" "first observation: counting from slot"
-assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 5 skipped"
+assert_in  "schedule: full summary" "REPORT: staging-work checks: 13 passed, 0 failed, 6 skipped"
 assert_in  "schedule: cred check passed" "REPORT: PASS credential-run"
 assert_in  "schedule: cred created" '"event": "cred-create"' "$events"
 assert_in  "schedule: cred deleted" '"event": "cred-delete"' "$events"
@@ -642,7 +642,7 @@ run_case "deploy time: missing ALCOVE_SUITE_DEPLOYED_AT skips the survival check
   ALCOVE_SUITE_STATE_FILE="$sdir/state-x3"
 assert_in "no deploy time: skipped" "REPORT: SKIP schedule-survives"
 assert_in "no deploy time: wording" "no deploy time recorded"
-assert_in "no deploy time: summary" "staging-work checks: 12 passed, 0 failed, 6 skipped"
+assert_in "no deploy time: summary" "staging-work checks: 12 passed, 0 failed, 7 skipped"
 kill "$fake_pid" 2>/dev/null
 
 # --- the third review round -----------------------------------------------
@@ -1065,7 +1065,7 @@ run_case "line 4: k8s-secret credential reaches the run" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l4e"
 assert_in  "k8s: check passed" "REPORT: PASS k8s-cred-run"
-assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 4 skipped"
+assert_in  "k8s: full summary" "REPORT: staging-work checks: 14 passed, 0 failed, 5 skipped"
 assert_in  "k8s: run deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
@@ -1134,8 +1134,26 @@ run_case "line 5: model-call pass (decide)" 0 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5c"
 assert_in  "model: pass reported" "REPORT: PASS model-call"
-assert_in  "model: wording" "through the Gate (run result and proxy log agree)"
+assert_in  "model: wording" "through the Gate (run result and proxy log agree"
+assert_in  "model: upstream status in the pass wording" "upstream status 200"
 assert_in  "model: dispatched" '"event": "agent-run", "agent": "alcove-suite-model-fixture"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# The model call's entry must carry the upstream's own response status
+# (goal 6): an entry without upstream_status_code — the pre-goal-6 Gate
+# that logged only its own 200 — fails the model check the same
+# deciding way as an empty log.
+run_case "line 5: an entry without the upstream status fails the model check" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_PROXY_LOG=no-upstream \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5c2"
+assert_in  "model no upstream: reported" "REPORT: FAIL model-call"
+assert_not_in "model no upstream: no report-only tag" "REPORT: FAIL model-call (report only)"
+assert_in  "model no upstream: what was looked for" "upstream_status_code 200"
+assert_in  "model no upstream: masked body printed" 'proxy_log'
 kill "$fake_pid" 2>/dev/null
 
 # An empty proxy log with a completed run means the call bypassed the
@@ -1217,6 +1235,83 @@ run_case "line 5 back on the list: an empty proxy log reports only" 0 \
 assert_in  "model back on list: reported" "REPORT: FAIL model-call"
 assert_in  "model back on list: report-only tag" "REPORT: FAIL model-call (report only)"
 assert_in  "model back on list: report-only summary" "report-only checks: 1 failed"
+kill "$fake_pid" 2>/dev/null
+
+# --- line 5b: the upstream refusal in the proxy log (goal 6) -------------
+#
+# The refusal fixture is a prompt agent pinned to a model no provider
+# serves: its call is refused upstream with the provider's 404, the run
+# fails, and the check proves the proxy-log entry carries that upstream
+# status. It starts on the report-only list, so its failures below are
+# tagged and never change the exit code.
+
+# The pass route: the run records an error and the entry carries the
+# provider's 404 as its upstream status.
+run_case "line 5b: refusal pass (report only)" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5g"
+assert_in  "refusal: pass reported" "REPORT: PASS model-refusal"
+assert_in  "refusal: wording" "refused upstream (the proxy log carries the provider's 404)"
+assert_in  "refusal: dispatched" '"event": "agent-run", "agent": "alcove-suite-model-refusal-fixture"' "$events"
+assert_in  "refusal: deleted" '"event": "delete"' "$events"
+kill "$fake_pid" 2>/dev/null
+
+# An entry without the upstream status — the pre-goal-6 Gate that logged
+# only its own answer — fails the check, report only.
+run_case "line 5b: an entry without the upstream status reports only" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=no-upstream \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5h"
+assert_in  "refusal no upstream: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal no upstream: what was looked for" "upstream_status_code 404"
+assert_in  "refusal no upstream: report-only summary" "report-only checks: 1 failed"
+assert_in  "refusal no upstream: detail dumped" "FAIL-DETAIL model-refusal:"
+kill "$fake_pid" 2>/dev/null
+
+# An empty refusal log fails the check the same report-only way.
+run_case "line 5b: an empty refusal log reports only" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=empty \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5i"
+assert_in  "refusal empty: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal empty: what was looked for" "no model-call entry with upstream_status_code 404"
+kill "$fake_pid" 2>/dev/null
+
+# A run that completed means the provider never refused the call, so
+# the refusal check fails on the run's own state, report only.
+run_case "line 5b: a completed run reports only" 0 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_RECORDS=completed \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5j"
+assert_in  "refusal completed: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal completed: wording" "the run completed, so the provider never refused"
+kill "$fake_pid" 2>/dev/null
+
+# Off the list through the override the same missing upstream status
+# decides: exit 1, no report-only tag.
+run_case "line 5b off the list: a missing upstream status decides" 1 \
+  "${SCHED_ENV[@]}" \
+  FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=no-upstream \
+  ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
+  ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
+  ALCOVE_SUITE_REPORT_ONLY="" \
+  ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
+  ALCOVE_SUITE_STATE_FILE="$sdir/state-l5k"
+assert_in  "refusal off list: reported" "REPORT: FAIL model-refusal"
+assert_not_in "refusal off list: no report-only tag" "REPORT: FAIL model-refusal (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- line 8: a prompt agent in a dev container with a repo group ------------
