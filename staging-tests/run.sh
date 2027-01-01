@@ -624,7 +624,9 @@ transcript_of() {
 # one without the upstream status (a Gate that logged only its own
 # answer, the pre-goal-6 behavior) does not pass. On failure the message
 # says how long it waited and prints the masked body, so "no entry at
-# all" and "entries of the wrong shape" can be told apart. Bypassing the
+# all" and "entries of the wrong shape" can be told apart. The upstream
+# value is boundary-anchored: a longer code that merely starts with the
+# wanted digits (4045 for want 404) does not satisfy the match. Bypassing the
 # Gate (an empty log on a completed run) is exactly what this exists to
 # catch.
 proxy_log_model_entry() {
@@ -638,7 +640,7 @@ proxy_log_model_entry() {
       report FAIL "$tag" "proxy log of $id returned $code: $body" >&2
       return 1
     fi
-    if printf '%s' "$body" | grep -qE "\\{[^}]*\"service\":\"llm\"[^}]*\"decision\":\"allow\"[^}]*\"upstream_status_code\":$want_upstream[^}]*\\}"; then
+    if printf '%s' "$body" | grep -qE "\\{[^}]*\"service\":\"llm\"[^}]*\"decision\":\"allow\"[^}]*\"upstream_status_code\":$want_upstream([^0-9}][^}]*\\}|\})"; then
       return 0
     fi
     waited=$(( SECONDS - start ))
