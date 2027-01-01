@@ -1,0 +1,888 @@
+---
+# Source: openshell/templates/supervisor-networkpolicy.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Only sandbox workloads in this gateway's sandbox namespaces reach the routed
+# runtime listener. Each sandbox's own egress allowance limits its workload to
+# that port, and the routing preface plus the generation's pinned TLS identity
+# decide which instance it reaches. The supervisor dials the gateway itself,
+# so no ingress from the gateway is needed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openshell-supervisor
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-supervisor
+      app.kubernetes.io/instance: openshell
+      app.kubernetes.io/component: supervisor
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "${SANDBOX_NAMESPACE}"
+          podSelector:
+            matchLabels:
+              openshell.ai/boundary-role: workload
+      ports:
+        - protocol: TCP
+          port: 5500
+  # Instances carry policy-approved sandbox egress, as dedicated supervisors
+  # do, and the host reaches the gateway.
+  egress:
+    - {}
+
+---
+# Source: openshell/templates/supervisor-pdb.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Voluntary disruptions, such as node drains, evict one member at a time, so
+# the remaining members can take over its instances.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: openshell-supervisor
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-supervisor
+      app.kubernetes.io/instance: openshell
+      app.kubernetes.io/component: supervisor
+
+---
+# Source: openshell/templates/serviceaccount.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+
+---
+# Source: openshell/templates/supervisor-serviceaccount.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Supervisors prove their Pod, and in the node topology their node, with
+# this account's Pod-bound tokens. The gateway only reviews them, so bind no
+# RBAC to it. Restrict creating Pods with it and `create` on its
+# `serviceaccounts/token` to cluster administrators.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-supervisor
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+automountServiceAccountToken: false
+
+---
+# Source: openshell/templates/supervisor-token-secret.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Delivery of the gateway-minted supervisor token. The chart creates the
+# Secret empty; the gateway replaces its `token` on every renewal, and the
+# supervisor re-reads the mounted file on each connection attempt. Helm
+# upgrades leave the live token in place.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openshell-supervisor-token
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+type: Opaque
+
+---
+# Source: openshell/templates/gateway-config.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-config
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+data:
+  gateway.toml: |
+
+    [openshell]
+    version = 2
+    [openshell.credential_drivers.kubernetes-secrets]
+    namespace = "${CREDENTIALS_NAMESPACE}"
+    [openshell.drivers.kubernetes]
+    allow_driver_config = false
+    client_tls_secret_name = "openshell-client-tls"
+    default_image = "nvcr.io/nvidia/base/ubuntu:24.04"
+    gateway_id = "openshell"
+    grpc_endpoint = "https://openshell.${NAMESPACE}.svc.cluster.local:8080"
+    namespace = "${SANDBOX_NAMESPACE}"
+    sa_token_ttl_secs = 3600
+    sandbox_runtime = { boundary_port = 5500 }
+    sandbox_runtime_image = "quay.io/ai-openshell/sandbox:${IMAGE_TAG}"
+    sandbox_runtime_image_pull_policy = "if_not_present"
+    service_account_name = "openshell-sandbox"
+    shared_supervisor = { require_identity_token = false, runtime_port = 5500, service_account_name = "openshell-supervisor", service_name = "openshell-supervisor", service_namespace = "${NAMESPACE}", token_secret_name = "openshell-supervisor-token" }
+    supervisor_image = "quay.io/ai-openshell/supervisor:${IMAGE_TAG}"
+    supervisor_image_pull_policy = "if_not_present"
+    supervisor_topology = "gateway"
+    workspace_default_storage_size = "2Gi"
+    workspace_mode = "shared"
+    [openshell.drivers.kubernetes.managed_ssh_ingress]
+    enabled = true
+    gateway_namespace = "${NAMESPACE}"
+    gateway_pod_selector = { "app.kubernetes.io/instance" = "openshell", "app.kubernetes.io/name" = "openshell" }
+    [openshell.drivers.kubernetes.resource_admission]
+    enabled = true
+    [openshell.gateway]
+    bind_address = "0.0.0.0:8080"
+    compute_driver = "kubernetes"
+    credential_drivers = ["kubernetes-secrets"]
+    disable_tls = false
+    enable_gateway_service_routing = false
+    enable_loopback_service_http = true
+    enable_websocket_tunnel = false
+    health_bind_address = "0.0.0.0:8081"
+    log_level = "info"
+    metrics_bind_address = "0.0.0.0:9090"
+    name = "openshell"
+    policy_validation_failure_mode = "fail_closed"
+    [openshell.gateway.gateway_jwt]
+    gateway_id = "openshell"
+    kid_path = "/etc/openshell-jwt/kid"
+    public_key_path = "/etc/openshell-jwt/public.pem"
+    signing_key_path = "/etc/openshell-jwt/signing.pem"
+    ttl_secs = 3600
+    [openshell.gateway.supervisor_pool]
+    max_instances_per_member = 128
+    max_members_per_gateway = 32
+    recovery_timeout_secs = 60
+    [openshell.gateway.tls]
+    cert_path = "/etc/openshell-tls/server/tls.crt"
+    client_ca_path = "/etc/openshell-tls/client-ca/ca.crt"
+    key_path = "/etc/openshell-tls/server/tls.key"
+
+---
+# Source: openshell/templates/peer-role.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-peer
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  # Gateway peer and shared supervisor identity: TokenReview authenticates the
+  # projected token, then the receiver resolves the returned pod name and UID
+  # to the live gateway or supervisor pod in the release namespace.
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+  # The Kubernetes driver reads the shared supervisor Service to scope each
+  # sandbox's control egress to the supervisor Pods it selects.
+  - apiGroups:
+      - ""
+    resources:
+      - services
+    resourceNames:
+      - openshell-supervisor
+    verbs:
+      - get
+  # The gateway delivers the supervisor token it mints by replacing the token
+  # in the chart-created Secret; it creates no Secrets here.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - openshell-supervisor-token
+    verbs:
+      - get
+      - patch
+
+---
+# Source: openshell/templates/peer-role.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-peer
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-peer
+subjects:
+  - kind: ServiceAccount
+    name: openshell
+    namespace: ${NAMESPACE}
+
+---
+# Source: openshell/templates/peer-service.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-peer
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - port: 8080
+      targetPort: grpc
+      protocol: TCP
+      name: grpc
+      appProtocol: grpc
+  selector:
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+
+---
+# Source: openshell/templates/service.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      targetPort: grpc
+      protocol: TCP
+      name: grpc
+      appProtocol: "grpc"
+    - port: 9090
+      targetPort: metrics
+      protocol: TCP
+      name: metrics
+  selector:
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+
+---
+# Source: openshell/templates/supervisor-service.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: Service
+metadata:
+  name: openshell-supervisor
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+spec:
+  selector:
+    app.kubernetes.io/name: openshell-supervisor
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/component: supervisor
+  ports:
+    - name: runtime
+      port: 5500
+      targetPort: runtime
+      protocol: TCP
+
+---
+# Source: openshell/templates/supervisor.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# One supervisor process per replica hosts a sandbox instance for each sandbox
+# generation placed on it. The process dials the gateway over TLS with the
+# supervisor token the gateway mints for it and receives its assignments from
+# it. Sandbox runtimes and kubelet probes use separate ports from the optional
+# app and metrics listeners. The Pod disables automatic ServiceAccount token
+# mounting. Each instance acts with the credentials the gateway issued for its generation.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openshell-supervisor
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+    app.kubernetes.io/component: supervisor
+spec:
+  # The replicas form a high-availability pool. Each instance lives in the
+  # process hosting it; the pool rolls one member at a time, starting a new
+  # member before an old one leaves, and the gateway hands a failed or leaving
+  # member's instances to the remaining members. One replica has no failover
+  # but scales like any other count: only the replica count depends on the
+  # pool's size, so scaling changes nothing else here or in the gateway
+  # configuration.
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openshell-supervisor
+      app.kubernetes.io/instance: openshell
+      app.kubernetes.io/component: supervisor
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openshell-supervisor
+        app.kubernetes.io/instance: openshell
+        app.kubernetes.io/component: supervisor
+    spec:
+      serviceAccountName: openshell-supervisor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # A stopping member announces that it is leaving, and the gateway moves
+      # its instances to the remaining members before it exits.
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: supervisor
+          image: "quay.io/ai-openshell/supervisor:${IMAGE_TAG}"
+          imagePullPolicy: "IfNotPresent"
+          args:
+            - --mode=shared
+            - --gateway-endpoint
+            - "https://openshell.${NAMESPACE}.svc.cluster.local:8080"
+            - --address
+            - "0.0.0.0:5501"
+            - --token-file
+            - /etc/openshell/supervisor-token/token
+            - --identity-token-file
+            - /var/run/secrets/openshell-supervisor/token
+            - --runtime-listen
+            - "0.0.0.0:5500"
+            - --session-root
+            - /run/openshell/sessions
+          env:
+            - name: OPENSHELL_ENDPOINT
+              value: "https://openshell.${NAMESPACE}.svc.cluster.local:8080"
+            - name: OPENSHELL_LOG_LEVEL
+              value: info
+            - name: OPENSHELL_TLS_CA
+              value: /var/run/secrets/openshell-tls/ca.crt
+            - name: OPENSHELL_GATEWAY_TLS_SERVER_NAME
+              value: "openshell.${NAMESPACE}.svc.cluster.local"
+            # Pool membership: the Pod name (the node name in the node
+            # topology) is this member's stable ID, and other members redirect
+            # the runtimes of its instances to its Pod IP.
+            - name: OPENSHELL_SUPERVISOR_POOL_MEMBER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSHELL_OTLP_METRICS_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OPENSHELL_SUPERVISOR_POOL_ADVERTISE_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # The same per-member cap the gateway places by.
+            - name: OPENSHELL_SUPERVISOR_POOL_MAX_INSTANCES
+              value: "128"
+          ports:
+            - name: runtime
+              containerPort: 5500
+              protocol: TCP
+            - name: health
+              containerPort: 5501
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          # Process health only: the health listener accepts and closes probe
+          # connections. Each instance's readiness is reported to the gateway
+          # over the supervisor's own connection to it.
+          readinessProbe:
+            tcpSocket:
+              port: health
+          livenessProbe:
+            tcpSocket:
+              port: health
+          volumeMounts:
+            - name: run
+              mountPath: /run/openshell
+            - name: logs
+              mountPath: /var/log
+            - name: supervisor-token
+              mountPath: /etc/openshell/supervisor-token
+              readOnly: true
+            - name: identity
+              mountPath: /var/run/secrets/openshell-supervisor
+              readOnly: true
+            - name: gateway-ca
+              mountPath: /var/run/secrets/openshell-tls
+              readOnly: true
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+        - name: supervisor-token
+          secret:
+            secretName: openshell-supervisor-token
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: openshell-supervisor
+                  expirationSeconds: 600
+                  path: token
+        - name: gateway-ca
+          secret:
+            secretName: openshell-client-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+
+---
+# Source: openshell/templates/statefulset.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: openshell
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  serviceName: openshell-peer
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openshell
+      app.kubernetes.io/instance: openshell
+  template:
+    metadata:
+      annotations:
+        # Roll the gateway workload when the rendered gateway TOML changes - the
+        # gateway only reads /etc/openshell/gateway.toml at startup, so without
+        # this annotation a `helm upgrade` that only mutates the ConfigMap would
+        # leave pods running with stale config. The operator-owned additional-CA
+        # ConfigMap is not checksummed; restart the gateway after changing its data.
+        checksum/gateway-config: ed64bf7542607c22b3085664fcabd1faee3096ff7875de92b063a1f7e944d24c
+      labels:
+        helm.sh/chart: openshell-0.1.14
+        app.kubernetes.io/name: openshell
+        app.kubernetes.io/instance: openshell
+        app.kubernetes.io/version: "0.1.14"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      terminationGracePeriodSeconds: 60
+      serviceAccountName: openshell
+      containers:
+        - name: openshell-gateway
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          image: "quay.io/ai-openshell/gateway:${IMAGE_TAG}"
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config
+            - /etc/openshell/gateway.toml
+            - --db-url
+            - "sqlite:/var/openshell/openshell.db"
+          env:
+            - name: OPENSHELL_REPLICA_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSHELL_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSHELL_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OPENSHELL_SERVICE_ACCOUNT_NAME
+              value: "openshell"
+            - name: OPENSHELL_PEER_SERVICE_NAME
+              value: "openshell-peer"
+            - name: OPENSHELL_PEER_TOKEN_AUDIENCE
+              value: "openshell-gateway-peer"
+            - name: OPENSHELL_PEER_SERVICE_ACCOUNT_TOKEN_FILE
+              value: /var/run/secrets/openshell-peer/token
+            - name: OPENSHELL_PEER_POD_LABELS
+              value: "app.kubernetes.io/name=openshell,app.kubernetes.io/instance=openshell"
+            - name: OPENSHELL_PEER_TLS_SERVER_NAME
+              value: "openshell.${NAMESPACE}.svc.cluster.local"
+            - name: OPENSHELL_PEER_TLS_CA_FILE
+              value: /etc/openshell-tls/server/ca.crt
+            - name: OPENSHELL_PEER_TLS_CERT_FILE
+              value: /etc/openshell-tls/peer-client/tls.crt
+            - name: OPENSHELL_PEER_TLS_KEY_FILE
+              value: /etc/openshell-tls/peer-client/tls.key
+            # Most gateway settings live in the ConfigMap-backed TOML file
+            # mounted at /etc/openshell/gateway.toml. Secret-bearing settings use
+            # env vars that the TOML references by name.
+            # The gateway stages normalized, content-addressed supervisor trust
+            # artifacts under its XDG state directory. Keep that state on a
+            # dedicated writable volume for both StatefulSet and Deployment modes.
+            - name: XDG_STATE_HOME
+              value: /var/lib/openshell-state
+            - name: OPENSHELL_TELEMETRY_ENABLED
+              value: "true"
+          volumeMounts:
+            - name: openshell-data
+              mountPath: /var/openshell
+            # ConfigMap directory mounts expose keys through atomic-writer symlinks,
+            # while the gateway intentionally rejects symlinked configuration.
+            # The checksum annotation above rolls pods when this subPath changes.
+            - name: gateway-config
+              mountPath: /etc/openshell/gateway.toml
+              subPath: gateway.toml
+              readOnly: true
+            - name: sandbox-jwt
+              mountPath: /etc/openshell-jwt
+              readOnly: true
+            - name: gateway-peer-token
+              mountPath: /var/run/secrets/openshell-peer
+              readOnly: true
+            - name: tls-cert
+              mountPath: /etc/openshell-tls/server
+              readOnly: true
+            - name: peer-client-tls
+              mountPath: /etc/openshell-tls/peer-client
+              readOnly: true
+            - name: tls-client-ca
+              mountPath: /etc/openshell-tls/client-ca
+              readOnly: true
+            - name: gateway-state
+              mountPath: /var/lib/openshell-state
+            - name: gateway-tmp
+              mountPath: /tmp
+          ports:
+            - name: grpc
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 3
+          resources:
+            {}
+      volumes:
+        - name: gateway-config
+          configMap:
+            name: openshell-config
+        - name: sandbox-jwt
+          secret:
+            secretName: openshell-jwt-keys
+            defaultMode: 256
+        - name: gateway-peer-token
+          projected:
+            defaultMode: 0400
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: openshell-gateway-peer
+                  expirationSeconds: 3600
+        - name: tls-cert
+          secret:
+            secretName: openshell-server-tls
+        - name: peer-client-tls
+          secret:
+            secretName: openshell-client-tls
+        - name: tls-client-ca
+          secret:
+            secretName: openshell-server-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: gateway-state
+          emptyDir: {}
+        - name: gateway-tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: openshell-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: "1Gi"
+
+---
+# Source: openshell/templates/backend-tls-policy.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/credential-secrets-namespace.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/credential-storage-key-encryption-key-secret.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/hpa.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/networkpolicy.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/route.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/supervisor-hpa.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+---
+# Source: openshell/templates/certgen.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-certgen-0-1-14
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: before-hook-creation
+
+---
+# Source: openshell/templates/certgen.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-certgen-0-1-14
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create"]
+
+---
+# Source: openshell/templates/certgen.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-certgen-0-1-14
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-30"
+    helm.sh/hook-delete-policy: before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openshell-certgen-0-1-14
+subjects:
+  - kind: ServiceAccount
+    name: openshell-certgen-0-1-14
+    namespace: ${NAMESPACE}
+
+---
+# Source: openshell/templates/certgen.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openshell-certgen-0-1-14
+  namespace: ${NAMESPACE}
+  labels:
+    helm.sh/chart: openshell-0.1.14
+    app.kubernetes.io/name: openshell
+    app.kubernetes.io/instance: openshell
+    app.kubernetes.io/version: "0.1.14"
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-20"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 150
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: certgen
+        app.kubernetes.io/instance: openshell
+        app.kubernetes.io/name: openshell-certgen-0-1-14
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: openshell-certgen-0-1-14
+      containers:
+        - name: certgen
+          image: "quay.io/ai-openshell/gateway:${IMAGE_TAG}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          command: ["/usr/local/bin/openshell-gateway"]
+          args:
+            - generate-certs
+            - --server-secret-name=openshell-server-tls
+            - --client-secret-name=openshell-client-tls
+            - --jwt-secret-name=openshell-jwt-keys
+            - --server-san=openshell
+            - --server-san=openshell.${NAMESPACE}.svc
+            - --server-san=openshell.${NAMESPACE}.svc.cluster.local
+            - --server-san=localhost
+            - --server-san=openshell.localhost
+            - --server-san=*.openshell.localhost
+            - --server-san=host.docker.internal
+            - --server-san=host.containers.internal
+            - --server-san=127.0.0.1
+

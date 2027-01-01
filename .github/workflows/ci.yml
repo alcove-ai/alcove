@@ -1090,3 +1090,14 @@ jobs:
           export MG_PR
           .github/scripts/check-line-open.sh
 
+
+  # The rendered OpenShell manifests in deploy/openshell/ must be exactly what
+  # render.sh produces from the pinned upstream chart, so a drifted render
+  # cannot ride along with an unrelated change.
+  openshell-render-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Render and diff
+        run: deploy/openshell/render.sh --check

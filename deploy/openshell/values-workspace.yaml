@@ -1,0 +1,14 @@
+# Values overlay for rendering deploy/openshell/openshell-workspace.yaml from
+# the upstream openshell-workspace chart (github.com/ai-openshell/openshell,
+# pinned in render.sh). Rendered with the release namespace set to the sandbox
+# namespace; the gateway ServiceAccount it grants access to lives in the
+# gateway namespace.
+#
+# The ${...} strings are literal placeholders substituted by the deployer.
+---
+gateway:
+  serviceAccount:
+    # Fixed name (fullnameOverride in values-gateway.yaml) in the gateway
+    # namespace, rendered as ${GATEWAY_NAMESPACE}.
+    name: openshell
+    namespace: "${GATEWAY_NAMESPACE}"
