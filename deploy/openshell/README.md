@@ -90,5 +90,7 @@ CI runs `./render.sh --check` as a step of the `check` job whenever a pull
 request (or merge-queue entry) changes `deploy/openshell/`, so a rendered file
 can never drift from its values overlay and the pinned chart, and a
 get.helm.sh outage cannot fail unrelated pull requests. To upgrade the chart:
-bump `UPSTREAM_COMMIT`, `CHART_VERSION` and `IMAGE_TAG` in `render.sh`, run
-`./render.sh`, and commit the result.
+bump `UPSTREAM_COMMIT` and `CHART_VERSION` in `render.sh`, run `./render.sh`,
+and commit the result. `IMAGE_TAG` is not set here: the image tag value lives
+with the deployer, substituted into the `${IMAGE_TAG}` placeholder at deploy
+time.

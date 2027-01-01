@@ -112,7 +112,8 @@ jobs:
               exit 0
               ;;
           esac
-          if git diff --name-only "$BASE"...HEAD -- deploy/openshell | grep -q .; then
+          files="$(git diff --name-only "$BASE"...HEAD -- deploy/openshell)"
+          if [ -n "$files" ]; then
             deploy/openshell/render.sh --check
           else
             echo "deploy/openshell/ unchanged; skipping render check"
