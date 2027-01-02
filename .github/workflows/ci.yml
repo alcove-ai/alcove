@@ -425,7 +425,25 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_unconfined ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0
           fi
-          curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="--disable=traefik --write-kubeconfig-mode=644" sh -
+          # The installer download has hung for over an hour holding a release.
+          # Two bounds: pin the version so the installer never queries
+          # update.k3s.io (that request also hangs), and cap the downloads
+          # with retries so a hang fails the step instead of the job timeout.
+          # Bump the pin when the k3s dependency should move.
+          for attempt in 1 2 3; do
+            echo "k3s install script download attempt $attempt/3"
+            if curl --fail --location --max-time 300 --retry 3 --retry-delay 5 \
+                 --output /tmp/k3s-install.sh https://get.k3s.io; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::could not download the k3s install script after 3 attempts"
+              exit 1
+            fi
+          done
+          # v1.37.4+k3s1 is what the last green run installed (its log names
+          # it); INSTALL_K3S_VERSION skips the version lookup entirely.
+          timeout 900 sh -c 'INSTALL_K3S_VERSION="v1.37.4+k3s1" INSTALL_K3S_EXEC="--disable=traefik --write-kubeconfig-mode=644" sh /tmp/k3s-install.sh'
           mkdir -p ~/.kube
           sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
           sudo chown $USER ~/.kube/config
