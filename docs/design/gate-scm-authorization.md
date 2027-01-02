@@ -262,11 +262,15 @@ accomplished by:
 3. For GitLab, project access tokens can be scoped to `read_repository` or
    `write_repository`.
 
-In Phase 1, Gate returns the full credential for any repo in scope and relies
-on the scope check being correct. This is acceptable because:
-- Skiff never sees the real credential.
-- The real credential is only returned to git (via the credential helper), and
-  git only uses it for the immediate operation.
+As implemented, the `/git-credential` endpoint never returns the real
+credential. It answers with a fixed placeholder password, and git sends that
+placeholder as Basic auth; the MITM proxy replaces the Authorization header
+with the real credential on the outgoing request, the same swap it applies to
+API calls. This holds for clone, fetch and push alike, so push enforcement
+relies on the policy rules at the transport level, not on what git holds.
+This is acceptable because:
+- Skiff never sees the real credential, not even via the credential helper.
+- The real credential only ever travels between the Gate and the upstream.
 - The audit log records all credential dispensations.
 
 **b. Enhanced logging:**

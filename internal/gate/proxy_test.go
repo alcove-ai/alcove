@@ -616,11 +616,63 @@ func TestGitCredential_AllowedRepo(t *testing.T) {
 	if code != http.StatusOK {
 		t.Errorf("expected 200 for allowed repo git-credential, got %d: %s", code, respBody)
 	}
-	if !strings.Contains(respBody, "password=ghp_real_token") {
-		t.Errorf("expected real token in git-credential response, got: %s", respBody)
+	if !strings.Contains(respBody, "password="+gitCredentialPlaceholder) {
+		t.Errorf("expected placeholder password in git-credential response, got: %s", respBody)
+	}
+	if strings.Contains(respBody, "ghp_real_token") {
+		t.Errorf("SECURITY: real token leaked in git-credential response: %s", respBody)
 	}
 	if !strings.Contains(respBody, "username=x-access-token") {
 		t.Errorf("expected x-access-token username for github, got: %s", respBody)
+	}
+}
+
+func TestGitCredential_PlaceholderForGitLab(t *testing.T) {
+	scope := gitlabScope([]string{"*"}, []string{"*"})
+	_, ts := newTestProxy(t, scope, map[string]string{"gitlab": "glpat_real_token"})
+
+	body := "protocol=https\nhost=gitlab.com\npath=group/project.git\n"
+	code, respBody := doRequest(t, "POST", ts.URL+"/git-credential", body)
+	if code != http.StatusOK {
+		t.Errorf("expected 200 for allowed repo git-credential, got %d: %s", code, respBody)
+	}
+	if !strings.Contains(respBody, "password="+gitCredentialPlaceholder) {
+		t.Errorf("expected placeholder password in git-credential response, got: %s", respBody)
+	}
+	if strings.Contains(respBody, "glpat_real_token") {
+		t.Errorf("SECURITY: real token leaked in git-credential response: %s", respBody)
+	}
+	if !strings.Contains(respBody, "username=oauth2") {
+		t.Errorf("expected oauth2 username for gitlab, got: %s", respBody)
+	}
+}
+
+func TestGitCredential_MonitorModeAlsoReturnsPlaceholder(t *testing.T) {
+	scope := githubScope([]string{"*"}, []string{"*"})
+	p, ts := newTestProxy(t, scope, map[string]string{"github": "ghp_real_token"})
+	p.config.EnforcementMode = "monitor"
+
+	body := "protocol=https\nhost=github.com\npath=anything/repo.git\n"
+	code, respBody := doRequest(t, "POST", ts.URL+"/git-credential", body)
+	if code != http.StatusOK {
+		t.Errorf("expected 200 in monitor mode, got %d: %s", code, respBody)
+	}
+	if !strings.Contains(respBody, "password="+gitCredentialPlaceholder) {
+		t.Errorf("expected placeholder password in monitor mode, got: %s", respBody)
+	}
+	if strings.Contains(respBody, "ghp_real_token") {
+		t.Errorf("SECURITY: real token leaked in monitor mode git-credential response: %s", respBody)
+	}
+}
+
+func TestGitCredential_NoCredentialForService(t *testing.T) {
+	scope := githubScope([]string{"*"}, []string{"*"})
+	_, ts := newTestProxy(t, scope, map[string]string{})
+
+	body := "protocol=https\nhost=github.com\npath=pulp/pulpcore.git\n"
+	code, respBody := doRequest(t, "POST", ts.URL+"/git-credential", body)
+	if code != http.StatusInternalServerError {
+		t.Errorf("expected 500 when the Gate holds no credential for the service, got %d: %s", code, respBody)
 	}
 }
 

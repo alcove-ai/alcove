@@ -751,9 +751,17 @@ func isNumeric(s string) bool {
 	return true
 }
 
+// gitCredentialPlaceholder is the password the /git-credential endpoint hands
+// to git. Real credentials never enter the session: git sends this
+// placeholder as Basic auth and the MITM proxy replaces the Authorization
+// header on the outgoing request, the same swap the LLM proxy applies to the
+// placeholder API key.
+const gitCredentialPlaceholder = "alcove-placeholder-routed-through-gate"
+
 // HandleGitCredential responds to git credential fill requests.
 // It extracts the host and path from the request body and returns
-// credentials if the repo is within scope.
+// the placeholder credential if the repo is within scope and the
+// Gate holds a real credential to swap in on the request.
 func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.Scope, credentials map[string]string, enforcementMode string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -805,14 +813,17 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 		}
 	}
 
-	// Look up credentials
-	cred, ok := credentials[service]
-	if !ok {
+	// A real credential must exist for the service: the MITM proxy swaps the
+	// placeholder for it on the outgoing request. Without one there is
+	// nothing to swap in, so git gets no credentials at all and proceeds
+	// unauthenticated (public repositories) or fails, as before.
+	if _, ok := credentials[service]; !ok {
 		http.Error(w, "no credentials for service", http.StatusInternalServerError)
 		return
 	}
 
-	// Respond in git credential protocol format
+	// Respond in git credential protocol format. The password is always the
+	// placeholder; the real credential never leaves the Gate.
 	w.Header().Set("Content-Type", "text/plain")
 	fmt.Fprintf(w, "protocol=%s\n", protocol)
 	fmt.Fprintf(w, "host=%s\n", host)
@@ -821,7 +832,7 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 	} else {
 		fmt.Fprintf(w, "username=oauth2\n")
 	}
-	fmt.Fprintf(w, "password=%s\n", cred)
+	fmt.Fprintf(w, "password=%s\n", gitCredentialPlaceholder)
 }
 
 // parseGitCredentialInput parses key=value lines from git credential protocol input.
