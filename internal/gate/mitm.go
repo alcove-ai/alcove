@@ -490,7 +490,15 @@ func (m *MITMHandler) injectMITMCredential(req *http.Request, hostname string) e
 			req.Header.Set("Authorization", "token "+cred)
 		}
 	case "gitlab":
-		req.Header.Set("Authorization", "Bearer "+cred)
+		// GitLab's git endpoints (clone, fetch, push, LFS) accept Basic
+		// auth only; a Bearer header there is ignored and the request
+		// proceeds unauthenticated. The REST API is the reverse, so the
+		// format follows the path.
+		if isGitLabGitPath(req.URL.Path) {
+			req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("oauth2:"+cred)))
+		} else {
+			req.Header.Set("Authorization", "Bearer "+cred)
+		}
 	case "jira", "sumo":
 		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(cred)))
 	}
@@ -498,16 +506,25 @@ func (m *MITMHandler) injectMITMCredential(req *http.Request, hostname string) e
 	return nil
 }
 
-func (m *MITMHandler) identifyServiceFromHost(hostname string) string {
-	return identifyService(hostname, m.config)
+// isGitLabGitPath reports whether the path is one GitLab authenticates with
+// Basic auth: the git smart-HTTP protocol endpoints and LFS object paths.
+func isGitLabGitPath(path string) bool {
+	return strings.HasSuffix(path, "/info/refs") ||
+		strings.HasSuffix(path, "/git-upload-pack") ||
+		strings.HasSuffix(path, "/git-receive-pack") ||
+		strings.Contains(path, "/info/lfs/")
 }
 
-// identifyService returns the service a hostname belongs to, or "" when
+func (m *MITMHandler) identifyServiceFromHost(hostname string) string {
+	return swapServiceForHost(hostname, m.config)
+}
+
+// swapServiceForHost returns the service a hostname belongs to, or "" when
 // none matches. The git-credential endpoint and the MITM credential swap
 // both decide through this one function, so they can never disagree about
 // a host: whatever the endpoint hands a placeholder out for, the swap can
 // replace, and whatever it cannot swap, the endpoint refuses up front.
-func identifyService(hostname string, cfg *Config) string {
+func swapServiceForHost(hostname string, cfg *Config) string {
 	// Check ToolConfigs for matching API host
 	for name, tc := range cfg.ToolConfigs {
 		if tc.APIHost == hostname {

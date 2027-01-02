@@ -614,6 +614,34 @@ func TestMITMHandler_GitPlaceholderSwappedForRealCredential(t *testing.T) {
 			method:     "GET",
 			url:        "https://gitlab.com/group/project.git/info/refs?service=git-upload-pack",
 			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab fetch",
+			method:     "POST",
+			url:        "https://gitlab.com/group/project.git/git-upload-pack",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab push",
+			method:     "POST",
+			url:        "https://gitlab.com/group/project.git/git-receive-pack",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab lfs object",
+			method:     "GET",
+			url:        "https://gitlab.com/group/project.git/info/lfs/objects/abcd1234",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab api",
+			method:     "GET",
+			url:        "https://gitlab.com/api/v4/projects",
+			hostname:   "gitlab.com",
 			wantHeader: "Bearer glpat_gitlab_token",
 		},
 	}
@@ -668,8 +696,19 @@ func TestMITMHandler_SelfHostedGitLab(t *testing.T) {
 		t.Fatalf("injectMITMCredential: %v", err)
 	}
 	got := req.Header.Get("Authorization")
-	if got != "Bearer glpat_gitlab_token" {
-		t.Errorf("placeholder was not swapped on self-hosted gitlab: got %q", got)
+	if want := "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")); got != want {
+		t.Errorf("placeholder was not swapped on self-hosted gitlab git path: got %q, want %q", got, want)
+	}
+
+	// The REST API on the same host keeps Bearer.
+	apiReq := httptest.NewRequest("GET", "https://gitlab.example.org/api/v4/projects", nil)
+	apiReq.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m.injectMITMCredential(apiReq, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	if got := apiReq.Header.Get("Authorization"); got != "Bearer glpat_gitlab_token" {
+		t.Errorf("api path on self-hosted gitlab must keep Bearer: got %q", got)
 	}
 
 	// Without GATE_GITLAB_HOST the same host is neither intercepted nor
