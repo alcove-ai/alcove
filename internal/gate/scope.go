@@ -790,9 +790,7 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, cfg *Config) {
 	// placeholder there would send git out with an unusable password.
 	service := identifyService(hostOnly(host), cfg)
 	if service == "" {
-		log.Printf("gate: git-credential: no credential for host %s: the proxy "
-			+"cannot swap a credential for it; for a self-hosted GitLab set "
-			+"api_host on the team's login", host)
+		log.Printf("gate: git-credential: no credential for host %s: the proxy cannot swap a credential for it; for a self-hosted GitLab set api_host on the team's login", host)
 		http.Error(w, "no credential for this host", http.StatusForbidden)
 		return
 	}
