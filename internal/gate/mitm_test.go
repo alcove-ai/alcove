@@ -732,7 +732,9 @@ func TestMITMHandler_SelfHostedGitLab(t *testing.T) {
 	if err := m2.injectMITMCredential(req2, "gitlab.example.org"); err != nil {
 		t.Fatalf("injectMITMCredential: %v", err)
 	}
-	if got2 := req2.Header.Get("Authorization"); !strings.Contains(got2, gitCredentialPlaceholder) {
+	wantPlaceholder := "Basic " + base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder))
+	if got2 := req2.Header.Get("Authorization"); got2 != wantPlaceholder {
 		t.Errorf("expected the placeholder untouched without GATE_GITLAB_HOST, got %q", got2)
 	}
 }
