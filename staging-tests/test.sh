@@ -1242,12 +1242,14 @@ kill "$fake_pid" 2>/dev/null
 # The refusal fixture is a prompt agent pinned to a model no provider
 # serves: its call is refused upstream with the provider's 404, the run
 # fails, and the check proves the proxy-log entry carries that upstream
-# status. It starts on the report-only list, so its failures below are
-# tagged and never change the exit code.
+# status. It came off the report-only list after v0.63.39 and v0.63.40
+# passed it on the real staging (goal 13's first staging-tests change),
+# so its failures below decide the exit code; the last case proves the
+# list still catches it through the override.
 
 # The pass route: the run records an error and the entry carries the
 # provider's 404 as its upstream status.
-run_case "line 5b: refusal pass (report only)" 0 \
+run_case "line 5b: refusal pass" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
@@ -1261,57 +1263,58 @@ assert_in  "refusal: deleted" '"event": "delete"' "$events"
 kill "$fake_pid" 2>/dev/null
 
 # An entry without the upstream status — the pre-goal-6 Gate that logged
-# only its own answer — fails the check, report only.
-run_case "line 5b: an entry without the upstream status reports only" 0 \
+# only its own answer — fails the check, and now decides.
+run_case "line 5b: an entry without the upstream status decides" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=no-upstream \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5h"
-assert_in  "refusal no upstream: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal no upstream: reported" "REPORT: FAIL model-refusal"
+assert_not_in "refusal no upstream: no report-only tag" "REPORT: FAIL model-refusal (report only)"
 assert_in  "refusal no upstream: what was looked for" "upstream_status_code 404"
-assert_in  "refusal no upstream: report-only summary" "report-only checks: 1 failed"
 assert_in  "refusal no upstream: detail dumped" "FAIL-DETAIL model-refusal:"
 kill "$fake_pid" 2>/dev/null
 
-# An empty refusal log fails the check the same report-only way.
-run_case "line 5b: an empty refusal log reports only" 0 \
+# An empty refusal log fails the check the same deciding way.
+run_case "line 5b: an empty refusal log decides" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=empty \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5i"
-assert_in  "refusal empty: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal empty: reported" "REPORT: FAIL model-refusal"
+assert_not_in "refusal empty: no report-only tag" "REPORT: FAIL model-refusal (report only)"
 assert_in  "refusal empty: what was looked for" "no model-call entry with upstream_status_code 404"
 kill "$fake_pid" 2>/dev/null
 
 # A run that completed means the provider never refused the call, so
-# the refusal check fails on the run's own state, report only.
-run_case "line 5b: a completed run reports only" 0 \
+# the refusal check fails on the run's own state.
+run_case "line 5b: a completed run decides" 1 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_RECORDS=completed \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5j"
-assert_in  "refusal completed: reported" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal completed: reported" "REPORT: FAIL model-refusal"
+assert_not_in "refusal completed: no report-only tag" "REPORT: FAIL model-refusal (report only)"
 assert_in  "refusal completed: wording" "the run completed, so the provider never refused"
 kill "$fake_pid" 2>/dev/null
 
-# Off the list through the override the same missing upstream status
-# decides: exit 1, no report-only tag.
-run_case "line 5b off the list: a missing upstream status decides" 1 \
+# Back on the list through the override, the same missing upstream
+# status is a report-only failure again: exit 0, tagged.
+run_case "line 5b back on the list: a missing upstream status reports only" 0 \
   "${SCHED_ENV[@]}" \
   FAKE_SCHEDULE_MODE=once FAKE_REFUSAL_LOG=no-upstream \
   ALCOVE_SUITE_MODEL_CREDENTIAL=alcove-suite-model-test \
   ALCOVE_SUITE_MODEL_LOG_WAIT=2 \
-  ALCOVE_SUITE_REPORT_ONLY="" \
+  ALCOVE_SUITE_REPORT_ONLY="model-refusal" \
   ALCOVE_SUITE_DEPLOYED_AT="$dep_now" \
   ALCOVE_SUITE_STATE_FILE="$sdir/state-l5k"
-assert_in  "refusal off list: reported" "REPORT: FAIL model-refusal"
-assert_not_in "refusal off list: no report-only tag" "REPORT: FAIL model-refusal (report only)"
+assert_in  "refusal back on list: reported" "REPORT: FAIL model-refusal (report only)"
 kill "$fake_pid" 2>/dev/null
 
 # --- line 8: a prompt agent in a dev container with a repo group ------------

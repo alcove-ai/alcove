@@ -251,13 +251,13 @@ gitlab_poll_interval="${ALCOVE_SUITE_GITLAB_POLL_INTERVAL:-$poll_interval}"
 # decides from its first run.
 # gitlab-publish and workflow-run stay on the list for good: the
 # production canary proves them (the goal's criterion 8), and on staging
-# they report without deciding. model-refusal starts on the list (goal 6):
-# its upstream-refusal proxy-log assertion is proven nowhere yet, so its
-# first runs report without deciding; it comes off once a real staging
-# run has passed it.
+# they report without deciding. model-refusal came off after v0.63.39
+# and v0.63.40 passed it on the real staging (both runs read "16 passed,
+# 0 failed, 1 skipped", the +1 passed over v0.63.38 being the new check),
+# so its failures decide from then on.
 # ALCOVE_SUITE_REPORT_ONLY overrides the list (empty empties it) so the
 # tests can prove the off-the-list behaviour.
-report_only="${ALCOVE_SUITE_REPORT_ONLY-gitlab-publish model-refusal workflow-run}"
+report_only="${ALCOVE_SUITE_REPORT_ONLY-gitlab-publish workflow-run}"
 
 # --- masking ---------------------------------------------------------------
 # The password is sent JSON-escaped (json_escape below), so its plain and
