@@ -116,7 +116,7 @@ func (p *Proxy) Handler() http.Handler {
 
 	// Git credential helper endpoint
 	mux.HandleFunc("/git-credential", func(w http.ResponseWriter, r *http.Request) {
-		HandleGitCredential(w, r, p.config.Scope, p.config.Credentials, p.config.EnforcementMode)
+		HandleGitCredential(w, r, p.config)
 		p.logEntry(r.Method, r.URL.String(), "gate", "git_credential", "allow", http.StatusOK)
 	})
 

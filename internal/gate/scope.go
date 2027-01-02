@@ -761,8 +761,9 @@ const gitCredentialPlaceholder = "alcove-placeholder-routed-through-gate"
 // HandleGitCredential responds to git credential fill requests.
 // It extracts the host and path from the request body and returns
 // the placeholder credential if the repo is within scope and the
-// Gate holds a real credential to swap in on the request.
-func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.Scope, credentials map[string]string, enforcementMode string) {
+// Gate can swap the placeholder for a real credential on the
+// outgoing request.
+func HandleGitCredential(w http.ResponseWriter, r *http.Request, cfg *Config) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -782,25 +783,23 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 		protocol = "https"
 	}
 
-	// Determine which service this is for
-	var service string
-	switch {
-	case strings.Contains(host, "github.com"):
-		service = "github"
-	case strings.Contains(host, "gitlab"):
-		service = "gitlab"
-	default:
-		if enforcementMode == "monitor" {
-			log.Printf("gate: monitor: git-credential for unknown host %s (allowing)", host)
-		} else {
-			http.Error(w, "unknown git host", http.StatusForbidden)
-			return
-		}
+	// The service is decided by the same host logic the MITM credential
+	// swap uses, so the placeholder is only ever handed out for a host
+	// whose requests the proxy will actually swap it on. A host with no
+	// service is refused up front, in either mode: handing out the
+	// placeholder there would send git out with an unusable password.
+	service := identifyService(hostOnly(host), cfg)
+	if service == "" {
+		log.Printf("gate: git-credential: no credential for host %s: the proxy "
+			+"cannot swap a credential for it; for a self-hosted GitLab set "
+			+"api_host on the team's login", host)
+		http.Error(w, "no credential for this host", http.StatusForbidden)
+		return
 	}
 
 	// Check if the repo is in scope (skip in monitor mode)
-	if enforcementMode != "monitor" {
-		svcScope, ok := scope.Services[service]
+	if cfg.EnforcementMode != "monitor" {
+		svcScope, ok := cfg.Scope.Services[service]
 		if !ok {
 			http.Error(w, fmt.Sprintf("service %q not in scope", service), http.StatusForbidden)
 			return
@@ -817,7 +816,7 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 	// placeholder for it on the outgoing request. Without one there is
 	// nothing to swap in, so git gets no credentials at all and proceeds
 	// unauthenticated (public repositories) or fails, as before.
-	if _, ok := credentials[service]; !ok {
+	if _, ok := cfg.Credentials[service]; !ok {
 		http.Error(w, "no credentials for service", http.StatusInternalServerError)
 		return
 	}

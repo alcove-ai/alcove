@@ -499,15 +499,24 @@ func (m *MITMHandler) injectMITMCredential(req *http.Request, hostname string) e
 }
 
 func (m *MITMHandler) identifyServiceFromHost(hostname string) string {
+	return identifyService(hostname, m.config)
+}
+
+// identifyService returns the service a hostname belongs to, or "" when
+// none matches. The git-credential endpoint and the MITM credential swap
+// both decide through this one function, so they can never disagree about
+// a host: whatever the endpoint hands a placeholder out for, the swap can
+// replace, and whatever it cannot swap, the endpoint refuses up front.
+func identifyService(hostname string, cfg *Config) string {
 	// Check ToolConfigs for matching API host
-	for name, tc := range m.config.ToolConfigs {
+	for name, tc := range cfg.ToolConfigs {
 		if tc.APIHost == hostname {
 			return name
 		}
 	}
 
 	// Check custom GitLab host before hardcoded patterns
-	if m.config.GitLabHost != "" && hostname == m.config.GitLabHost {
+	if cfg.GitLabHost != "" && hostname == cfg.GitLabHost {
 		return "gitlab"
 	}
 

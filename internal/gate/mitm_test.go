@@ -636,6 +636,68 @@ func TestMITMHandler_GitPlaceholderSwappedForRealCredential(t *testing.T) {
 	}
 }
 
+// TestMITMHandler_SelfHostedGitLab tests that a self-hosted GitLab named by
+// GATE_GITLAB_HOST is an MITM domain and gets its placeholder swapped for
+// the real credential, while the same host without GATE_GITLAB_HOST is
+// neither intercepted nor swapped.
+func TestMITMHandler_SelfHostedGitLab(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+	cfg := &Config{
+		Scope: internal.Scope{
+			Services: map[string]internal.ServiceScope{
+				"gitlab": {Repos: []string{"*"}, Operations: []string{"*"}},
+			},
+		},
+		Credentials: map[string]string{"gitlab": "glpat_gitlab_token"},
+		ToolConfigs: map[string]ToolConfig{},
+		GitLabHost:  "gitlab.example.org",
+	}
+	m, err := NewMITMHandler(certPEM, keyPEM, cfg)
+	if err != nil {
+		t.Fatalf("creating MITM handler: %v", err)
+	}
+
+	if !m.IsMITMDomain("gitlab.example.org") {
+		t.Errorf("expected gitlab.example.org to be an MITM domain when GATE_GITLAB_HOST names it")
+	}
+
+	req := httptest.NewRequest("GET", "https://gitlab.example.org/group/project.git/info/refs?service=git-upload-pack", nil)
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m.injectMITMCredential(req, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	got := req.Header.Get("Authorization")
+	if got != "Bearer glpat_gitlab_token" {
+		t.Errorf("placeholder was not swapped on self-hosted gitlab: got %q", got)
+	}
+
+	// Without GATE_GITLAB_HOST the same host is neither intercepted nor
+	// swapped, and the git-credential endpoint refuses it up front, so git
+	// never carries the placeholder there.
+	cfg2 := &Config{
+		Scope:        cfg.Scope,
+		Credentials:  cfg.Credentials,
+		ToolConfigs:  map[string]ToolConfig{},
+	}
+	m2, err := NewMITMHandler(certPEM, keyPEM, cfg2)
+	if err != nil {
+		t.Fatalf("creating MITM handler without GitLabHost: %v", err)
+	}
+	if m2.IsMITMDomain("gitlab.example.org") {
+		t.Errorf("gitlab.example.org must not be an MITM domain without GATE_GITLAB_HOST")
+	}
+	req2 := httptest.NewRequest("GET", "https://gitlab.example.org/group/project.git/info/refs?service=git-upload-pack", nil)
+	req2.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m2.injectMITMCredential(req2, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	if got2 := req2.Header.Get("Authorization"); !strings.Contains(got2, gitCredentialPlaceholder) {
+		t.Errorf("expected the placeholder untouched without GATE_GITLAB_HOST, got %q", got2)
+	}
+}
+
 // TestMITMHandler_GitPlaceholderNoCredential tests the case where the Gate
 // holds no credential for the service: the placeholder the client sent is
 // forwarded untouched, and no real credential is added.
