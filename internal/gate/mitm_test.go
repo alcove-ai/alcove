@@ -553,3 +553,220 @@ func TestDecodePEMFromBase64(t *testing.T) {
 		t.Error("decoded PEM does not match original")
 	}
 }
+
+// TestMITMHandler_GitPlaceholderSwappedForRealCredential verifies that git
+// traffic sending the /git-credential placeholder as Basic auth has the
+// Authorization header replaced with the real credential before the request
+// reaches the upstream, for clone, fetch and push paths.
+func TestMITMHandler_GitPlaceholderSwappedForRealCredential(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+	cfg := &Config{
+		Scope: internal.Scope{
+			Services: map[string]internal.ServiceScope{
+				"github": {Repos: []string{"*"}, Operations: []string{"*"}},
+				"gitlab": {Repos: []string{"*"}, Operations: []string{"*"}},
+			},
+		},
+		Credentials: map[string]string{
+			"github": "ghp_github_token",
+			"gitlab": "glpat_gitlab_token",
+		},
+		ToolConfigs: map[string]ToolConfig{},
+	}
+	m, err := NewMITMHandler(certPEM, keyPEM, cfg)
+	if err != nil {
+		t.Fatalf("creating MITM handler: %v", err)
+	}
+
+	placeholderAuth := "Basic " + base64.StdEncoding.EncodeToString(
+		[]byte("x-access-token:"+gitCredentialPlaceholder))
+
+	tests := []struct {
+		name       string
+		method     string
+		url        string
+		hostname   string
+		wantHeader string
+	}{
+		{
+			name:       "clone info/refs",
+			method:     "GET",
+			url:        "https://github.com/pulp/pulpcore.git/info/refs?service=git-upload-pack",
+			hostname:   "github.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_github_token")),
+		},
+		{
+			name:       "fetch git-upload-pack",
+			method:     "POST",
+			url:        "https://github.com/pulp/pulpcore.git/git-upload-pack",
+			hostname:   "github.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_github_token")),
+		},
+		{
+			name:       "push git-receive-pack",
+			method:     "POST",
+			url:        "https://github.com/pulp/pulpcore.git/git-receive-pack",
+			hostname:   "github.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_github_token")),
+		},
+		{
+			name:       "gitlab clone",
+			method:     "GET",
+			url:        "https://gitlab.com/group/project.git/info/refs?service=git-upload-pack",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab fetch",
+			method:     "POST",
+			url:        "https://gitlab.com/group/project.git/git-upload-pack",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab push",
+			method:     "POST",
+			url:        "https://gitlab.com/group/project.git/git-receive-pack",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab lfs object",
+			method:     "GET",
+			url:        "https://gitlab.com/group/project.git/info/lfs/objects/abcd1234",
+			hostname:   "gitlab.com",
+			wantHeader: "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")),
+		},
+		{
+			name:       "gitlab api",
+			method:     "GET",
+			url:        "https://gitlab.com/api/v4/projects",
+			hostname:   "gitlab.com",
+			wantHeader: "Bearer glpat_gitlab_token",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.url, nil)
+			req.Header.Set("Authorization", placeholderAuth)
+			if err := m.injectMITMCredential(req, tt.hostname); err != nil {
+				t.Fatalf("injectMITMCredential: %v", err)
+			}
+			got := req.Header.Get("Authorization")
+			if got != tt.wantHeader {
+				t.Errorf("placeholder was not swapped: expected %q, got %q", tt.wantHeader, got)
+			}
+			if strings.Contains(got, gitCredentialPlaceholder) {
+				t.Errorf("placeholder survived credential injection: %q", got)
+			}
+		})
+	}
+}
+
+// TestMITMHandler_SelfHostedGitLab tests that a self-hosted GitLab named by
+// GATE_GITLAB_HOST is an MITM domain and gets its placeholder swapped for
+// the real credential, while the same host without GATE_GITLAB_HOST is
+// neither intercepted nor swapped.
+func TestMITMHandler_SelfHostedGitLab(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+	cfg := &Config{
+		Scope: internal.Scope{
+			Services: map[string]internal.ServiceScope{
+				"gitlab": {Repos: []string{"*"}, Operations: []string{"*"}},
+			},
+		},
+		Credentials: map[string]string{"gitlab": "glpat_gitlab_token"},
+		ToolConfigs: map[string]ToolConfig{},
+		GitLabHost:  "gitlab.example.org",
+	}
+	m, err := NewMITMHandler(certPEM, keyPEM, cfg)
+	if err != nil {
+		t.Fatalf("creating MITM handler: %v", err)
+	}
+
+	if !m.IsMITMDomain("gitlab.example.org") {
+		t.Errorf("expected gitlab.example.org to be an MITM domain when GATE_GITLAB_HOST names it")
+	}
+
+	req := httptest.NewRequest("GET", "https://gitlab.example.org/group/project.git/info/refs?service=git-upload-pack", nil)
+	req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m.injectMITMCredential(req, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	got := req.Header.Get("Authorization")
+	if want := "Basic " + base64.StdEncoding.EncodeToString([]byte("oauth2:glpat_gitlab_token")); got != want {
+		t.Errorf("placeholder was not swapped on self-hosted gitlab git path: got %q, want %q", got, want)
+	}
+
+	// The REST API on the same host keeps Bearer.
+	apiReq := httptest.NewRequest("GET", "https://gitlab.example.org/api/v4/projects", nil)
+	apiReq.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m.injectMITMCredential(apiReq, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	if got := apiReq.Header.Get("Authorization"); got != "Bearer glpat_gitlab_token" {
+		t.Errorf("api path on self-hosted gitlab must keep Bearer: got %q", got)
+	}
+
+	// Without GATE_GITLAB_HOST the same host is neither intercepted nor
+	// swapped, and the git-credential endpoint refuses it up front, so git
+	// never carries the placeholder there.
+	cfg2 := &Config{
+		Scope:        cfg.Scope,
+		Credentials:  cfg.Credentials,
+		ToolConfigs:  map[string]ToolConfig{},
+	}
+	m2, err := NewMITMHandler(certPEM, keyPEM, cfg2)
+	if err != nil {
+		t.Fatalf("creating MITM handler without GitLabHost: %v", err)
+	}
+	if m2.IsMITMDomain("gitlab.example.org") {
+		t.Errorf("gitlab.example.org must not be an MITM domain without GATE_GITLAB_HOST")
+	}
+	req2 := httptest.NewRequest("GET", "https://gitlab.example.org/group/project.git/info/refs?service=git-upload-pack", nil)
+	req2.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder)))
+	if err := m2.injectMITMCredential(req2, "gitlab.example.org"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	wantPlaceholder := "Basic " + base64.StdEncoding.EncodeToString(
+		[]byte("oauth2:"+gitCredentialPlaceholder))
+	if got2 := req2.Header.Get("Authorization"); got2 != wantPlaceholder {
+		t.Errorf("expected the placeholder untouched without GATE_GITLAB_HOST, got %q", got2)
+	}
+}
+
+// TestMITMHandler_GitPlaceholderNoCredential tests the case where the Gate
+// holds no credential for the service: the placeholder the client sent is
+// forwarded untouched, and no real credential is added.
+func TestMITMHandler_GitPlaceholderNoCredential(t *testing.T) {
+	certPEM, keyPEM := mustGenerateTestCA(t)
+	cfg := &Config{
+		Scope: internal.Scope{
+			Services: map[string]internal.ServiceScope{
+				"github": {Repos: []string{"*"}, Operations: []string{"*"}},
+			},
+		},
+		Credentials: map[string]string{},
+		ToolConfigs: map[string]ToolConfig{},
+	}
+	m, err := NewMITMHandler(certPEM, keyPEM, cfg)
+	if err != nil {
+		t.Fatalf("creating MITM handler: %v", err)
+	}
+
+	placeholderAuth := "Basic " + base64.StdEncoding.EncodeToString(
+		[]byte("x-access-token:"+gitCredentialPlaceholder))
+	req := httptest.NewRequest("GET", "https://github.com/pulp/pulpcore.git/info/refs?service=git-upload-pack", nil)
+	req.Header.Set("Authorization", placeholderAuth)
+	if err := m.injectMITMCredential(req, "github.com"); err != nil {
+		t.Fatalf("injectMITMCredential: %v", err)
+	}
+	got := req.Header.Get("Authorization")
+	if got != placeholderAuth {
+		t.Errorf("expected the client header to pass through unchanged when no credential is held, got %q", got)
+	}
+}

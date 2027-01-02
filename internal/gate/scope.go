@@ -751,10 +751,19 @@ func isNumeric(s string) bool {
 	return true
 }
 
+// gitCredentialPlaceholder is the password the /git-credential endpoint hands
+// to git. Real credentials never enter the session: git sends this
+// placeholder as Basic auth and the MITM proxy replaces the Authorization
+// header on the outgoing request, the same swap the LLM proxy applies to the
+// placeholder API key.
+const gitCredentialPlaceholder = "alcove-placeholder-routed-through-gate"
+
 // HandleGitCredential responds to git credential fill requests.
 // It extracts the host and path from the request body and returns
-// credentials if the repo is within scope.
-func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.Scope, credentials map[string]string, enforcementMode string) {
+// the placeholder credential if the repo is within scope and the
+// Gate can swap the placeholder for a real credential on the
+// outgoing request.
+func HandleGitCredential(w http.ResponseWriter, r *http.Request, cfg *Config) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -774,25 +783,21 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 		protocol = "https"
 	}
 
-	// Determine which service this is for
-	var service string
-	switch {
-	case strings.Contains(host, "github.com"):
-		service = "github"
-	case strings.Contains(host, "gitlab"):
-		service = "gitlab"
-	default:
-		if enforcementMode == "monitor" {
-			log.Printf("gate: monitor: git-credential for unknown host %s (allowing)", host)
-		} else {
-			http.Error(w, "unknown git host", http.StatusForbidden)
-			return
-		}
+	// The service is decided by the same host logic the MITM credential
+	// swap uses, so the placeholder is only ever handed out for a host
+	// whose requests the proxy will actually swap it on. A host with no
+	// service is refused up front, in either mode: handing out the
+	// placeholder there would send git out with an unusable password.
+	service := swapServiceForHost(hostOnly(host), cfg)
+	if service == "" {
+		log.Printf("gate: git-credential: no credential for host %q: the proxy cannot swap a credential for it; for a self-hosted GitLab set api_host on the team's login", host)
+		http.Error(w, "no credential for this host", http.StatusForbidden)
+		return
 	}
 
 	// Check if the repo is in scope (skip in monitor mode)
-	if enforcementMode != "monitor" {
-		svcScope, ok := scope.Services[service]
+	if cfg.EnforcementMode != "monitor" {
+		svcScope, ok := cfg.Scope.Services[service]
 		if !ok {
 			http.Error(w, fmt.Sprintf("service %q not in scope", service), http.StatusForbidden)
 			return
@@ -805,14 +810,17 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 		}
 	}
 
-	// Look up credentials
-	cred, ok := credentials[service]
-	if !ok {
+	// A real credential must exist for the service: the MITM proxy swaps the
+	// placeholder for it on the outgoing request. Without one there is
+	// nothing to swap in, so git gets no credentials at all and proceeds
+	// unauthenticated (public repositories) or fails, as before.
+	if _, ok := cfg.Credentials[service]; !ok {
 		http.Error(w, "no credentials for service", http.StatusInternalServerError)
 		return
 	}
 
-	// Respond in git credential protocol format
+	// Respond in git credential protocol format. The password is always the
+	// placeholder; the real credential never leaves the Gate.
 	w.Header().Set("Content-Type", "text/plain")
 	fmt.Fprintf(w, "protocol=%s\n", protocol)
 	fmt.Fprintf(w, "host=%s\n", host)
@@ -821,7 +829,7 @@ func HandleGitCredential(w http.ResponseWriter, r *http.Request, scope internal.
 	} else {
 		fmt.Fprintf(w, "username=oauth2\n")
 	}
-	fmt.Fprintf(w, "password=%s\n", cred)
+	fmt.Fprintf(w, "password=%s\n", gitCredentialPlaceholder)
 }
 
 // parseGitCredentialInput parses key=value lines from git credential protocol input.
